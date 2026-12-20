@@ -110,9 +110,11 @@ module z8530_scc #(
     output reg  [7:0]  data_out,      // Data output
     output wire        data_oe,       // Data output enable
 
-    // Interrupt
+    // Interrupt & Wait/DMA Request
     output wire        int_n,         // Interrupt output (active low)
     input  wire        intack_n,      // Interrupt acknowledge
+    output wire        wreq_a_n,      // Channel A /W/REQ (active low)
+    output wire        wreq_b_n,      // Channel B /W/REQ (active low)
 
     // Channel A Serial Interface
     input  wire        rxca,          // Receive clock A
@@ -328,7 +330,9 @@ wire sclk_a_en  = (BRG_SRC_RUNTIME != 0) ? 1'b1 :
 wire sclk_b_en  = (BRG_SRC_RUNTIME != 0) ? 1'b1 :
                   (BRG_SRC_B != 0) ? sclk_en : pclk_en;
 
+/* verilator lint_off SYNCASYNCNET */
 reg [1:0] sreset_a_sync, sreset_b_sync;
+/* verilator lint_on SYNCASYNCNET */
 always @(posedge clk or negedge reset_n) begin
     if (!reset_n) sreset_a_sync <= 2'b00;
     else if (sclk_a_en)          sreset_a_sync <= {sreset_a_sync[0], 1'b1};
@@ -337,8 +341,8 @@ always @(posedge clk or negedge reset_n) begin
     if (!reset_n) sreset_b_sync <= 2'b00;
     else if (sclk_b_en)          sreset_b_sync <= {sreset_b_sync[0], 1'b1};
 end
-wire sreset_n_a = sreset_a_sync[1];
-wire sreset_n_b = sreset_b_sync[1];
+wire sreset_n_a = (SINGLE_CLOCK != 0) ? reset_n : sreset_a_sync[1];
+wire sreset_n_b = (SINGLE_CLOCK != 0) ? reset_n : sreset_b_sync[1];
 
 //============================================================================
 // WR9[7:6] software reset commands
@@ -352,7 +356,7 @@ wire sreset_n_b = sreset_b_sync[1];
 // enough (RST_STRETCH clk cycles) to contain the full sclk-side reset window.
 //============================================================================
 
-localparam [6:0] RST_STRETCH = 7'd96;   // ~4.8 us at 20 MHz (~17 sclk periods)
+localparam [6:0] RST_STRETCH = (SINGLE_CLOCK != 0) ? 7'd4 : 7'd96;
 
 wire wr9_write_evt = SOFT_RESET_EN && write_en && !d_c &&
                      (( a_b && reg_ptr_a == 4'd9) ||
@@ -1616,9 +1620,13 @@ assign rr12_b = wr12_b;
 assign rr13_a = wr13_a;
 assign rr13_b = wr13_b;
 
-// RR15 - External/Status Interrupt Control
-assign rr15_a = wr15_a;
-assign rr15_b = wr15_b;
+// RR15 - External/Status Interrupt Control (Z8530 NMOS: bits 2 and 0 read 0)
+assign rr15_a = wr15_a & 8'hFA;
+assign rr15_b = wr15_b & 8'hFA;
+
+// /W/REQ DMA request outputs (WR1[7]=enable, WR1[6]=0 request mode, WR1[5]=1 RX / 0 TX)
+assign wreq_a_n = ~(wr1_a[7] & ~wr1_a[6] & (wr1_a[5] ? rx_avail_clk_a : tx_room_clk_a));
+assign wreq_b_n = ~(wr1_b[7] & ~wr1_b[6] & (wr1_b[5] ? rx_avail_clk_b : tx_room_clk_b));
 
 //============================================================================
 // Interrupt Logic (clk)

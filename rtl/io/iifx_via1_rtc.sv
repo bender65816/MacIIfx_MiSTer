@@ -30,14 +30,366 @@ module iifx_via1_rtc (
 	output wire        via1_irq,         // active-high to OSS bit 11
 	output wire        rtc_1hz_irq       // active-high to OSS bit 12
 );
-	assign via_dout        = 8'h00;
-	assign via_dsack0_n    = 1'b1;
-	assign nvram_ext_rdata = 8'h00;
-	assign nvram_dirty     = 1'b0;
-	assign snd_mute        = 1'b0;
-	assign via1_irq        = 1'b0;
-	assign rtc_1hz_irq     = 1'b0;
-	wire _unused_ok = &{1'b0, clk_40, reset, cold_reset, ce_via_e, ce_32k768, ce_1hz,
-		host_timestamp, via_cs, cpu_as_n, cpu_ds_n, cpu_rw, via_rs, via_din,
-		nvram_ext_addr, nvram_ext_we, nvram_ext_wdata};
+
+	// -------------------------------------------------------------------------
+	// 68030 to 65C22 E-clock bus synchronization
+	// -------------------------------------------------------------------------
+	wire       via_active = via_cs && !cpu_as_n && !cpu_ds_n;
+	reg        via_done;
+	reg  [7:0] via_rdata_lat;
+	wire [7:0] via_core_dout;
+	wire       via_bus_ce = via_active && !via_done && ce_via_e;
+
+	always @(posedge clk_40) begin
+		if (reset || cold_reset) begin
+			via_done      <= 1'b0;
+			via_rdata_lat <= 8'h00;
+		end else if (!via_active) begin
+			via_done <= 1'b0;
+		end else if (via_bus_ce) begin
+			via_done      <= 1'b1;
+			via_rdata_lat <= via_core_dout;
+		end
+	end
+
+	assign via_dout     = via_done ? via_rdata_lat : via_core_dout;
+	assign via_dsack0_n = !(via_active && via_done);
+
+	// -------------------------------------------------------------------------
+	// VIA1 Port A / Port B & Control Line wiring
+	// -------------------------------------------------------------------------
+	// PA strap: (PA & $56) == $52 -> boxMacIIfx (13)
+	localparam [7:0] PA_STRAP_IIFX = 8'b1101_0011;
+
+	wire [7:0] via_pb_out;
+	wire [7:0] via_ddrb;
+	wire [7:0] via_pa_out_nc;
+	wire [7:0] via_ddra_nc;
+	wire       via_ca2_out_nc, via_ca2_oe_nc;
+	wire       via_cb1_out_nc, via_cb1_oe_nc;
+	wire       via_cb2_out_nc, via_cb2_oe_nc;
+	wire [7:0] via_pcr_nc;
+
+	reg        rtc_dout;
+	reg        rtc_1hz_sq;
+
+	assign snd_mute     = via_ddrb[7] ? via_pb_out[7] : 1'b1;
+	wire   rtc_ce_n     = via_ddrb[2] ? via_pb_out[2] : 1'b1;
+	wire   rtc_sck      = via_ddrb[1] ? via_pb_out[1] : 1'b1;
+	wire   rtc_din      = via_ddrb[0] ? via_pb_out[0] : 1'b1;
+	wire [7:0] via_pb_in = {7'b111_1111, rtc_dout};
+
+	always @(posedge clk_40) begin
+		if (cold_reset) begin
+			rtc_1hz_sq <= 1'b1;
+		end else begin
+			rtc_1hz_sq <= !ce_1hz;
+		end
+	end
+
+	assign rtc_1hz_irq = !rtc_1hz_sq;
+
+	via6522 u_via1 (
+		.clk        (clk_40),
+		.reset      (reset),
+		.cold_reset (cold_reset),
+		.ph0_en     (ce_via_e),
+		.bus_ce     (via_bus_ce),
+		.cs         (via_cs),
+		.we         (!cpu_rw),
+		.addr       (via_rs),
+		.din        (via_din),
+		.dout       (via_core_dout),
+		.irq        (via1_irq),
+		.pa_in      (PA_STRAP_IIFX),
+		.pa_out     (via_pa_out_nc),
+		.ddra       (via_ddra_nc),
+		.pb_in      (via_pb_in),
+		.pb_out     (via_pb_out),
+		.ddrb       (via_ddrb),
+		.ca1_in     (1'b1),
+		.ca2_in     (rtc_1hz_sq),
+		.ca2_out    (via_ca2_out_nc),
+		.ca2_oe     (via_ca2_oe_nc),
+		.cb1_in     (1'b1),
+		.cb1_out    (via_cb1_out_nc),
+		.cb1_oe     (via_cb1_oe_nc),
+		.cb2_in     (1'b1),
+		.cb2_out    (via_cb2_out_nc),
+		.cb2_oe     (via_cb2_oe_nc),
+		.pcr_out    (via_pcr_nc)
+	);
+
+	// -------------------------------------------------------------------------
+	// 343-0042-B Custom CMOS RTC & 256-Byte Unified XPRAM
+	// -------------------------------------------------------------------------
+	localparam [2:0] RTC_CMD        = 3'd0;
+	localparam [2:0] RTC_EXT_ADDR   = 3'd1;
+	localparam [2:0] RTC_READ_DATA  = 3'd2;
+	localparam [2:0] RTC_WRITE_DATA = 3'd3;
+	localparam [2:0] RTC_DONE       = 3'd4;
+
+	localparam [1:0] TGT_SEC        = 2'd0;
+	localparam [1:0] TGT_TEST       = 2'd1;
+	localparam [1:0] TGT_WP         = 2'd2;
+	localparam [1:0] TGT_XPRAM      = 2'd3;
+
+	reg [31:0] seconds;
+	reg  [7:0] test_reg;
+	reg        write_protect;
+	reg  [7:0] xpram [0:255];
+	reg        dirty_r;
+
+	reg  [2:0] rtc_state;
+	reg  [2:0] rtc_bit_cnt;
+	reg  [7:0] rtc_rx_shift;
+	reg  [7:0] rtc_tx_shift;
+	reg        rtc_sck_prev;
+	reg        rtc_cmd_rd;
+	reg  [2:0] rtc_ext_sec;
+	reg  [1:0] rtc_tgt;
+	reg  [1:0] rtc_sec_idx;
+	reg  [7:0] rtc_xpram_addr;
+
+	wire sck_rise = !rtc_sck_prev &&  rtc_sck;
+	wire sck_fall =  rtc_sck_prev && !rtc_sck;
+	wire sec_tick = (test_reg[7:6] == 2'b00) ? ce_1hz : ce_32k768;
+
+	wire [7:0] rx_byte = {rtc_rx_shift[6:0], rtc_din};
+
+	function automatic [7:0] get_sec_byte(input [31:0] sec_val, input [1:0] idx);
+		begin
+			case (idx)
+				2'd0: get_sec_byte = sec_val[7:0];
+				2'd1: get_sec_byte = sec_val[15:8];
+				2'd2: get_sec_byte = sec_val[23:16];
+				2'd3: get_sec_byte = sec_val[31:24];
+			endcase
+		end
+	endfunction
+
+	integer i;
+	initial begin
+		via_done       = 1'b0;
+		via_rdata_lat  = 8'h00;
+		rtc_dout       = 1'b1;
+		rtc_1hz_sq     = 1'b1;
+		seconds        = 32'hA000_0000;
+		test_reg       = 8'h00;
+		write_protect  = 1'b1;
+		dirty_r        = 1'b0;
+		rtc_state      = RTC_CMD;
+		rtc_bit_cnt    = 3'd0;
+		rtc_rx_shift   = 8'h00;
+		rtc_tx_shift   = 8'hFF;
+		rtc_sck_prev   = 1'b1;
+		rtc_cmd_rd     = 1'b0;
+		rtc_ext_sec    = 3'd0;
+		rtc_tgt        = TGT_SEC;
+		rtc_sec_idx    = 2'd0;
+		rtc_xpram_addr = 8'h00;
+		for (i = 0; i < 256; i = i + 1)
+			xpram[i] = 8'h00;
+		xpram[8'h0C] = 8'h4E; // 'N'
+		xpram[8'h0D] = 8'h75; // 'u'
+		xpram[8'h0E] = 8'h4D; // 'M'
+		xpram[8'h0F] = 8'h63; // 'c'
+		xpram[8'h10] = 8'hA8; // PRAM valid signature
+		xpram[8'h13] = 8'h22; // SPConfig
+		xpram[8'h14] = 8'hCC; // SPPortA hi
+		xpram[8'h15] = 8'h0A; // SPPortA lo
+		xpram[8'h16] = 8'hCC; // SPPortB hi
+		xpram[8'h17] = 8'h0A; // SPPortB lo
+		xpram[8'h1D] = 8'h63; // SPKbd
+		xpram[8'h1F] = 8'h4C; // SPVolCtl
+		xpram[8'h89] = 8'h00; // Enhanced IOP mode
+	end
+
+	always @(posedge clk_40) begin
+		rtc_sck_prev <= rtc_sck;
+
+		if (cold_reset) begin
+			seconds        <= (host_timestamp != 33'd0) ? (host_timestamp[31:0] + 32'h7C25_B080) : 32'hA000_0000;
+			test_reg       <= 8'h00;
+			write_protect  <= 1'b1;
+			dirty_r        <= 1'b0;
+			rtc_state      <= RTC_CMD;
+			rtc_bit_cnt    <= 3'd0;
+			rtc_rx_shift   <= 8'h00;
+			rtc_tx_shift   <= 8'hFF;
+			rtc_dout       <= 1'b1;
+			rtc_cmd_rd     <= 1'b0;
+			rtc_ext_sec    <= 3'd0;
+			rtc_tgt        <= TGT_SEC;
+			rtc_sec_idx    <= 2'd0;
+			rtc_xpram_addr <= 8'h00;
+			for (i = 0; i < 256; i = i + 1)
+				xpram[i] <= 8'h00;
+			xpram[8'h0C] <= 8'h4E;
+			xpram[8'h0D] <= 8'h75;
+			xpram[8'h0E] <= 8'h4D;
+			xpram[8'h0F] <= 8'h63;
+			xpram[8'h10] <= 8'hA8;
+			xpram[8'h13] <= 8'h22;
+			xpram[8'h14] <= 8'hCC;
+			xpram[8'h15] <= 8'h0A;
+			xpram[8'h16] <= 8'hCC;
+			xpram[8'h17] <= 8'h0A;
+			xpram[8'h1D] <= 8'h63;
+			xpram[8'h1F] <= 8'h4C;
+			xpram[8'h89] <= 8'h00;
+		end else begin
+			if (sec_tick)
+				seconds <= seconds + 32'd1;
+
+			if (nvram_ext_we)
+				xpram[nvram_ext_addr] <= nvram_ext_wdata;
+
+			if (rtc_ce_n) begin
+				rtc_state   <= RTC_CMD;
+				rtc_bit_cnt <= 3'd0;
+				rtc_dout    <= 1'b1;
+			end else begin
+				case (rtc_state)
+					RTC_CMD: begin
+						if (sck_rise) begin
+							rtc_rx_shift <= rx_byte;
+							if (rtc_bit_cnt == 3'd7) begin
+								rtc_bit_cnt <= 3'd0;
+								if (rx_byte[6:3] == 4'b0111) begin
+									// Extended 256-byte XPRAM: z011_1sss + 0aaa_aa00
+									rtc_cmd_rd  <= rx_byte[7];
+									rtc_ext_sec <= rx_byte[2:0];
+									rtc_tgt     <= TGT_XPRAM;
+									rtc_state   <= RTC_EXT_ADDR;
+								end else if (rx_byte[6:5] == 2'b00 && rx_byte[1:0] == 2'b01) begin
+									// Seconds bytes 0..3: z00x_bb01 (bit 4 don't-care)
+									rtc_cmd_rd  <= rx_byte[7];
+									rtc_tgt     <= TGT_SEC;
+									rtc_sec_idx <= rx_byte[3:2];
+									if (rx_byte[7]) begin
+										rtc_tx_shift <= get_sec_byte(seconds, rx_byte[3:2]);
+										rtc_state    <= RTC_READ_DATA;
+									end else begin
+										rtc_state    <= RTC_WRITE_DATA;
+									end
+								end else if (rx_byte == 8'h31) begin
+									// Test register write (unprotected)
+									rtc_cmd_rd <= 1'b0;
+									rtc_tgt    <= TGT_TEST;
+									rtc_state  <= RTC_WRITE_DATA;
+								end else if (rx_byte == 8'h35) begin
+									// Write-protect register write (unprotected)
+									rtc_cmd_rd <= 1'b0;
+									rtc_tgt    <= TGT_WP;
+									rtc_state  <= RTC_WRITE_DATA;
+								end else if (rx_byte[6:4] == 3'b010 && rx_byte[1:0] == 2'b01) begin
+									// Legacy PRAM $10..$13 -> XPRAM $08..$0B
+									rtc_cmd_rd     <= rx_byte[7];
+									rtc_tgt        <= TGT_XPRAM;
+									rtc_xpram_addr <= {6'b0000_10, rx_byte[3:2]};
+									if (rx_byte[7]) begin
+										rtc_tx_shift <= xpram[{6'b0000_10, rx_byte[3:2]}];
+										rtc_state    <= RTC_READ_DATA;
+									end else begin
+										rtc_state    <= RTC_WRITE_DATA;
+									end
+								end else if (rx_byte[6] == 1'b1 && rx_byte[1:0] == 2'b01) begin
+									// Legacy PRAM $00..$0F -> XPRAM $10..$1F
+									rtc_cmd_rd     <= rx_byte[7];
+									rtc_tgt        <= TGT_XPRAM;
+									rtc_xpram_addr <= {4'b0001, rx_byte[5:2]};
+									if (rx_byte[7]) begin
+										rtc_tx_shift <= xpram[{4'b0001, rx_byte[5:2]}];
+										rtc_state    <= RTC_READ_DATA;
+									end else begin
+										rtc_state    <= RTC_WRITE_DATA;
+									end
+								end else begin
+									rtc_state <= RTC_DONE;
+								end
+							end else begin
+								rtc_bit_cnt <= rtc_bit_cnt + 3'd1;
+							end
+						end
+					end
+
+					RTC_EXT_ADDR: begin
+						if (sck_rise) begin
+							rtc_rx_shift <= rx_byte;
+							if (rtc_bit_cnt == 3'd7) begin
+								rtc_bit_cnt    <= 3'd0;
+								rtc_xpram_addr <= {rtc_ext_sec, rx_byte[6:2]};
+								if (rtc_cmd_rd) begin
+									rtc_tx_shift <= xpram[{rtc_ext_sec, rx_byte[6:2]}];
+									rtc_state    <= RTC_READ_DATA;
+								end else begin
+									rtc_state    <= RTC_WRITE_DATA;
+								end
+							end else begin
+								rtc_bit_cnt <= rtc_bit_cnt + 3'd1;
+							end
+						end
+					end
+
+					RTC_READ_DATA: begin
+						if (sck_fall) begin
+							rtc_dout     <= rtc_tx_shift[7];
+							rtc_tx_shift <= {rtc_tx_shift[6:0], 1'b1};
+						end else if (sck_rise) begin
+							if (rtc_bit_cnt == 3'd7) begin
+								rtc_bit_cnt <= 3'd0;
+								rtc_state   <= RTC_CMD;
+							end else begin
+								rtc_bit_cnt <= rtc_bit_cnt + 3'd1;
+							end
+						end
+					end
+
+					RTC_WRITE_DATA: begin
+						if (sck_rise) begin
+							rtc_rx_shift <= rx_byte;
+							if (rtc_bit_cnt == 3'd7) begin
+								rtc_bit_cnt <= 3'd0;
+								rtc_state   <= RTC_CMD;
+								case (rtc_tgt)
+									TGT_SEC: begin
+										if (!write_protect) begin
+											case (rtc_sec_idx)
+												2'd0: seconds[7:0]   <= rx_byte;
+												2'd1: seconds[15:8]  <= rx_byte;
+												2'd2: seconds[23:16] <= rx_byte;
+												2'd3: seconds[31:24] <= rx_byte;
+											endcase
+										end
+									end
+									TGT_TEST: test_reg      <= rx_byte;
+									TGT_WP:   write_protect <= rx_byte[7];
+									TGT_XPRAM: begin
+										if (!write_protect) begin
+											xpram[rtc_xpram_addr] <= rx_byte;
+											dirty_r               <= 1'b1;
+										end
+									end
+								endcase
+							end else begin
+								rtc_bit_cnt <= rtc_bit_cnt + 3'd1;
+							end
+						end
+					end
+
+					default: ;
+				endcase
+			end
+		end
+	end
+
+	assign nvram_ext_rdata = xpram[nvram_ext_addr];
+	assign nvram_dirty     = dirty_r;
+
+	wire _unused_ok = &{1'b0, host_timestamp[32], via_pb_out[6:3], via_ddrb[6:3],
+		test_reg[5:0], rtc_rx_shift[7], via_pa_out_nc, via_ddra_nc,
+		via_ca2_out_nc, via_ca2_oe_nc, via_cb1_out_nc, via_cb1_oe_nc,
+		via_cb2_out_nc, via_cb2_oe_nc, via_pcr_nc};
+
 endmodule
