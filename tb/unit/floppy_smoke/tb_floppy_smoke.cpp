@@ -274,7 +274,7 @@ struct SimEnv {
 		bus_write(0x6, 0x06); // clear both drives
 		bus_write(0x7, (drv == 0) ? 0x02 : 0x04);
 		for (int i = 0; i < max_ticks; i++) {
-			if (!read_sense(0x1)) return true; // /DiskInPlace == 0
+			if (!read_sense(0x8)) return true; // /DiskInPlace (1000) == 0
 			for (int k = 0; k < 64; k++) tick();
 		}
 		return false;
@@ -491,22 +491,22 @@ int main(int argc, char** argv) {
 		CHECK(sim.read_sense(0x5) == true,  "FDHD MFMDrive (0101) == 1");
 		CHECK(sim.read_sense(0x6) == true,  "FDHD DoubleSided (0110) == 1");
 		CHECK(sim.read_sense(0x7) == false, "FDHD /DriveInstalled (0111) == 0");
-		CHECK(sim.read_sense(0x1) == true,  "FDHD /DiskInPlace (0001) == 1 when empty");
-		CHECK(sim.read_sense(0x4) == false, "FDHD /TK0 (0100) == 0 at cylinder 0");
+		CHECK(sim.read_sense(0x8) == true,  "FDHD /DiskInPlace (1000) == 1 when empty");
+		CHECK(sim.read_sense(0xA) == false, "FDHD /TK0 (1010) == 0 at cylinder 0");
 
 		// Step in (+1): Dir=0 (0000), Step (0001)
 		sim.lstrb_cmd(0x0); // Dir = 0 (in)
 		sim.lstrb_cmd(0x1); // Step
-		CHECK(sim.read_sense(0x2) == false, "FDHD /StepBusy (0010) == 0 during step");
+		CHECK(sim.read_sense(0x1) == false, "FDHD /StepBusy (0001) == 0 during step");
 		for (int i = 0; i < 300; i++) sim.tick();
-		CHECK(sim.read_sense(0x2) == true,  "FDHD /StepBusy (0010) == 1 after step");
-		CHECK(sim.read_sense(0x4) == true,  "FDHD /TK0 (0100) == 1 at cylinder 1");
+		CHECK(sim.read_sense(0x1) == true,  "FDHD /StepBusy (0001) == 1 after step");
+		CHECK(sim.read_sense(0xA) == true,  "FDHD /TK0 (1010) == 1 at cylinder 1");
 
 		// Step out (-1): Dir=1 (0100), Step (0001)
 		sim.lstrb_cmd(0x4); // Dir = 1 (out)
 		sim.lstrb_cmd(0x1); // Step
 		for (int i = 0; i < 300; i++) sim.tick();
-		CHECK(sim.read_sense(0x4) == false, "FDHD /TK0 (0100) == 0 back at cylinder 0");
+		CHECK(sim.read_sense(0xA) == false, "FDHD /TK0 (1010) == 0 back at cylinder 0");
 
 		// MFM/GCR mode toggle via LSTRB (HDSEL=1, CA1:0=01)
 		sim.lstrb_cmd(0x9); // CA2=0 -> MFMModeOn=1
@@ -526,7 +526,7 @@ int main(int argc, char** argv) {
 			mfm_img[512 + i] = uint8_t((i * 13 + 0xA1) & 0xFF);
 		}
 		sim.mount_image(0, mfm_img, false);
-		CHECK(sim.read_sense(0x1) == true, "1.44M /DiskInPlace == 1 while loading");
+		CHECK(sim.read_sense(0x8) == true, "1.44M /DiskInPlace (1000) == 1 while loading");
 		CHECK(sim.wait_mounted(0), "1.44M image finished loading into DDR3");
 		CHECK(sim.read_sense(0xF) == false, "1.44M 1MegMedia (1111) == 0 (HD media)");
 		CHECK(sim.max_blk_cnt <= 7, "sd_blk_cnt <= 7 respected during 1.44M mount");
@@ -632,7 +632,7 @@ int main(int argc, char** argv) {
 		// Stop write, eject test on Drive 0
 		sim.bus_write(0x6, 0x18); // clear WriteMode & ACTION
 		sim.lstrb_cmd(0x7);       // Eject (HDSEL=0, CA2=1, CA1:0=11)
-		CHECK(sim.read_sense(0x1) == true, "FDHD Eject sets /DiskInPlace == 1");
+		CHECK(sim.read_sense(0x8) == true, "FDHD Eject sets /DiskInPlace (1000) == 1");
 	}
 
 	// =========================================================================

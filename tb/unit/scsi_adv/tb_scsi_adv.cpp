@@ -18,9 +18,9 @@ constexpr uint32_t kRegBSR   = 0x050;
 constexpr uint32_t kRegIDR   = 0x060;
 constexpr uint32_t kRegRPIR  = 0x070;
 
-constexpr uint32_t kRegDADDR = 0x080;
+constexpr uint32_t kRegDCTRL = 0x080;
 constexpr uint32_t kRegDCNT  = 0x0C0;
-constexpr uint32_t kRegDCTRL = 0x100;
+constexpr uint32_t kRegDADDR = 0x100;
 constexpr uint32_t kRegDTIME = 0x140;
 constexpr uint32_t kRegDSTAT = 0x180;
 
@@ -29,16 +29,16 @@ constexpr uint8_t kSizLong = 0;
 constexpr uint8_t kSizByte = 1;
 constexpr uint8_t kSizWord = 2;
 
-// sDCTRL bits (344S0064-C)
-constexpr uint32_t kDctrlDMAEN  = (1u << 1);
-constexpr uint32_t kDctrlHSKEN  = (1u << 2);
-constexpr uint32_t kDctrlINTREN = (1u << 3);
-constexpr uint32_t kDctrlTIMEEN = (1u << 4);
-constexpr uint32_t kDctrlARBID  = (1u << 5);  // iARBID[2:0] at bits [7:5]
-constexpr uint32_t kDctrlARBIDEN= (1u << 8);
-constexpr uint32_t kDctrlWONARB = (1u << 9);
-constexpr uint32_t kDctrlSCSIP  = (1u << 10);
-constexpr uint32_t kDctrlTIMEP  = (1u << 11);
+// sDCTRL bits (344S0064-C HardwarePrivateEqu.a:399-426)
+constexpr uint32_t kDctrlDMAEN  = (1u << 0);
+constexpr uint32_t kDctrlINTREN = (1u << 1);
+constexpr uint32_t kDctrlTIMEEN = (1u << 2);
+constexpr uint32_t kDctrlHSKEN  = (1u << 3);
+constexpr uint32_t kDctrlSCSIP  = (1u << 6);
+constexpr uint32_t kDctrlTIMEP  = (1u << 7);
+constexpr uint32_t kDctrlARBID  = (1u << 9);  // iARBID[2:0] at bits [11:9]
+constexpr uint32_t kDctrlARBIDEN= (1u << 12);
+constexpr uint32_t kDctrlWONARB = (1u << 13);
 
 // NCR 53C80 sMR bits
 constexpr uint8_t kMrARB = (1u << 0);
@@ -75,6 +75,7 @@ struct TestBench {
 	// 4 virtual SCSI disks (512-byte sectors)
 	std::array<std::vector<uint8_t>, 4> disks;
 	int sd_active_drive = -1;
+	bool sd_addr_phase = false;
 	bool sd_is_write = false;
 	uint32_t sd_cur_lba = 0;
 	uint32_t sd_rem_blks = 0;
@@ -163,6 +164,7 @@ struct TestBench {
 					sd_cur_lba = lba;
 					sd_rem_blks = cnt + 1;
 					sd_word_idx = 0;
+					sd_addr_phase = true;
 					break;
 				}
 			}
@@ -170,9 +172,14 @@ struct TestBench {
 
 		if (sd_active_drive >= 0) {
 			dut.sd_ack = static_cast<uint8_t>(1u << sd_active_drive);
+			dut.sd_buff_addr = static_cast<uint16_t>(sd_word_idx);
+			if (sd_addr_phase) {
+				sd_addr_phase = false;
+				return;
+			}
+			sd_addr_phase = true;
 			uint32_t byte_off = (sd_cur_lba * 512u) + (sd_word_idx * 2u);
 			auto& disk = disks[sd_active_drive];
-			dut.sd_buff_addr = static_cast<uint16_t>(sd_word_idx);
 
 			if (sd_is_write) {
 				uint16_t din = 0;
@@ -183,14 +190,14 @@ struct TestBench {
 					case 3: din = dut.sd_buff_din_3; break;
 				}
 				if (byte_off + 1 < disk.size()) {
-					disk[byte_off + 0] = static_cast<uint8_t>(din >> 8);
-					disk[byte_off + 1] = static_cast<uint8_t>(din & 0xFF);
+					disk[byte_off + 0] = static_cast<uint8_t>(din & 0xFF);
+					disk[byte_off + 1] = static_cast<uint8_t>(din >> 8);
 				}
 			} else {
 				uint16_t dout = 0;
 				if (byte_off + 1 < disk.size()) {
-					dout = (static_cast<uint16_t>(disk[byte_off + 0]) << 8) |
-					        static_cast<uint16_t>(disk[byte_off + 1]);
+					dout = static_cast<uint16_t>(disk[byte_off + 0]) |
+					      (static_cast<uint16_t>(disk[byte_off + 1]) << 8);
 				}
 				dut.sd_buff_dout = dout;
 				dut.sd_buff_wr = 1;
@@ -359,7 +366,7 @@ void test_arb_and_watchdog(TestBench& tb) {
 	tb.reset_dut();
 
 	// sDCTRL auto-arbitration: bARBIDEN=1, iARBID=7 + sMR.iARB=1 -> bWONARB==1
-	tb.write32(kRegDCTRL, kDctrlARBIDEN | (7u << 5));
+	tb.write32(kRegDCTRL, kDctrlARBIDEN | (7u << 9));
 	tb.write8(kRegMR, kMrARB);
 	tb.tick(32);
 	uint32_t dctrl = tb.read32(kRegDCTRL).data;
@@ -380,9 +387,12 @@ void test_arb_and_watchdog(TestBench& tb) {
 	tb.check(tb.dut.scsi_irq == 0, "Clearing bTIMEP should deassert scsi_irq");
 
 	// /BERR when slave bHSKEN=1 pDMA cycle stalls past sDTIME
+	tb.write8(kRegMR, kMrDMA);
+	tb.write8(kRegRPIR, 0x00); // start initiator Rx pDMA with no target REQ
 	tb.write32(kRegDTIME, 8);
 	tb.write32(kRegDCTRL, kDctrlHSKEN | kDctrlTIMEEN);
-	auto stalled = tb.cpu_cycle(kRegCDR, kSizByte, true, 0, 128);
+	auto stalled = tb.cpu_cycle(kRegIDR, kSizByte, true, 0, 128);
+	tb.write8(kRegMR, 0x00);
 	tb.check(stalled.berr, "Stalled bHSKEN=1 pDMA cycle past sDTIME must assert /BERR");
 }
 
@@ -443,17 +453,33 @@ void test_scsi_targets_and_dma(TestBench& tb) {
 		tb.check(false, "Mounted target 3 (AppleCD 300) failed selection");
 	}
 
+	// Clear post-mount Unit Attention on Target 3 before MODE SENSE(6)
 	if (tb.select_target(3)) {
-		tb.send_cdb({0x1A, 0x00, 0x30, 0x00, 32, 0x00});
+		tb.send_cdb({0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+		tb.read_status_and_msg();
+	}
+	if (tb.select_target(3)) {
+		tb.send_cdb({0x03, 0x00, 0x00, 0x00, 18, 0x00});
 		tb.write8(kRegTCR, 0x01);
-		uint8_t ms[32]{};
-		for (int i = 0; i < 32; ++i) {
+		for (int i = 0; i < 18; ++i) {
+			(void)tb.read8(kRegCDR);
+			tb.write8(kRegICR, kIcrACK);
+			tb.tick(4);
+			tb.write8(kRegICR, 0x00);
+		}
+		tb.read_status_and_msg();
+	}
+	if (tb.select_target(3)) {
+		tb.send_cdb({0x1A, 0x00, 0x30, 0x00, 36, 0x00});
+		tb.write8(kRegTCR, 0x01);
+		uint8_t ms[36]{};
+		for (int i = 0; i < 36; ++i) {
 			ms[i] = static_cast<uint8_t>(tb.read8(kRegCDR).data >> 24);
 			tb.write8(kRegICR, kIcrACK);
 			tb.tick(4);
 			tb.write8(kRegICR, 0x00);
 		}
-		tb.check(std::memcmp(&ms[12], "APPLE COMPUTER, INC", 19) == 0,
+		tb.check(std::memcmp(&ms[14], "APPLE COMPUTER, INC", 19) == 0,
 		         "MODE SENSE(6) page $30 must contain APPLE COMPUTER, INC");
 		tb.read_status_and_msg();
 	}
@@ -482,6 +508,23 @@ void test_scsi_targets_and_dma(TestBench& tb) {
 		tb.check(tb.read_status_and_msg() == 0x00, "READ TOC($43) should return GOOD");
 	}
 
+	// Clear Unit Attention on Target 1 first (per ANSI SCSI-2 post-mount UA)
+	if (tb.select_target(1)) {
+		tb.send_cdb({0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+		tb.read_status_and_msg();
+	}
+	if (tb.select_target(1)) {
+		tb.send_cdb({0x03, 0x00, 0x00, 0x00, 18, 0x00});
+		tb.write8(kRegTCR, 0x01);
+		for (int i = 0; i < 18; ++i) {
+			(void)tb.read8(kRegCDR);
+			tb.write8(kRegICR, kIcrACK);
+			tb.tick(4);
+			tb.write8(kRegICR, 0x00);
+		}
+		tb.read_status_and_msg();
+	}
+
 	// Unaligned 32-bit Bus-Master DMA WRITE(10) + READ(10): sDADDR=0x00010001, sDCNT=1024
 	for (uint32_t i = 0; i < 1024; ++i) {
 		tb.ram[0x00010001u + i] = static_cast<uint8_t>((i * 7 + 0xA5) & 0xFF);
@@ -490,13 +533,15 @@ void test_scsi_targets_and_dma(TestBench& tb) {
 		tb.send_cdb({0x2A, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x02, 0x00});
 		tb.write32(kRegDADDR, 0x00010001u);
 		tb.write32(kRegDCNT, 1024);
+		tb.write8(kRegTCR, 0x00); // DATA OUT
 		tb.write32(kRegDCTRL, kDctrlDMAEN | kDctrlINTREN);
-		tb.write8(kRegMR, kMrDMA);
+		tb.write8(kRegMR, kMrDMA | 0x08); // iDMA | iIEOP
 		tb.write8(kRegBSR, 0x00); // sDMA start
-		tb.tick(4096);
+		tb.tick(12000);
 		uint32_t dctrl = tb.read32(kRegDCTRL).data;
 		tb.check((dctrl & kDctrlSCSIP) != 0 && tb.dut.scsi_irq == 1,
 		         "Bus-Master DMA WRITE(10) should assert bSCSIP and scsi_irq on EOP");
+		(void)tb.read8(kRegRPIR);
 		for (uint32_t i = 0; i < 1024; ++i) {
 			if (tb.disks[1][4 * 512 + i] != tb.ram[0x00010001u + i]) {
 				tb.check(false, "Disk 1 image mismatch after unaligned Bus-Master DMA WRITE(10)");
@@ -511,16 +556,18 @@ void test_scsi_targets_and_dma(TestBench& tb) {
 		tb.send_cdb({0x28, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x01, 0x00});
 		tb.write32(kRegDADDR, 0x00020003u);
 		tb.write32(kRegDCNT, 512);
+		tb.write8(kRegTCR, 0x01); // DATA IN
 		tb.write32(kRegDCTRL, kDctrlDMAEN | kDctrlINTREN);
-		tb.write8(kRegMR, kMrDMA);
+		tb.write8(kRegMR, kMrDMA | 0x08); // iDMA | iIEOP
 		tb.write8(kRegRPIR, 0x00); // sIDMA start
-		tb.tick(4096);
+		tb.tick(12000);
 		for (uint32_t i = 0; i < 512; ++i) {
 			if (tb.ram[0x00020003u + i] != tb.disks[1][4 * 512 + i]) {
 				tb.check(false, "RAM mismatch after unaligned Bus-Master DMA READ(10)");
 				break;
 			}
 		}
+		(void)tb.read8(kRegRPIR);
 		tb.read_status_and_msg();
 	}
 
@@ -532,7 +579,7 @@ void test_scsi_targets_and_dma(TestBench& tb) {
 		tb.write32(kRegDCTRL, kDctrlDMAEN | kDctrlINTREN);
 		tb.write8(kRegMR, kMrDMA);
 		tb.write8(kRegRPIR, 0x00);
-		tb.tick(4096);
+		tb.tick(12000);
 		uint32_t dctrl = tb.read32(kRegDCTRL).data;
 		tb.check((dctrl & kDctrlSCSIP) != 0 && tb.dut.scsi_irq == 1,
 		         "Early STATUS phase mismatch must assert bSCSIP IRQ");

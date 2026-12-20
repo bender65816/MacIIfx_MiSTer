@@ -61,25 +61,15 @@ module nubus_jmfb_824
 	// 1. Reset Synchronizers (clk_80 and clk_vid_100)
 	// -------------------------------------------------------------------------
 	reg rst80_meta, rst80_sync;
-	always @(posedge clk_80 or posedge reset) begin
-		if (reset) begin
-			rst80_meta <= 1'b1;
-			rst80_sync <= 1'b1;
-		end else begin
-			rst80_meta <= 1'b0;
-			rst80_sync <= rst80_meta;
-		end
+	always @(posedge clk_80) begin
+		rst80_meta <= reset;
+		rst80_sync <= rst80_meta;
 	end
 
 	reg rstvid_meta, rstvid_sync;
-	always @(posedge clk_vid_100 or posedge reset) begin
-		if (reset) begin
-			rstvid_meta <= 1'b1;
-			rstvid_sync <= 1'b1;
-		end else begin
-			rstvid_meta <= 1'b0;
-			rstvid_sync <= rstvid_meta;
-		end
+	always @(posedge clk_vid_100) begin
+		rstvid_meta <= reset;
+		rstvid_sync <= rstvid_meta;
 	end
 
 	// -------------------------------------------------------------------------
@@ -170,7 +160,7 @@ module nubus_jmfb_824
 	reg in_vsync_meta, in_vsync_sync;
 	reg vbl_irq_pend;
 
-	always @(posedge clk_40 or posedge reset) begin
+	always @(posedge clk_40) begin
 		if (reset) begin
 			vbl_tog_meta  <= 1'b0;
 			vbl_tog_sync  <= 1'b0;
@@ -221,7 +211,7 @@ module nubus_jmfb_824
 	reg [31:0] vcpu_rdata_80;
 	reg        vcpu_done_meta, vcpu_done_sync, vcpu_done_prev;
 
-	always @(posedge clk_40 or posedge reset) begin
+	always @(posedge clk_40) begin
 		if (reset) begin
 			vcpu_done_meta <= 1'b0;
 			vcpu_done_sync <= 1'b0;
@@ -242,7 +232,7 @@ module nubus_jmfb_824
 
 	integer sw_i;
 
-	always @(posedge clk_40 or posedge reset) begin
+	always @(posedge clk_40) begin
 		if (reset) begin
 			slot_state      <= SLOT_IDLE;
 			slot_rdata_r    <= 32'h0;
@@ -514,7 +504,7 @@ module nubus_jmfb_824
 	endfunction
 
 	reg vcpu_go_meta, vcpu_go_sync, vcpu_go_prev;
-	always @(posedge clk_80 or posedge rst80_sync) begin
+	always @(posedge clk_80) begin
 		if (rst80_sync) begin
 			vcpu_go_meta <= 1'b0;
 			vcpu_go_sync <= 1'b0;
@@ -579,7 +569,7 @@ module nubus_jmfb_824
 	wire cp_w0_valid = !cp_w0_addr[17] && (!vcpu_lat_we || (cp_w0_be != 8'h00));
 	wire cp_w1_valid = !cp_w1_addr[17] && (!vcpu_lat_we || (cp_w1_be != 8'h00));
 
-	always @(posedge clk_80 or posedge rst80_sync) begin
+	always @(posedge clk_80) begin
 		if (rst80_sync) begin
 			vcpu_state       <= VCPU_IDLE;
 			vcpu_req_r       <= 1'b0;
@@ -756,7 +746,7 @@ module nubus_jmfb_824
 	reg  [9:0] rwords_meta80, rwords_80;
 	reg        mode24_meta80, mode24_80;
 
-	always @(posedge clk_80 or posedge rst80_sync) begin
+	always @(posedge clk_80) begin
 		if (rst80_sync) begin
 			pf_tog_meta   <= 1'b0;
 			pf_tog_sync   <= 1'b0;
@@ -808,7 +798,7 @@ module nubus_jmfb_824
 	wire [10:0] pf_words_raw   = mode24_80 ? {1'b0, rwords_80} : pf_words_lin;
 	wire  [9:0] pf_words_clamp = (pf_words_raw > 11'd512) ? 10'd512 : pf_words_raw[9:0];
 
-	always @(posedge clk_80 or posedge rst80_sync) begin
+	always @(posedge clk_80) begin
 		if (rst80_sync) begin
 			vscan_state       <= VSCAN_IDLE;
 			vscan_rd_req_r    <= 1'b0;
@@ -916,7 +906,7 @@ module nubus_jmfb_824
 	reg [15:0] vsp_meta_v, vsp_v;
 	reg [15:0] vfp_meta_v, vfp_v;
 
-	always @(posedge clk_vid_100 or posedge rstvid_sync) begin
+	always @(posedge clk_vid_100) begin
 		if (rstvid_sync) begin
 			csr_meta_v     <= 4'h0;  csr_v     <= 4'h0;
 			swic_meta_v    <= 1'b0;  swic_v    <= 1'b0;
@@ -998,7 +988,7 @@ module nubus_jmfb_824
 	reg        ce_pixel_r;
 	assign ce_pixel = ce_pixel_r;
 
-	always @(posedge clk_vid_100 or posedge rstvid_sync) begin
+	always @(posedge clk_vid_100) begin
 		if (rstvid_sync) begin
 			pix_acc    <= 12'd0;
 			ce_pixel_r <= 1'b0;
@@ -1132,7 +1122,7 @@ module nubus_jmfb_824
 	wire hs_0 = (h_cnt >= eff_h_act + eff_hfp) && (h_cnt < eff_h_act + eff_hfp + eff_hsp);
 	wire vs_0 = (v_cnt >= eff_v_act + eff_vfp) && (v_cnt < eff_v_act + eff_vfp + eff_vsp);
 
-	always @(posedge clk_vid_100 or posedge rstvid_sync) begin
+	always @(posedge clk_vid_100) begin
 		if (rstvid_sync) begin
 			h_cnt            <= 12'd0;
 			v_cnt            <= 11'd0;

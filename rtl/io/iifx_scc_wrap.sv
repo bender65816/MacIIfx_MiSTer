@@ -59,6 +59,9 @@ module iifx_scc_wrap (
 	wire scc_a_b = scc_access ? periph_addr[0] : a_b_lat;
 	wire scc_d_c = scc_access ? periph_addr[1] : d_c_lat;
 
+	reg        scc_rst_n;
+	always @(posedge clk_40) scc_rst_n <= !reset;
+
 	wire       scc_int_n;
 	wire       scc_wreq_a_n;
 	wire       scc_wreq_b_n;
@@ -88,7 +91,7 @@ module iifx_scc_wrap (
 		.sclk_en  (ce_3m6864),
 		.rtxca_en (rtxca_en),
 		.rtxcb_en (rtxcb_en),
-		.reset_n  (!reset),
+		.reset_n  (scc_rst_n),
 		.cs_n     (!periph_cs),
 		.rd_n     (!periph_rd),
 		.wr_n     (!periph_wr),

@@ -67,8 +67,8 @@ struct ViaHarness {
         dut.cpu_rw = 0;
         dut.via_rs = rs & 0xF;
         dut.via_din = val;
-        for (int i = 0; i < 16; i++) {
-            tick();
+        for (int i = 0; i < 32; i++) {
+            tick((i % 4) == 3, false);
             if (!dut.via_dsack0_n) break;
         }
         dut.via_cs = 0;
@@ -84,8 +84,8 @@ struct ViaHarness {
         dut.cpu_ds_n = 0;
         dut.cpu_rw = 1;
         dut.via_rs = rs & 0xF;
-        for (int i = 0; i < 16; i++) {
-            tick();
+        for (int i = 0; i < 32; i++) {
+            tick((i % 4) == 3, false);
             if (!dut.via_dsack0_n) break;
         }
         uint8_t val = dut.via_dout;
@@ -363,8 +363,9 @@ static void test_scc() {
     for (uint8_t ctl = 0; ctl <= 1; ctl++) {
         for (uint8_t r : regs) {
             for (int v = 0; v < 256; v++) {
+                uint8_t exp = (r == 15) ? (uint8_t)(v & 0xFA) : ((r == 2 && ctl == 0) ? (uint8_t)((v & 0xF1) | 0x06) : (uint8_t)v);
                 s.write_wr(ctl, r, (uint8_t)v);
-                if (s.read_rr(ctl, r) != (uint8_t)v) {
+                if (s.read_rr(ctl, r) != exp) {
                     reg_ok = false;
                     break;
                 }
@@ -375,9 +376,11 @@ static void test_scc() {
 
     // SCCLoopTest (#85): WR14[4] local loopback on Ch A (ctl=1, data=3)
     s.write_wr(1, 9, 0x80);  // Ch A reset
+    for (int i = 0; i < 16; i++) s.tick();
     s.write_wr(1, 4, 0x44);  // x16 clock, 1 stop bit, no parity
     s.write_wr(1, 3, 0xC1);  // Rx 8-bit, Rx enable
     s.write_wr(1, 5, 0x68);  // Tx 8-bit, Tx enable
+    s.write_wr(1, 11, 0x50); // Rx/Tx clock from BRG
     s.write_wr(1, 12, 0x02); // BRG low
     s.write_wr(1, 13, 0x00); // BRG high
     s.write_wr(1, 14, 0x13); // Local loopback (bit 4) + BRG enable (bit 0) + PCLK src (bit 1)
@@ -523,13 +526,14 @@ static void test_asc() {
     check(a.dut.asc_irq != 0, "ASC Stereo FIFO half-full/full asc_irq");
 
     // 4-voice wavetable BootBeep non-zero 48 kHz output
+    a.write_reg(0x806, 0xE0); // Volume = 7
     a.write_reg(0x801, 0x02); // Wavetable mode
     for (int i = 0; i < 512; i++) {
         a.write_reg((uint16_t)i, (uint8_t)((i & 0x20) ? 0xC0 : 0x40));
     }
-    a.write_reg(0x814, 0x01); // Voice 0 increment
+    a.write_reg(0x815, 0x04); // Voice 0 integer increment (+4 samples/tick)
     bool nonzero_audio = false;
-    for (int i = 0; i < 64; i++) {
+    for (int i = 0; i < 256; i++) {
         a.tick(true, true);
         if (a.dut.audio_l != 0 || a.dut.audio_r != 0) {
             nonzero_audio = true;

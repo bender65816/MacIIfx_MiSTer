@@ -238,6 +238,7 @@ module iifx_floppy_subsys (
 	// Dual Sony FDHD SuperDrive State (Drive 0 = /ENBL1, Drive 1 = /ENBL2)
 	// -------------------------------------------------------------------------
 	reg  [1:0] drv_disk_in;
+	reg  [1:0] drv_eject_lat;
 	reg  [1:0] drv_wp;
 	reg  [1:0] drv_dir;
 	reg  [1:0] drv_motor;
@@ -270,22 +271,22 @@ module iifx_floppy_subsys (
 			drive_sense = 1'b1;
 		end else begin
 			case ({eff_hdsel, eff_ca2, eff_ca1, eff_ca0})
-				4'b0000: drive_sense = drv_dir[active_drv];
-				4'b0001: drive_sense = ~drv_disk_in[active_drv];                    // /DiskInPlace
-				4'b0010: drive_sense = (drv_step_cnt[active_drv] == 9'd0);          // /StepBusy
-				4'b0011: drive_sense = ~drv_wp[active_drv];                         // /WRTPRT
-				4'b0100: drive_sense = (drv_cyl[active_drv] != 7'd0);               // /TK0
-				4'b0101: drive_sense = 1'b1;                                        // MFMDrive (FDHD)
-				4'b0110: drive_sense = 1'b1;                                        // DoubleSided
-				4'b0111: drive_sense = 1'b0;                                        // /DriveInstalled
-				4'b1000: drive_sense = ~drv_motor[active_drv];                      // /MotorOn
-				4'b1001: drive_sense = ~(drv_disk_in[active_drv] && drv_motor[active_drv]); // /Ready
-				4'b1010: drive_sense = drv_tach_cnt[9];                             // Tach
-				4'b1011: drive_sense = 1'b0;
-				4'b1100: drive_sense = 1'b1;
-				4'b1101: drive_sense = drv_mfm_mode[active_drv];                    // MFMModeOn
-				4'b1110: drive_sense = 1'b1;
-				4'b1111: drive_sense = ~drv_is_hd[active_drv];                      // 1MegMedia (0=1.44M HD)
+				4'b0000: drive_sense = drv_dir[active_drv];                                 // DirPrev
+				4'b0001: drive_sense = (drv_step_cnt[active_drv] == 9'd0);                  // /StepBusy (1=ready)
+				4'b0010: drive_sense = ~drv_motor[active_drv];                              // /MotorOn (0=on)
+				4'b0011: drive_sense = drv_eject_lat[active_drv];                           // EjectOn
+				4'b0100: drive_sense = 1'b0;                                                // RdData0
+				4'b0101: drive_sense = 1'b1;                                                // MFMDrive (FDHD)
+				4'b0110: drive_sense = 1'b1;                                                // DoubleSided
+				4'b0111: drive_sense = 1'b0;                                                // /DriveInstalled
+				4'b1000: drive_sense = ~drv_disk_in[active_drv];                            // /DiskInPlace (0=in)
+				4'b1001: drive_sense = ~drv_wp[active_drv];                                 // /WriteProtect (0=RO)
+				4'b1010: drive_sense = (drv_cyl[active_drv] != 7'd0);                       // /Track0 (0=trk0)
+				4'b1011: drive_sense = drv_tach_cnt[9];                                     // Tach / Index
+				4'b1100: drive_sense = 1'b1;                                                // RdData1
+				4'b1101: drive_sense = drv_mfm_mode[active_drv];                            // MFMModeOn
+				4'b1110: drive_sense = ~(drv_disk_in[active_drv] && drv_motor[active_drv]); // /Ready (0=ready)
+				4'b1111: drive_sense = drv_disk_in[active_drv] & ~drv_is_hd[active_drv];    // 1MegMedia (0=1.44M HD)
 			endcase
 		end
 	end
@@ -755,7 +756,8 @@ module iifx_floppy_subsys (
 			wr_crc_emit      <= 2'd0;
 			wr_crc_latched   <= 16'hFFFF;
 
-			drv_disk_in      <= 2'b00;
+			drv_disk_in        <= 2'b00;
+			drv_eject_lat      <= 2'b00;
 			drv_wp           <= 2'b00;
 			drv_dir          <= 2'b00;
 			drv_motor        <= 2'b00;
@@ -887,7 +889,12 @@ module iifx_floppy_subsys (
 						end
 					end
 					3'b010: drv_motor[active_drv]    <= ~eff_ca2;
-					3'b011: if (eff_ca2) drv_disk_in[active_drv] <= 1'b0;
+					3'b011: if (eff_ca2) begin
+						drv_disk_in[active_drv]   <= 1'b0;
+						drv_motor[active_drv]     <= 1'b0;
+						drv_eject_lat[active_drv] <= 1'b1;
+					end
+					3'b100: if (eff_ca2) drv_eject_lat[active_drv] <= 1'b0;
 					3'b101: drv_mfm_mode[active_drv] <= ~eff_ca2;
 					default: ;
 				endcase
@@ -899,7 +906,8 @@ module iifx_floppy_subsys (
 			img_mounted_d <= img_mounted;
 			for (i = 0; i < 2; i = i + 1) begin
 				if (img_mounted[i] && !img_mounted_d[i]) begin
-					drv_disk_in[i] <= 1'b0;
+					drv_disk_in[i]   <= 1'b0;
+					drv_eject_lat[i] <= 1'b0;
 					if (img_size != 64'd0) begin
 						mount_pending[i] <= 1'b1;
 						mount_ro[i]      <= img_readonly;
@@ -994,14 +1002,14 @@ module iifx_floppy_subsys (
 						if (periph_rd && !iwm_q7 && !iwm_q6 && iwm_motor_on)
 							iwm_rd_latch <= 8'h00;
 
-						// IWM write data when Q7=1, Q6=1, MotorOn=1
-						if (periph_wr && iwm_q7 && iwm_q6 && iwm_motor_on) begin
+						// IWM write data when Q7=1 (including write to q7H $F), Q6=1, MotorOn=1
+						if (periph_wr && (iwm_q7 || (periph_addr == 4'hF)) && (periph_addr != 4'hE) && iwm_q6 && iwm_motor_on) begin
 							iwm_wr_latch   <= periph_wdata;
 							iwm_wr_pending <= 1'b1;
 						end
 
-						// IWM -> ISM switch sequence: {L7, L6, MotorOn} == 3'b110, 4x write to q7H ($F) with bit6 = 1,0,1,1
-						if (periph_wr && (periph_addr == 4'hF) && iwm_q7 && iwm_q6 && !iwm_motor_on) begin
+						// IWM -> ISM switch sequence: {L7, L6, MotorOn} == 3'b110 (q7H $F sets L7=1 immediately), 4x write with bit6 = 1,0,1,1
+						if (periph_wr && (periph_addr == 4'hF) && iwm_q6 && !iwm_motor_on) begin
 							iwm_mode_reg <= periph_wdata[4:0];
 							case (ism_seq)
 								2'd0: ism_seq <= periph_wdata[6] ? 2'd1 : 2'd0;

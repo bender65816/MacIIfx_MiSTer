@@ -212,10 +212,12 @@ struct IopHarness {
     Sim& sim;
     explicit IopHarness(Sim& s) : sim(s) {}
 
+    uint64_t cyc_cnt = 0;
     void step_iop(int cycles = 1) {
         for (int i = 0; i < cycles; ++i) {
+            ++cyc_cnt;
             sim.dut.iop_ce_15m6 = 1;
-            sim.dut.iop_ce_1m9584 = (i % 8 == 0) ? 1 : 0;
+            sim.dut.iop_ce_1m9584 = (cyc_cnt % 8 == 0) ? 1 : 0;
             sim.tick();
         }
         sim.dut.iop_ce_15m6 = 0;

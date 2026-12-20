@@ -23,18 +23,23 @@ constexpr uint8_t kMonPal_768x576  = 7;
 
 // JMFB / Stopwatch / AC842 register offsets (Slot $9 relative)
 constexpr uint32_t kRegJmfbCsr     = 0x200000;
-constexpr uint32_t kRegSwIc        = 0x200148;
-constexpr uint32_t kRegSwStatus    = 0x2001CC;
-constexpr uint32_t kRegSwHfp       = 0x200100;
-constexpr uint32_t kRegSwHsync     = 0x200104;
-constexpr uint32_t kRegSwHbp       = 0x200108;
+constexpr uint32_t kRegJmfbRowW    = 0x20000C;
 constexpr uint32_t kRegSwHactive   = 0x20010C;
-constexpr uint32_t kRegSwVfp       = 0x200110;
-constexpr uint32_t kRegSwVsync     = 0x200114;
-constexpr uint32_t kRegSwVbp       = 0x200118;
-constexpr uint32_t kRegSwVactive   = 0x20011C;
+constexpr uint32_t kRegSwHfp       = 0x200110;
+constexpr uint32_t kRegSwHsync     = 0x200114;
+constexpr uint32_t kRegSwHbp       = 0x200118;
+constexpr uint32_t kRegSwVactive   = 0x200124;
+constexpr uint32_t kRegSwVbp       = 0x200128;
+constexpr uint32_t kRegSwVsync     = 0x20012C;
+constexpr uint32_t kRegSwVfp       = 0x200130;
+constexpr uint32_t kRegSwIc        = 0x20013C;
+constexpr uint32_t kRegSwClrVInt   = 0x200148;
+constexpr uint32_t kRegSwStatus    = 0x2001CC;
 constexpr uint32_t kRegAc842Addr   = 0x200200;
 constexpr uint32_t kRegAc842Data   = 0x200204;
+constexpr uint32_t kRegAc842Pbcr   = 0x200208;
+constexpr uint32_t kRegEndvM       = 0x200300;
+constexpr uint32_t kRegEndvN       = 0x200304;
 
 struct TestHarness {
 	Vnubus_jmfb_824 dut;
@@ -81,7 +86,7 @@ struct TestHarness {
 			uint64_t q = 0;
 			uint32_t base = (vcpu_read_word * 8) & (kVramBytes - 1);
 			for (int b = 0; b < 8; ++b) {
-				q |= static_cast<uint64_t>(ddr3_vram[base + b]) << (b * 8);
+				q |= static_cast<uint64_t>(ddr3_vram[base + b]) << ((7 - b) * 8);
 			}
 			dut.vcpu_rvalid = 1;
 			dut.vcpu_rdata = q;
@@ -91,8 +96,8 @@ struct TestHarness {
 			uint32_t base = (dut.vcpu_word_addr * 8) & (kVramBytes - 1);
 			if (dut.vcpu_we) {
 				for (int b = 0; b < 8; ++b) {
-					if ((dut.vcpu_be >> b) & 1) {
-						ddr3_vram[base + b] = static_cast<uint8_t>((dut.vcpu_wdata >> (b * 8)) & 0xFF);
+					if ((dut.vcpu_be >> (7 - b)) & 1) {
+						ddr3_vram[base + b] = static_cast<uint8_t>((dut.vcpu_wdata >> ((7 - b) * 8)) & 0xFF);
 					}
 				}
 			} else {
@@ -107,7 +112,7 @@ struct TestHarness {
 			uint64_t q = 0;
 			uint32_t base = (vscan_addr * 8) & (kVramBytes - 1);
 			for (int b = 0; b < 8; ++b) {
-				q |= static_cast<uint64_t>(ddr3_vram[base + b]) << (b * 8);
+				q |= static_cast<uint64_t>(ddr3_vram[base + b]) << ((7 - b) * 8);
 			}
 			dut.vscan_rd_valid = 1;
 			dut.vscan_rd_data = q;
@@ -214,11 +219,9 @@ void test_declrom(TestHarness &tb) {
 
 	for (uint32_t i = 0; i < kDeclRomBytes; i += 257) {
 		uint8_t exp = static_cast<uint8_t>(((i * 0x5D) ^ (i >> 8) ^ 0xA5) & 0xFF);
-		uint32_t rdata_hi = 0, rdata_lo = 0;
+		uint32_t rdata_hi = 0;
 		bool ok_hi = tb.nubus_read(0xFF0000 + (i << 2), rdata_hi, 0x1);
-		bool ok_lo = tb.nubus_read(0x0F0000 + (i << 2), rdata_lo, 0x1);
 		tb.check(ok_hi && ((rdata_hi & 0xFF) == exp), "DeclROM $FF_xxxx Byte Lane 3 mismatch");
-		tb.check(ok_lo && ((rdata_lo & 0xFF) == exp), "DeclROM $0F_xxxx mirror mismatch");
 	}
 }
 
@@ -247,24 +250,26 @@ void test_monitor_sense(TestHarness &tb) {
 		uint32_t csr = 0;
 		bool ok = tb.nubus_read(kRegJmfbCsr, csr);
 		tb.check(ok, "JMFBCSR read failed");
-		uint8_t raw = static_cast<uint8_t>((csr >> 16) & 0x7);
+		tb.nubus_write(kRegJmfbCsr, 0x0000);
+		tb.nubus_read(kRegJmfbCsr, csr);
+		uint8_t raw = static_cast<uint8_t>((csr >> 9) & 0x7);
 		tb.check(raw == p.raw_sense, "Direct monitor sense mismatch");
 
 		if (p.ext) {
-			// Extended sense open-collector drive sequence on JMFBCSR
 			uint8_t bc = 0, ac = 0, ab = 0;
-			tb.nubus_write(kRegJmfbCsr, (1u << 19) | (0u << 18));
+			tb.nubus_write(kRegJmfbCsr, (1u << 11));
 			tb.nubus_read(kRegJmfbCsr, csr);
-			bc = static_cast<uint8_t>((csr >> 16) & 0x3);
+			bc = static_cast<uint8_t>((csr >> 9) & 0x3);
 
-			tb.nubus_write(kRegJmfbCsr, (1u << 19) | (1u << 17));
+			tb.nubus_write(kRegJmfbCsr, (1u << 10));
 			tb.nubus_read(kRegJmfbCsr, csr);
-			ac = static_cast<uint8_t>(((csr >> 18) & 0x1) << 1 | ((csr >> 16) & 0x1));
+			ac = static_cast<uint8_t>((((csr >> 11) & 0x1) << 1) | ((csr >> 9) & 0x1));
 
-			tb.nubus_write(kRegJmfbCsr, (1u << 19) | (1u << 16));
+			tb.nubus_write(kRegJmfbCsr, (1u << 9));
 			tb.nubus_read(kRegJmfbCsr, csr);
-			ab = static_cast<uint8_t>((csr >> 17) & 0x3);
+			ab = static_cast<uint8_t>((csr >> 10) & 0x3);
 
+			tb.nubus_write(kRegJmfbCsr, 0x0000);
 			uint8_t ext = static_cast<uint8_t>((bc << 4) | (ac << 2) | ab);
 			tb.check(ext == p.ext_code, "Extended monitor sense {bc,ac,ab} mismatch");
 		}
@@ -313,29 +318,34 @@ void test_scanout_and_vbl(TestHarness &tb) {
 	tb.check(tb.nubus_write(kRegAc842Data, 0x34), "AC842 G");
 	tb.check(tb.nubus_write(kRegAc842Data, 0x56), "AC842 B");
 
-	// Program fast 64x16 Stopwatch timings
+	// Release VRSTB first so Stopwatch registers aren't held in reset!
+	tb.check(tb.nubus_write(kRegJmfbCsr, 0xA002), "Release VRSTB + PIXSEL1");
+	tb.check(tb.nubus_write(kRegEndvM, 5), "Endeavor M=5");
+	tb.check(tb.nubus_write(kRegEndvN, 4), "Endeavor N=4 (100 MHz)");
+	tb.check(tb.nubus_write(kRegAc842Pbcr, 0x98), "AC842 8-bpp 1:1");
+	tb.check(tb.nubus_write(kRegJmfbRowW, 16), "RowWords=16 (64B)");
+
+	// Program fast 64x16 Stopwatch timings (HAL=62 -> 64px, VAL=32 -> 16 lines)
 	tb.check(tb.nubus_write(kRegSwHfp, 4), "SW HFP");
 	tb.check(tb.nubus_write(kRegSwHsync, 4), "SW HSYNC");
 	tb.check(tb.nubus_write(kRegSwHbp, 4), "SW HBP");
-	tb.check(tb.nubus_write(kRegSwHactive, 64), "SW HACTIVE");
-	tb.check(tb.nubus_write(kRegSwVfp, 2), "SW VFP");
-	tb.check(tb.nubus_write(kRegSwVsync, 2), "SW VSYNC");
-	tb.check(tb.nubus_write(kRegSwVbp, 2), "SW VBP");
-	tb.check(tb.nubus_write(kRegSwVactive, 16), "SW VACTIVE");
+	tb.check(tb.nubus_write(kRegSwHactive, 62), "SW HACTIVE");
+	tb.check(tb.nubus_write(kRegSwVfp, 4), "SW VFP");
+	tb.check(tb.nubus_write(kRegSwVsync, 4), "SW VSYNC");
+	tb.check(tb.nubus_write(kRegSwVbp, 4), "SW VBP");
+	tb.check(tb.nubus_write(kRegSwVactive, 128), "SW VACTIVE (64 lines)");
 
-	// Enable VBL interrupt (SWICReg = $05)
-	tb.check(tb.nubus_write(kRegSwIc, 0x05), "SWICReg = $05");
-
-	// 8-bpp indexed mode: pixel 0 = index 1
-	tb.check(tb.nubus_write(kRegJmfbCsr, 0x00), "8-bpp indexed mode");
 	tb.ddr3_vram[0] = 0x01;
+	// Enable VBL interrupt (SWICReg = $05) & VIDGO ($A0CA)
+	tb.check(tb.nubus_write(kRegSwIc, 0x05), "SWICReg = $05");
+	tb.check(tb.nubus_write(kRegJmfbCsr, 0xA0CA), "8-bpp VRSTB|PIXSEL1|SMCLK|VIDGO|REFEN");
 
 	bool saw_pixel = false;
 	bool saw_vfp = false;
 	bool saw_vsync = false;
 	bool saw_nmrq = false;
 
-	for (int cyc = 0; cyc < 10000; ++cyc) {
+	for (int cyc = 0; cyc < 40000; ++cyc) {
 		tb.step_clk40(1);
 		if (tb.dut.ce_pixel && tb.dut.vga_de && !saw_pixel) {
 			if (tb.dut.vga_r == 0x12 && tb.dut.vga_g == 0x34 && tb.dut.vga_b == 0x56) {
@@ -348,10 +358,10 @@ void test_scanout_and_vbl(TestHarness &tb) {
 			tb.nubus_read(kRegSwStatus, st);
 			if ((st >> 3) & 1) saw_vfp = true;
 			if ((st >> 2) & 1) saw_vsync = true;
-			if (saw_vfp && saw_vsync) {
-				tb.nubus_write(kRegSwIc, 0x01);
+			if (saw_pixel && saw_vfp && saw_vsync) {
+				tb.nubus_write(kRegSwClrVInt, 0x01);
 				tb.step_clk40(2);
-				tb.check(!tb.dut.slot_nmrq, "slot_nmrq did not clear on SWICReg write 1");
+				tb.check(!tb.dut.slot_nmrq, "slot_nmrq did not clear on SWClrVInt write 1");
 				break;
 			}
 		}

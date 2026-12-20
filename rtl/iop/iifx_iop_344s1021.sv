@@ -282,7 +282,7 @@ module iifx_iop_344s1021 (
 	// ------------------------------------------------------------------------
 	always_comb begin
 		if (cpu_sel_sram) begin
-			cpu_din = cpu_sram_q;
+			cpu_din = (sram_owner_prev == SOWN_CPU_RD) ? sram_rdata : cpu_sram_q;
 		end else if (cpu_sel_periph) begin
 			cpu_din = bypass_en ? 8'hFF : cpu_periph_q;
 		end else begin
