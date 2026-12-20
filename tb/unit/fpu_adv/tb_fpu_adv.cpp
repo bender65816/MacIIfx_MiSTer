@@ -68,15 +68,15 @@ public:
 	}
 
 	void tick() {
-		dut->clk_80 = 0;
-		dut->clk_40 = 0;
-		dut->eval();
 		dut->clk_80 = 1;
-		dut->eval();
-		dut->clk_80 = 0;
 		dut->clk_40 = 1;
 		dut->eval();
+		dut->clk_80 = 0;
+		dut->eval();
 		dut->clk_80 = 1;
+		dut->clk_40 = 0;
+		dut->eval();
+		dut->clk_80 = 0;
 		dut->eval();
 	}
 
@@ -135,8 +135,10 @@ public:
 			ram_write32(vec * 4, handler);
 			uint32_t p = handler;
 			ram_write16(p, 0x23FC); p += 2; // MOVE.L #imm, (abs.L)
-			ram_write32(p, vec);    p += 4;
-			ram_write32(p, MAILBOX_EXC); p += 4;
+			ram_write16(p, uint16_t(vec >> 16)); p += 2;
+			ram_write16(p, uint16_t(vec & 0xFFFF)); p += 2;
+			ram_write16(p, uint16_t(MAILBOX_EXC >> 16)); p += 2;
+			ram_write16(p, uint16_t(MAILBOX_EXC & 0xFFFF)); p += 2;
 			ram_write16(p, 0x4E72); p += 2; // STOP #$2700
 			ram_write16(p, 0x2700);
 		};
@@ -146,6 +148,7 @@ public:
 	}
 
 	bool run_program(const std::vector<uint16_t> &words, int max_cycles = 50000) {
+		dut->reset = 1;
 		clear_ram();
 		setup_vectors();
 
@@ -156,13 +159,15 @@ public:
 		}
 		// Append: MOVE.L #DONE_MAGIC, (MAILBOX_DONE).L ; STOP #$2700
 		ram_write16(addr, 0x23FC); addr += 2;
-		ram_write32(addr, DONE_MAGIC); addr += 4;
-		ram_write32(addr, MAILBOX_DONE); addr += 4;
+		ram_write16(addr, uint16_t(DONE_MAGIC >> 16)); addr += 2;
+		ram_write16(addr, uint16_t(DONE_MAGIC & 0xFFFF)); addr += 2;
+		ram_write16(addr, uint16_t(MAILBOX_DONE >> 16)); addr += 2;
+		ram_write16(addr, uint16_t(MAILBOX_DONE & 0xFFFF)); addr += 2;
 		ram_write16(addr, 0x4E72); addr += 2;
 		ram_write16(addr, 0x2700);
 
 		dut->reset = 1;
-		for (int i = 0; i < 10; i++) tick();
+		for (int i = 0; i < 16; i++) tick();
 		dut->reset = 0;
 
 		for (int i = 0; i < max_cycles; i++) {
@@ -178,7 +183,9 @@ public:
 			pass_cnt++;
 		} else {
 			fail_cnt++;
-			std::printf("FAIL: %s\n", name);
+			std::printf("FAIL: %s (PC=0x%08X EXC=%u DONE=0x%08X D0=0x%08X D1=0x%08X D2=0x%08X)\n",
+			            name, dut->dbg_pc, ram_read32(MAILBOX_EXC), ram_read32(MAILBOX_DONE),
+			            ram_read32(DATA_BASE), ram_read32(DATA_BASE+4), ram_read32(DATA_BASE+8));
 		}
 	}
 };
@@ -308,7 +315,7 @@ int main(int argc, char **argv) {
 		int n = static_cast<int>(sizeof(cases) / sizeof(cases[0]));
 		for (int i = 0; i < n; i++) {
 			emit_fmovecr(p, cases[i].idx, 0);
-			emit_fmove_fp_to_mem(p, 3 /* .X */, 0, 0);
+			emit_fmove_fp_to_mem(p, 2 /* .X */, 0, 0);
 			// ADDA.L #12, A0
 			p.push_back(0xD1FC); p.push_back(0x0000); p.push_back(0x000C);
 		}
@@ -329,13 +336,14 @@ int main(int argc, char **argv) {
 		emit_fop_fp_fp(p, 0x1D, 0, 3);  // FCOS FP0 -> FP3
 		emit_fsincos_fp(p, 1, 5, 4);    // FSINCOS FP1, FP5:FP4 (FP4=sin, FP5=cos)
 		emit_lea_abs(p, 0, DATA_BASE);
-		emit_fmove_fp_to_mem(p, 3, 2, 0);
+		emit_fmove_fp_to_mem(p, 2, 2, 0);
 		p.push_back(0xD1FC); p.push_back(0x0000); p.push_back(0x000C);
-		emit_fmove_fp_to_mem(p, 3, 3, 0);
+		emit_fmove_fp_to_mem(p, 2, 3, 0);
 		p.push_back(0xD1FC); p.push_back(0x0000); p.push_back(0x000C);
-		emit_fmove_fp_to_mem(p, 3, 4, 0);
+		emit_fmove_fp_to_mem(p, 2, 4, 0);
 		p.push_back(0xD1FC); p.push_back(0x0000); p.push_back(0x000C);
-		emit_fmove_fp_to_mem(p, 3, 5, 0);
+		emit_fmove_fp_to_mem(p, 2, 5, 0);
+		p.push_back(0xD1FC); p.push_back(0x0000); p.push_back(0x000C);
 		// FREM: 10.0 FREM 3.0 (via 10.0 / 3.0 -> Q=3, rem=1.0)
 		emit_fmove_ctrl_to_mem(p, 2 /* FPSR */, 0);
 		bool ok = tb.run_program(p);

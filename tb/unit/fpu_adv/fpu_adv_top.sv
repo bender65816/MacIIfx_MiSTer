@@ -27,7 +27,7 @@ module fpu_adv_top (
 	wire [31:0] d_o;
 	wire        d_oe;
 
-	wire        fpu_cs = (fc == 3'b111) && (a[19:16] == 4'b0010) && (a[15:13] == 3'b001);
+	wire        fpu_cs = !as_n && (fc == 3'b111) && (a[19:16] == 4'b0010) && (a[15:13] == 3'b001);
 	wire [31:0] fpu_rdata;
 	wire        fpu_dsack0_n;
 	wire        fpu_dsack1_n;
@@ -75,19 +75,29 @@ module fpu_adv_top (
 		endcase
 	end
 
+	reg         ram_ack;
+	reg  [31:0] ram_bus_rdata;
+
 	always @(posedge clk_40) begin
 		if (ram_wr_en) begin
 			ram[ram_wr_addr] <= ram_wr_data;
-		end else if (!as_n && !ds_n && !rw && (fc != 3'b111)) begin
-			if (be[3]) ram[a[15:2]][31:24] <= d_o[31:24];
-			if (be[2]) ram[a[15:2]][23:16] <= d_o[23:16];
-			if (be[1]) ram[a[15:2]][15:8]  <= d_o[15:8];
-			if (be[0]) ram[a[15:2]][7:0]   <= d_o[7:0];
+		end
+		if (reset || as_n || (fc == 3'b111)) begin
+			ram_ack <= 1'b0;
+		end else if (!ds_n && !ram_ack) begin
+			ram_ack <= 1'b1;
+			if (rw) begin
+				ram_bus_rdata <= ram[a[15:2]];
+			end else begin
+				if (be[3]) ram[a[15:2]][31:24] <= d_o[31:24];
+				if (be[2]) ram[a[15:2]][23:16] <= d_o[23:16];
+				if (be[1]) ram[a[15:2]][15:8]  <= d_o[15:8];
+				if (be[0]) ram[a[15:2]][7:0]   <= d_o[7:0];
+			end
 		end
 	end
 
-	wire [31:0] ram_bus_rdata = ram[a[15:2]];
-	wire        ram_sel = !as_n && (fc != 3'b111);
+	wire        ram_sel = !as_n && (fc != 3'b111) && ram_ack;
 	wire        cpu_space_unmapped = !as_n && (fc == 3'b111) && !fpu_cs;
 
 	wire [31:0] d_i = fpu_cs ? fpu_rdata : (ram_sel ? ram_bus_rdata : 32'h0);

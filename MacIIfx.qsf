@@ -54,6 +54,10 @@ set_global_assignment -name SEED 1
 set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|iifx_machine:machine|ap030_top:cpu"
 set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu|iifx_machine:machine|ap030_top:cpu"
 
+set_global_assignment -name SEARCH_PATH rtl/cpu/ap68030
+set_global_assignment -name SEARCH_PATH rtl/cpu/ap68030/core
+set_global_assignment -name SEARCH_PATH rtl/fpu
+
 source sys/sys.tcl
 source sys/sys_analog.tcl
 source files.qip
