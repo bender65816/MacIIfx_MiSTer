@@ -329,10 +329,10 @@ module via6522 (
                         if (pcr[3:1] == 3'b101) ca2_pulse_low <= 1'b1;
                     end
                     4'h4: begin
-                        if (!t1_fired_cycle) ifr[6] <= 1'b0;
+                        if (!(t1_fired_cycle && !ph0_en)) ifr[6] <= 1'b0;
                     end
                     4'h8: begin
-                        if (!t2_fired_cycle) ifr[5] <= 1'b0;
+                        if (!(t2_fired_cycle && !ph0_en)) ifr[5] <= 1'b0;
                     end
                     4'hA: begin
                         ifr[2] <= 1'b0;
@@ -375,12 +375,12 @@ module via6522 (
                         t1_reload_cycle <= 1'b0;
                         t1_fired_cycle  <= 1'b0;
                         t1_pb7          <= 1'b0;
-                        if (!t1_fired_cycle) ifr[6] <= 1'b0;
+                        if (!(t1_fired_cycle && !ph0_en)) ifr[6] <= 1'b0;
                     end
                     4'h6: t1l_l <= din;
                     4'h7: begin
                         t1l_h <= din;
-                        if (!t1_fired_cycle) ifr[6] <= 1'b0;
+                        if (!(t1_fired_cycle && !ph0_en)) ifr[6] <= 1'b0;
                     end
                     4'h8: t2l_l <= din;
                     4'h9: begin
@@ -388,7 +388,7 @@ module via6522 (
                         t2_armed       <= 1'b1;
                         t2_fired_cycle <= 1'b0;
                         t2_sr_reload   <= 1'b0;
-                        if (!t2_fired_cycle) ifr[5] <= 1'b0;
+                        if (!(t2_fired_cycle && !ph0_en)) ifr[5] <= 1'b0;
                     end
                     4'hA: begin
                         sr     <= din;
@@ -416,8 +416,8 @@ module via6522 (
                         if (din[2])                    ifr[2] <= 1'b0;
                         if (din[3] && (sr_en || !cb2_edge)) ifr[3] <= 1'b0;
                         if (din[4] && (sr_en || !cb1_edge)) ifr[4] <= 1'b0;
-                        if (din[5] && !t2_fired_cycle) ifr[5] <= 1'b0;
-                        if (din[6] && !t1_fired_cycle) ifr[6] <= 1'b0;
+                        if (din[5] && !(t2_fired_cycle && !ph0_en)) ifr[5] <= 1'b0;
+                        if (din[6] && !(t1_fired_cycle && !ph0_en)) ifr[6] <= 1'b0;
                     end
                     4'hE: begin
                         if (din[7])
