@@ -338,6 +338,8 @@ always @(posedge clk)
 // accepted: a register kept with every state assignment (acc_r: the state
 // it goes to is one of these), so the core's holds start from a flip-flop
 // and not from a decode of the state register; checked in simulation
+reg   [4:0] sh_ret;           // staged shifter return state
+reg   [4:0] nz_ret;
 wire acc_dec = (fst == F_ADDX) || (fst == F_MULT) ||
                (fst == F_SHR && sh_ret == F_ADDX) ||
                (fst == F_DIVL) || (fst == F_SQRTL) ||
@@ -413,7 +415,6 @@ reg   [6:0] loop_n;
 reg [127:60] mul_pd;          // registered 64x64 DSP product bits [127:60] (mantissa + G/R)
 reg          mul_pd_sticky;   // registered OR-reduction of product bits [59:0] (sticky S)
 (* altera_attribute = "-name MAX_FANOUT 24" *) reg   [3:0] op_kind;          // 0 none, 1 add, 2 mul, 3 div, 4 sqrt
-reg   [4:0] sh_ret;           // staged shifter return state
 reg   [1:0] r_pr;             // rounding precision latched for F_UNFL
 reg         mv_st;            // a move's F_ROUND starts: record its exception shadow
 // a datatype or unimplemented-instruction frame is captured in F_CAP, the
@@ -428,7 +429,6 @@ reg         cap_unimp, cap_t, cap_e1, cap_pk;
 // shifts by it -- the count and the shift in one cycle, with the select
 // before and the result multiplexer after, did not close at 60 MHz
 (* altera_attribute = "-name MAX_FANOUT 16" *) reg   [6:0] nlz_q;
-reg   [4:0] nz_ret;
 reg signed [17:0] e_w;        // working exponent (wrap safe)
 // F_BIN's operand compares, registered from the operand registers every
 // cycle.  F_BIN spends its first cycle (bin_h clear) writing nothing, so
@@ -848,6 +848,7 @@ always @* begin : dsq
 	ds_rem = ds_q2 ? d2[68:0] : r2b;
 end
 
+wire pipe_issue;
 assign pbusy = p1_v || p2_v || p3_v || p4_v || p5_v || p6_v || pcap_r;
 assign pdone = pipe_issue;
 
@@ -979,7 +980,7 @@ assign okv_next = okv_n;
 // (not in FRESTORE's unimplemented-frame cycle at all: the frame's
 // resume decode stays off the dispatch, and with it the core's stall path;
 // a request then goes to the state machine)
-wire pipe_issue = (PIPE != 0) && ce && rq && (fst == F_IDLE) &&
+assign pipe_issue = (PIPE != 0) && ce && rq && (fst == F_IDLE) &&
                   !pend_capture && !frestore_unimp &&
                   !fstate_unimp && !fstate_e1 && !fstate_busy && !fstate_resig &&
                   (fpcr[15:8] == 8'd0) && qs[2] && q_aok && q_bok;
