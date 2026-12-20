@@ -8,6 +8,10 @@ simulation/
 obj_dir/
 tb/**/obj_dir/
 tb/**/sim_*
+!tb/**/*.sv
+!tb/**/*.v
+!tb/**/*.cpp
+!tb/**/*.h
 *.rbf
 *.sof
 *.pof
@@ -40,3 +44,4 @@ tb/**/sim_*
 *.jpg
 .DS_Store
 tb/**/build/
+tb/system/obj_dir/

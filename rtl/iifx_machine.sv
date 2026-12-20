@@ -85,6 +85,9 @@ module iifx_machine
 	output wire        [31:0] dbg_pc
 );
 
+	// -------------------------------------------------------------------------
+	// 1. Exact Zero-PPM Synchronous Clock-Enable Tree (clk_40 = 40.000000 MHz)
+	// -------------------------------------------------------------------------
 	iifx_ce_t ce;
 	iifx_clocks u_clocks (
 		.clk_40 (clk_40),
@@ -92,29 +95,302 @@ module iifx_machine
 		.ce     (ce)
 	);
 
-	// Placeholder Wave 0 pass-throughs (wired completely in Wave 2 integration)
-	assign ioctl_wait    = 1'b0;
-	assign sd_lba[6]     = 32'h0;
-	assign sd_blk_cnt[6] = 6'd0;
-	assign sd_rd[6]      = 1'b0;
-	assign sd_wr[6]      = 1'b0;
-	assign sd_buff_din[6]= 16'h0;
+	// -------------------------------------------------------------------------
+	// 2. ROM Download Engine (boot0.rom 512 KB -> DDR3, boot1.rom 16/32 KB -> M10K)
+	//    Also supports combined 512 KB + 16/32 KB boot.rom on ioctl_index == 0.
+	// -------------------------------------------------------------------------
+	wire is_sysrom_dl  = ioctl_download && (ioctl_index[5:0] == 6'd0) && (ioctl_addr < 27'h008_0000);
+	wire is_declrom_dl = ioctl_download && (
+		(ioctl_index[5:0] == 6'd1) ||
+		((ioctl_index[5:0] == 6'd0) && (ioctl_addr >= 27'h008_0000))
+	);
 
-	wire [31:0] cpu_a, cpu_do, cpu_di;
+	// DeclROM 16-bit WIDE=1 -> two 8-bit M10K byte writes
+	logic        decl_pend_hi;
+	logic [13:0] decl_hi_addr;
+	logic  [7:0] decl_hi_byte;
+	logic        declrom_wr;
+	logic [13:0] declrom_addr;
+	logic  [7:0] declrom_wdata;
+
+	// System ROM 16-bit WIDE=1 -> clk_80 DDR3 64-bit word write (big-endian byte packing)
+	logic        rom_ld_busy;
+	logic        rom_ld_tog_40;
+	logic [15:0] rom_ld_word_addr;
+	logic  [7:0] rom_ld_be;
+	logic [63:0] rom_ld_data;
+
+	logic        rom_done_tog_80;
+	logic        rom_done_meta, rom_done_sync, rom_done_prev;
+	wire         rom_done_40 = (rom_done_sync != rom_done_prev);
+
+	initial begin
+		decl_pend_hi     = 1'b0;
+		decl_hi_addr     = 14'h0;
+		decl_hi_byte     = 8'h00;
+		declrom_wr       = 1'b0;
+		declrom_addr     = 14'h0;
+		declrom_wdata    = 8'h00;
+		rom_ld_busy      = 1'b0;
+		rom_ld_tog_40    = 1'b0;
+		rom_ld_word_addr = 16'h0;
+		rom_ld_be        = 8'h00;
+		rom_ld_data      = 64'h0;
+		rom_done_meta    = 1'b0;
+		rom_done_sync    = 1'b0;
+		rom_done_prev    = 1'b0;
+	end
+
+	wire [15:0] ioctl_be16 = {ioctl_dout[7:0], ioctl_dout[15:8]};
+
+	always @(posedge clk_40) begin
+		rom_done_meta <= rom_done_tog_80;
+		rom_done_sync <= rom_done_meta;
+		rom_done_prev <= rom_done_sync;
+
+		declrom_wr <= 1'b0;
+
+		if (cold_reset) begin
+			decl_pend_hi <= 1'b0;
+			rom_ld_busy  <= 1'b0;
+		end else begin
+			if (rom_done_40) begin
+				rom_ld_busy <= 1'b0;
+			end
+
+			if (decl_pend_hi) begin
+				declrom_wr    <= 1'b1;
+				declrom_addr  <= decl_hi_addr;
+				declrom_wdata <= decl_hi_byte;
+				decl_pend_hi  <= 1'b0;
+			end else if (ioctl_wr && is_declrom_dl) begin
+				declrom_wr    <= 1'b1;
+				declrom_addr  <= {ioctl_addr[13:1], 1'b0};
+				declrom_wdata <= ioctl_dout[7:0];
+				decl_pend_hi  <= 1'b1;
+				decl_hi_addr  <= {ioctl_addr[13:1], 1'b1};
+				decl_hi_byte  <= ioctl_dout[15:8];
+			end else if (ioctl_wr && is_sysrom_dl && !rom_ld_busy) begin
+				rom_ld_busy      <= 1'b1;
+				rom_ld_word_addr <= ioctl_addr[18:3];
+				rom_ld_data      <= {4{ioctl_be16}};
+				case (ioctl_addr[2:1])
+					2'b00: rom_ld_be <= 8'b1100_0000;
+					2'b01: rom_ld_be <= 8'b0011_0000;
+					2'b10: rom_ld_be <= 8'b0000_1100;
+					2'b11: rom_ld_be <= 8'b0000_0011;
+				endcase
+				rom_ld_tog_40    <= ~rom_ld_tog_40;
+			end
+		end
+	end
+
+	assign ioctl_wait = rom_ld_busy | decl_pend_hi;
+
+	// clk_80 side of System ROM DDR3 loader
+	logic        rom_tog_meta, rom_tog_sync, rom_tog_prev;
+	logic        rom_wr_req_80;
+	wire         rom_wr_ack_80;
+
+	initial begin
+		rom_tog_meta    = 1'b0;
+		rom_tog_sync    = 1'b0;
+		rom_tog_prev    = 1'b0;
+		rom_wr_req_80   = 1'b0;
+		rom_done_tog_80 = 1'b0;
+	end
+
+	always @(posedge clk_80) begin
+		rom_tog_meta <= rom_ld_tog_40;
+		rom_tog_sync <= rom_tog_meta;
+		rom_tog_prev <= rom_tog_sync;
+
+		if (cold_reset) begin
+			rom_wr_req_80 <= 1'b0;
+		end else begin
+			if (rom_tog_sync != rom_tog_prev) begin
+				rom_wr_req_80 <= 1'b1;
+			end else if (rom_wr_req_80 && rom_wr_ack_80) begin
+				rom_wr_req_80   <= 1'b0;
+				rom_done_tog_80 <= ~rom_done_tog_80;
+			end
+		end
+	end
+
+	// -------------------------------------------------------------------------
+	// 3. Slot 6 XPRAM (256-Byte NVRAM) Load & Auto-Save Controller (clk_40)
+	// -------------------------------------------------------------------------
+	typedef enum logic [2:0] {
+		NVR_IDLE    = 3'd0,
+		NVR_RD_REQ  = 3'd1,
+		NVR_RD_WAIT = 3'd2,
+		NVR_WR_FILL = 3'd3,
+		NVR_WR_REQ  = 3'd4,
+		NVR_WR_WAIT = 3'd5
+	} nvr_state_t;
+
+	nvr_state_t  nvr_state;
+	logic        nvr_mounted;
+	logic        nvr_ro;
+	logic        nvr_img_prev;
+	logic        nvr_pend_save;
+	logic [24:0] nvr_save_timer;
+	logic  [7:0] nvr_scan_idx;
+	logic        nvr_ext_we;
+	logic  [7:0] nvr_ext_addr;
+	logic  [7:0] nvr_ext_wdata;
+	wire   [7:0] nvr_ext_rdata;
+	wire         nvram_dirty;
+	logic        nvr_hi_pend;
+	logic  [6:0] nvr_hi_word;
+	logic  [7:0] nvr_hi_data;
+	logic [15:0] nvr_buf [0:127];
+	logic        sd_rd_6, sd_wr_6;
+
+	initial begin
+		nvr_state      = NVR_IDLE;
+		nvr_mounted    = 1'b0;
+		nvr_ro         = 1'b1;
+		nvr_img_prev   = 1'b0;
+		nvr_pend_save  = 1'b0;
+		nvr_save_timer = 25'd0;
+		nvr_scan_idx   = 8'd0;
+		nvr_ext_we     = 1'b0;
+		nvr_ext_addr   = 8'd0;
+		nvr_ext_wdata  = 8'h00;
+		nvr_hi_pend    = 1'b0;
+		nvr_hi_word    = 7'd0;
+		nvr_hi_data    = 8'h00;
+		sd_rd_6        = 1'b0;
+		sd_wr_6        = 1'b0;
+	end
+
+	assign sd_lba[6]      = 32'd0;
+	assign sd_blk_cnt[6]  = 6'd0;
+	assign sd_rd[6]       = sd_rd_6;
+	assign sd_wr[6]       = sd_wr_6;
+	assign sd_buff_din[6] = (sd_buff_addr < 13'd128) ? nvr_buf[sd_buff_addr[6:0]] : 16'h0000;
+
+	always @(posedge clk_40) begin
+		nvr_ext_we   <= 1'b0;
+		nvr_img_prev <= img_mounted[6];
+
+		if (cold_reset) begin
+			nvr_state      <= NVR_IDLE;
+			nvr_pend_save  <= 1'b0;
+			nvr_save_timer <= 25'd0;
+			nvr_hi_pend    <= 1'b0;
+			sd_rd_6        <= 1'b0;
+			sd_wr_6        <= 1'b0;
+		end else begin
+			if (nvr_hi_pend) begin
+				nvr_ext_we    <= 1'b1;
+				nvr_ext_addr  <= {nvr_hi_word, 1'b1};
+				nvr_ext_wdata <= nvr_hi_data;
+				nvr_hi_pend   <= 1'b0;
+			end
+
+			if (nvram_dirty && nvr_mounted && !nvr_ro) begin
+				nvr_pend_save  <= 1'b1;
+				nvr_save_timer <= 25'd20_000_000; // 0.5s write-coalescing delay @ 40 MHz
+			end else if (nvr_save_timer != 25'd0) begin
+				nvr_save_timer <= nvr_save_timer - 25'd1;
+			end
+
+			case (nvr_state)
+				NVR_IDLE: begin
+					if (img_mounted[6] && !nvr_img_prev) begin
+						nvr_mounted <= (img_size >= 64'd256);
+						nvr_ro      <= img_readonly;
+						if (img_size >= 64'd256) begin
+							sd_rd_6   <= 1'b1;
+							nvr_state <= NVR_RD_REQ;
+						end
+					end else if (nvr_pend_save && (nvr_save_timer == 25'd0) && !reset) begin
+						nvr_pend_save <= 1'b0;
+						nvr_scan_idx  <= 8'd0;
+						nvr_ext_addr  <= 8'd0;
+						nvr_state     <= NVR_WR_FILL;
+					end
+				end
+
+				NVR_RD_REQ: begin
+					if (sd_ack[6]) begin
+						sd_rd_6   <= 1'b0;
+						nvr_state <= NVR_RD_WAIT;
+					end
+				end
+
+				NVR_RD_WAIT: begin
+					if (sd_buff_wr && (sd_buff_addr < 13'd128)) begin
+						nvr_ext_we    <= 1'b1;
+						nvr_ext_addr  <= {sd_buff_addr[6:0], 1'b0};
+						nvr_ext_wdata <= sd_buff_dout[7:0];
+						nvr_hi_pend   <= 1'b1;
+						nvr_hi_word   <= sd_buff_addr[6:0];
+						nvr_hi_data   <= sd_buff_dout[15:8];
+					end
+					if (!sd_ack[6]) begin
+						nvr_state <= NVR_IDLE;
+					end
+				end
+
+				NVR_WR_FILL: begin
+					if (!nvr_scan_idx[0]) begin
+						nvr_buf[nvr_scan_idx[7:1]][7:0] <= nvr_ext_rdata;
+					end else begin
+						nvr_buf[nvr_scan_idx[7:1]][15:8] <= nvr_ext_rdata;
+					end
+					if (nvr_scan_idx == 8'd255) begin
+						sd_wr_6   <= 1'b1;
+						nvr_state <= NVR_WR_REQ;
+					end else begin
+						nvr_scan_idx <= nvr_scan_idx + 8'd1;
+						nvr_ext_addr <= nvr_scan_idx + 8'd1;
+					end
+				end
+
+				NVR_WR_REQ: begin
+					if (sd_ack[6]) begin
+						sd_wr_6   <= 1'b0;
+						nvr_state <= NVR_WR_WAIT;
+					end
+				end
+
+				NVR_WR_WAIT: begin
+					if (!sd_ack[6]) begin
+						nvr_state <= NVR_IDLE;
+					end
+				end
+
+				default: nvr_state <= NVR_IDLE;
+			endcase
+		end
+	end
+
+	// -------------------------------------------------------------------------
+	// 4. MC68030 CPU @ 40 MHz + MC68882 FPU @ 40 MHz
+	// -------------------------------------------------------------------------
+	wire [31:0] cpu_a, cpu_do;
+	logic [31:0] cpu_di;
 	wire  [2:0] cpu_fc, cpu_ipl_n;
 	wire  [1:0] cpu_siz;
 	wire        cpu_rw, cpu_rmc_n, cpu_as_n, cpu_ds_n, cpu_cbreq_n, cpu_ciout_n;
-	wire        cpu_dsack0_n, cpu_dsack1_n, cpu_sterm_n, cpu_berr_n, cpu_halt_n, cpu_avec_n, cpu_cback_n;
+	logic       cpu_dsack0_n, cpu_dsack1_n, cpu_sterm_n, cpu_berr_n, cpu_halt_n, cpu_avec_n, cpu_cback_n;
 	wire        cpu_reset_oe;
 
-	assign cpu_di       = 32'h0;
-	assign cpu_dsack0_n = 1'b1;
-	assign cpu_dsack1_n = 1'b1;
-	assign cpu_sterm_n  = 1'b1;
-	assign cpu_berr_n   = 1'b1;
-	assign cpu_halt_n   = 1'b1;
-	assign cpu_avec_n   = 1'b1;
-	assign cpu_cback_n  = 1'b1;
+	// Stretch software RESET instruction to reset on-board peripherals cleanly
+	logic [3:0] soft_rst_cnt;
+	initial soft_rst_cnt = 4'd0;
+	always @(posedge clk_40) begin
+		if (reset)
+			soft_rst_cnt <= 4'd0;
+		else if (cpu_reset_oe)
+			soft_rst_cnt <= 4'd15;
+		else if (soft_rst_cnt != 4'd0)
+			soft_rst_cnt <= soft_rst_cnt - 4'd1;
+	end
+	wire periph_reset = reset | (soft_rst_cnt != 4'd0);
 
 	ap030_top #(
 		.PCREL_PROGRAM_SPACE(1),
@@ -197,27 +473,47 @@ module iifx_machine
 		.fetch_lazy      (1'b0)
 	);
 
+	// CPU-Space & Aperture Decodes
+	wire is_cpu_space  = (cpu_fc == 3'b111);
+	wire is_iack       = is_cpu_space && (cpu_a[19:16] == 4'b1111);
+	wire is_fpu_space  = is_cpu_space && (cpu_a[19:16] == 4'b0010) && (cpu_a[15:13] == 3'b001);
+	wire is_cpuspc_err = is_cpu_space && !is_iack && !is_fpu_space;
+
+	wire is_fmc_space   = !is_cpu_space && ((cpu_a[31:30] == 2'b00) || (cpu_a[31:28] == 4'h4));
+	wire is_nubus_space = !is_cpu_space && (cpu_a[31:28] >= 4'h9);
+
+	wire [31:0] fpu_rdata;
+	wire        fpu_dsack0_n, fpu_dsack1_n;
+
 	mc68882_top fpu (
 		.clk_80       (clk_80),
 		.clk_40       (clk_40),
-		.reset        (reset),
-		.fpu_cs       (1'b0),
+		.reset        (periph_reset),
+		.fpu_cs       (is_fpu_space && !cpu_as_n),
 		.cpu_as_n     (cpu_as_n),
 		.cpu_ds_n     (cpu_ds_n),
 		.cpu_rw       (cpu_rw),
 		.cpu_siz      (cpu_siz),
 		.cpu_addr     (cpu_a[4:0]),
 		.cpu_wdata    (cpu_do),
-		.fpu_rdata    (),
-		.fpu_dsack0_n (),
-		.fpu_dsack1_n ()
+		.fpu_rdata    (fpu_rdata),
+		.fpu_dsack0_n (fpu_dsack0_n),
+		.fpu_dsack1_n (fpu_dsack1_n)
 	);
 
+	// -------------------------------------------------------------------------
+	// 5. OSS (344S0076-A) & BIU30 (344S0074-A)
+	// -------------------------------------------------------------------------
 	iifx_io_sel_t io_sel;
-	wire rom_overlay_map0;
-	wire [2:0] rom_wait_cfg;
-	wire slot9_nmrq, iop1_irq, iop0_irq, asc_irq, scsi_irq, via1_irq, rtc_1hz_irq, rpu_irq;
+	wire          undecoded_berr;
+	wire    [7:0] oss_dout;
+	wire          oss_dsack0_n;
+	wire          rom_overlay_map0;
+	wire    [2:0] rom_wait_cfg;
+	wire          slot9_nmrq, iop1_irq, iop0_irq, asc_irq, scsi_irq, via1_irq, rtc_1hz_irq, rpu_irq;
 
+	// Note: OSSRomCntl.MAP1 only resets on true system reset (not 68030 RESET opcode,
+	// because Mac-IIfx.rom executes RESET while running at $4080_00xx before clearing MAP1!).
 	iifx_oss oss (
 		.clk_40           (clk_40),
 		.reset            (reset),
@@ -231,13 +527,13 @@ module iifx_machine
 		.cpu_rw           (cpu_rw),
 		.rpu_present      (cfg_rpu_enable),
 		.io_sel           (io_sel),
-		.undecoded_berr   (),
+		.undecoded_berr   (undecoded_berr),
 		.oss_cs           (io_sel.sel_oss),
 		.oss_we           (~cpu_rw),
 		.oss_addr         (cpu_a[12:0]),
 		.oss_din          (cpu_do[31:24]),
-		.oss_dout         (),
-		.oss_dsack0_n     (),
+		.oss_dout         (oss_dout),
+		.oss_dsack0_n     (oss_dsack0_n),
 		.rom_overlay_map0 (rom_overlay_map0),
 		.rom_wait_cfg     (rom_wait_cfg),
 		.power_off_req    (power_off_req),
@@ -255,33 +551,37 @@ module iifx_machine
 		.cpu_ipl_n        (cpu_ipl_n)
 	);
 
-	wire slot9_req, slot9_we, slot9_ack, slot9_berr;
+	wire        slot9_req, slot9_we, slot9_ack, slot9_berr;
 	wire [23:0] slot9_addr;
 	wire  [3:0] slot9_be;
 	wire [31:0] slot9_wdata, slot9_rdata;
+	wire  [1:0] biu_reg_dout;
+	wire        biu_reg_sterm_n;
+	wire [31:0] biu_cpu_rdata;
+	wire        biu_dsack0_n, biu_dsack1_n, biu_berr_n;
 
 	iifx_biu30 biu30 (
 		.clk_40          (clk_40),
-		.reset           (reset),
+		.reset           (periph_reset),
 		.ce_10m          (ce.ce_10m),
 		.reg_cs          (io_sel.sel_biu30),
 		.reg_as_n        (cpu_as_n),
 		.reg_ds_n        (cpu_ds_n),
 		.reg_rw          (cpu_rw),
 		.reg_din_d25_24  (cpu_do[25:24]),
-		.reg_dout_d25_24 (),
-		.reg_sterm_n     (),
-		.cpu_nubus_sel   (1'b0),
+		.reg_dout_d25_24 (biu_reg_dout),
+		.reg_sterm_n     (biu_reg_sterm_n),
+		.cpu_nubus_sel   (is_nubus_space && !cpu_as_n),
 		.cpu_addr        (cpu_a),
 		.cpu_siz         (cpu_siz),
 		.cpu_rw          (cpu_rw),
 		.cpu_as_n        (cpu_as_n),
 		.cpu_ds_n        (cpu_ds_n),
 		.cpu_wdata       (cpu_do),
-		.cpu_rdata       (),
-		.cpu_dsack0_n    (),
-		.cpu_dsack1_n    (),
-		.cpu_berr_n      (),
+		.cpu_rdata       (biu_cpu_rdata),
+		.cpu_dsack0_n    (biu_dsack0_n),
+		.cpu_dsack1_n    (biu_dsack1_n),
+		.cpu_berr_n      (biu_berr_n),
 		.slot9_req       (slot9_req),
 		.slot9_we        (slot9_we),
 		.slot9_addr      (slot9_addr),
@@ -292,20 +592,29 @@ module iifx_machine
 		.slot9_berr      (slot9_berr)
 	);
 
-	wire fmc_parity_en, rpu_rd_stb, rpu_wr_stb;
+	// -------------------------------------------------------------------------
+	// 6. FMC (344S1028-A) + 32 KB L2 Cache, RPU, 128 MB SDRAM & DDR3 Arbiter
+	// -------------------------------------------------------------------------
+	wire        fmc_io_dout_d24, fmc_parity_en;
+	wire [31:0] fmc_cpu_rdata;
+	wire        fmc_sterm_n, fmc_cback_n, fmc_berr_n, fmc_halt_n;
+	wire        rpu_io_dout_d24, rpu_rd_stb, rpu_wr_stb;
 	wire [26:2] rpu_word_addr;
 	wire  [3:0] rpu_be;
-	wire sdram_rd_req, sdram_wr_req, sdram_ack, sdram_rvalid;
+	wire        sdram_rd_req, sdram_wr_req, sdram_ack, sdram_rvalid;
 	wire [26:2] sdram_addr;
 	wire  [3:0] sdram_be;
 	wire [31:0] sdram_wdata, sdram_rdata;
 	wire  [1:0] sdram_rword_idx;
-	wire rom_rd_req, rom_rd_valid, rom_rd_beat;
+	wire        rom_rd_req, rom_rd_valid, rom_rd_beat;
 	wire [18:4] rom_line_addr;
 	wire [63:0] rom_rd_data;
-	wire dma_req, dma_we, dma_ack, dma_berr;
+	wire        dma_req, dma_we, dma_ack, dma_berr;
 	wire [31:0] dma_addr, dma_wdata, dma_rdata;
 	wire  [3:0] dma_be;
+
+	wire fmc_io_active = io_sel.sel_fmc && !cpu_ds_n;
+	wire rpu_io_active = io_sel.sel_rpu && !cpu_ds_n;
 
 	iifx_fmc fmc (
 		.clk_80           (clk_80),
@@ -314,13 +623,13 @@ module iifx_machine
 		.cfg_ram_size_sel (cfg_ram_size_sel),
 		.rom_overlay_map0 (rom_overlay_map0),
 		.rom_wait_cfg     (rom_wait_cfg),
-		.fmc_io_cs        (io_sel.sel_fmc),
+		.fmc_io_cs        (fmc_io_active),
 		.fmc_io_we        (~cpu_rw),
 		.fmc_io_addr      (cpu_a[4:0]),
 		.fmc_io_din_d24   (cpu_do[24]),
-		.fmc_io_dout_d24  (),
+		.fmc_io_dout_d24  (fmc_io_dout_d24),
 		.fmc_parity_en    (fmc_parity_en),
-		.cpu_mem_sel      (1'b0),
+		.cpu_mem_sel      (is_fmc_space),
 		.cpu_addr         (cpu_a),
 		.cpu_siz          (cpu_siz),
 		.cpu_rw           (cpu_rw),
@@ -329,11 +638,11 @@ module iifx_machine
 		.cpu_cbreq_n      (cpu_cbreq_n),
 		.cpu_ciout_n      (cpu_ciout_n),
 		.cpu_wdata        (cpu_do),
-		.cpu_rdata        (),
-		.cpu_sterm_n      (),
-		.cpu_cback_n      (),
-		.cpu_berr_n       (),
-		.cpu_halt_n       (),
+		.cpu_rdata        (fmc_cpu_rdata),
+		.cpu_sterm_n      (fmc_sterm_n),
+		.cpu_cback_n      (fmc_cback_n),
+		.cpu_berr_n       (fmc_berr_n),
+		.cpu_halt_n       (fmc_halt_n),
 		.dma_req          (dma_req),
 		.dma_we           (dma_we),
 		.dma_addr         (dma_addr),
@@ -367,11 +676,11 @@ module iifx_machine
 		.reset         (reset),
 		.rpu_enable    (cfg_rpu_enable),
 		.fmc_parity_en (fmc_parity_en),
-		.io_cs         (io_sel.sel_rpu),
+		.io_cs         (rpu_io_active),
 		.io_we         (~cpu_rw),
 		.io_addr       (cpu_a[4:0]),
 		.io_din_d24    (cpu_do[24]),
-		.io_dout_d24   (),
+		.io_dout_d24   (rpu_io_dout_d24),
 		.mem_rd_stb    (rpu_rd_stb),
 		.mem_wr_stb    (rpu_wr_stb),
 		.mem_word_addr (rpu_word_addr),
@@ -406,22 +715,22 @@ module iifx_machine
 		.ready      ()
 	);
 
-	wire vscan_rd_req, vscan_rd_ack, vscan_rd_valid;
+	wire        vscan_rd_req, vscan_rd_ack, vscan_rd_valid;
 	wire [16:0] vscan_word_addr;
 	wire  [3:0] vscan_burst_len;
 	wire [63:0] vscan_rd_data;
-	wire vcpu_req, vcpu_we, vcpu_ack, vcpu_rvalid;
+	wire        vcpu_req, vcpu_we, vcpu_ack, vcpu_rvalid;
 	wire [16:0] vcpu_word_addr;
 	wire  [7:0] vcpu_be;
 	wire [63:0] vcpu_wdata, vcpu_rdata;
-	wire flp_ddr_req, flp_ddr_we, flp_ddr_ack, flp_ddr_rvalid;
+	wire        flp_ddr_req, flp_ddr_we, flp_ddr_ack, flp_ddr_rvalid;
 	wire [18:0] flp_ddr_word_addr;
 	wire  [7:0] flp_ddr_be;
 	wire [63:0] flp_ddr_wdata, flp_ddr_rdata;
 
 	iifx_ddram_arb ddram_arb (
 		.clk_80           (clk_80),
-		.reset            (reset),
+		.reset            (cold_reset),
 		.DDRAM_CLK        (DDRAM_CLK),
 		.DDRAM_BUSY       (DDRAM_BUSY),
 		.DDRAM_BURSTCNT   (DDRAM_BURSTCNT),
@@ -438,11 +747,11 @@ module iifx_machine
 		.vscan_rd_ack     (vscan_rd_ack),
 		.vscan_rd_valid   (vscan_rd_valid),
 		.vscan_rd_data    (vscan_rd_data),
-		.rom_wr_req       (1'b0),
-		.rom_wr_word_addr (16'h0),
-		.rom_wr_be        (8'h0),
-		.rom_wr_data      (64'h0),
-		.rom_wr_ack       (),
+		.rom_wr_req       (rom_wr_req_80),
+		.rom_wr_word_addr (rom_ld_word_addr),
+		.rom_wr_be        (rom_ld_be),
+		.rom_wr_data      (rom_ld_data),
+		.rom_wr_ack       (rom_wr_ack_80),
 		.rom_rd_req       (rom_rd_req),
 		.rom_line_addr    (rom_line_addr),
 		.rom_rd_valid     (rom_rd_valid),
@@ -466,13 +775,18 @@ module iifx_machine
 		.flp_rdata        (flp_ddr_rdata)
 	);
 
-	wire scc_p_cs, scc_p_rd, scc_p_wr, scc_irq, scc_wreq_a, scc_wreq_b;
+	// -------------------------------------------------------------------------
+	// 7. Dual 65C02 IOPs (IOP 0 = SCC @ $50F0_4000, IOP 1 = SWIM/ADB @ $50F1_2000)
+	// -------------------------------------------------------------------------
+	wire       scc_p_cs, scc_p_rd, scc_p_wr, scc_irq, scc_wreq_a, scc_wreq_b;
 	wire [3:0] scc_p_addr;
 	wire [7:0] scc_p_wdata, scc_p_rdata, scc_ctl;
+	wire [7:0] iop0_dout;
+	wire       iop0_dsack0_n, iop0_berr_n;
 
 	iifx_iop_344s1021 iop0_scc (
 		.clk_40        (clk_40),
-		.reset         (reset),
+		.reset         (periph_reset),
 		.ce_15m6       (ce.ce_15m6),
 		.ce_1m9584     (ce.ce_1m9584),
 		.host_cs       (io_sel.sel_iop0_scc),
@@ -481,9 +795,9 @@ module iifx_machine
 		.host_rw       (cpu_rw),
 		.host_addr     (cpu_a[5:0]),
 		.host_din      (cpu_do[31:24]),
-		.host_dout     (),
-		.host_dsack0_n (),
-		.host_berr_n   (),
+		.host_dout     (iop0_dout),
+		.host_dsack0_n (iop0_dsack0_n),
+		.host_berr_n   (iop0_berr_n),
 		.host_irq      (iop0_irq),
 		.periph_cs     (scc_p_cs),
 		.periph_rd     (scc_p_rd),
@@ -504,7 +818,7 @@ module iifx_machine
 
 	iifx_scc_wrap scc (
 		.clk_40       (clk_40),
-		.reset        (reset),
+		.reset        (periph_reset),
 		.ce_7m8336    (ce.ce_7m8336),
 		.ce_3m9168    (ce.ce_3m9168),
 		.ce_3m6864    (ce.ce_3m6864),
@@ -524,13 +838,15 @@ module iifx_machine
 		.uart_rts     (uart_rts)
 	);
 
-	wire swim_p_cs, swim_p_rd, swim_p_wr, swim_dat1byte, adb_drive_low, adb_bus_high;
+	wire       swim_p_cs, swim_p_rd, swim_p_wr, swim_dat1byte, adb_drive_low, adb_bus_high;
 	wire [3:0] swim_p_addr;
 	wire [7:0] swim_p_wdata, swim_p_rdata;
+	wire [7:0] iop1_dout;
+	wire       iop1_dsack0_n, iop1_berr_n;
 
 	iifx_iop_344s1021 iop1_swim (
 		.clk_40        (clk_40),
-		.reset         (reset),
+		.reset         (periph_reset),
 		.ce_15m6       (ce.ce_15m6),
 		.ce_1m9584     (ce.ce_1m9584),
 		.host_cs       (io_sel.sel_iop1_swim),
@@ -539,9 +855,9 @@ module iifx_machine
 		.host_rw       (cpu_rw),
 		.host_addr     (cpu_a[5:0]),
 		.host_din      (cpu_do[31:24]),
-		.host_dout     (),
-		.host_dsack0_n (),
-		.host_berr_n   (),
+		.host_dout     (iop1_dout),
+		.host_dsack0_n (iop1_dsack0_n),
+		.host_berr_n   (iop1_berr_n),
 		.host_irq      (iop1_irq),
 		.periph_cs     (swim_p_cs),
 		.periph_rd     (swim_p_rd),
@@ -562,7 +878,7 @@ module iifx_machine
 
 	iifx_adb_devices adb (
 		.clk_40             (clk_40),
-		.reset              (reset),
+		.reset              (periph_reset),
 		.ce_1m9584          (ce.ce_1m9584),
 		.ps2_key            (ps2_key),
 		.ps2_mouse          (ps2_mouse),
@@ -573,7 +889,7 @@ module iifx_machine
 	iifx_floppy_subsys floppy (
 		.clk_80            (clk_80),
 		.clk_40            (clk_40),
-		.reset             (reset),
+		.reset             (periph_reset),
 		.ce_15m6           (ce.ce_15m6),
 		.periph_cs         (swim_p_cs),
 		.periph_rd         (swim_p_rd),
@@ -607,10 +923,15 @@ module iifx_machine
 		.flp_ddr_rdata     (flp_ddr_rdata)
 	);
 
-	wire snd_mute;
+	// -------------------------------------------------------------------------
+	// 8. VIA1 + 343-0042-B RTC/XPRAM ($50F0_0000) & ASC ($50F1_0000)
+	// -------------------------------------------------------------------------
+	wire [7:0] via_dout;
+	wire       via_dsack0_n, snd_mute;
+
 	iifx_via1_rtc via1_rtc (
 		.clk_40          (clk_40),
-		.reset           (reset),
+		.reset           (periph_reset),
 		.cold_reset      (cold_reset),
 		.ce_via_e        (ce.ce_via_e),
 		.ce_32k768       (ce.ce_32k768),
@@ -622,43 +943,59 @@ module iifx_machine
 		.cpu_rw          (cpu_rw),
 		.via_rs          (cpu_a[12:9]),
 		.via_din         (cpu_do[31:24]),
-		.via_dout        (),
-		.via_dsack0_n    (),
-		.nvram_ext_addr  (8'h00),
-		.nvram_ext_we    (1'b0),
-		.nvram_ext_wdata (8'h00),
-		.nvram_ext_rdata (),
-		.nvram_dirty     (),
+		.via_dout        (via_dout),
+		.via_dsack0_n    (via_dsack0_n),
+		.nvram_ext_addr  (nvr_ext_addr),
+		.nvram_ext_we    (nvr_ext_we),
+		.nvram_ext_wdata (nvr_ext_wdata),
+		.nvram_ext_rdata (nvr_ext_rdata),
+		.nvram_dirty     (nvram_dirty),
 		.snd_mute        (snd_mute),
 		.via1_irq        (via1_irq),
 		.rtc_1hz_irq     (rtc_1hz_irq)
 	);
 
+	wire  [7:0] asc_dout;
+	wire        asc_active = io_sel.sel_asc && !cpu_ds_n;
+	logic       asc_ack_r;
+	initial asc_ack_r = 1'b0;
+	always @(posedge clk_40) begin
+		if (reset || !asc_active)
+			asc_ack_r <= 1'b0;
+		else
+			asc_ack_r <= 1'b1; // 1-cycle M10K read turnaround for $000..$7FF
+	end
+
 	asc_344s0063 asc (
 		.clk_40       (clk_40),
-		.reset        (reset),
+		.reset        (periph_reset),
 		.ce_asc_22k25 (ce.ce_asc_22k25),
 		.ce_asc_22k05 (ce.ce_asc_22k05),
 		.ce_asc_44k1  (ce.ce_asc_44k1),
 		.ce_audio_48k (ce.ce_audio_48k),
-		.snd_mute     (snd_mute),
-		.asc_cs       (io_sel.sel_asc),
+		.snd_mute     (1'b0),
+		.asc_cs       (asc_active),
 		.asc_we       (~cpu_rw),
 		.asc_addr     (cpu_a[11:0]),
 		.asc_din      (cpu_do[31:24]),
-		.asc_dout     (),
+		.asc_dout     (asc_dout),
 		.asc_irq      (asc_irq),
 		.audio_l      (audio_l),
 		.audio_r      (audio_r)
 	);
 
-	wire scsi_bus_rst, scsi_bus_sel, scsi_bus_bsy_i, scsi_bus_atn, scsi_bus_ack, scsi_bus_doe;
-	wire scsi_bus_bsy_t, scsi_bus_req_t, scsi_bus_msg_t, scsi_bus_cd_t, scsi_bus_io_t;
-	wire [7:0] scsi_bus_di, scsi_bus_dt;
+	// -------------------------------------------------------------------------
+	// 9. SCSI DMA (344S0064-C @ $50F0_8000) + Multi-Target SCSI Engine
+	// -------------------------------------------------------------------------
+	wire        scsi_bus_rst, scsi_bus_sel, scsi_bus_bsy_i, scsi_bus_atn, scsi_bus_ack, scsi_bus_doe;
+	wire        scsi_bus_bsy_t, scsi_bus_req_t, scsi_bus_msg_t, scsi_bus_cd_t, scsi_bus_io_t;
+	wire  [7:0] scsi_bus_di, scsi_bus_dt;
+	wire [31:0] scsi_rdata;
+	wire        scsi_dsack0_n, scsi_dsack1_n, scsi_berr_n;
 
 	scsi_dma_344s0064 scsi_dma (
 		.clk_40        (clk_40),
-		.reset         (reset),
+		.reset         (periph_reset),
 		.ce_20m        (ce.ce_20m),
 		.ce_10m        (ce.ce_10m),
 		.scsi_cs       (io_sel.sel_scsi_dma),
@@ -668,10 +1005,10 @@ module iifx_machine
 		.cpu_siz       (cpu_siz),
 		.cpu_addr      (cpu_a[14:0]),
 		.cpu_wdata     (cpu_do),
-		.scsi_rdata    (),
-		.scsi_dsack0_n (),
-		.scsi_dsack1_n (),
-		.scsi_berr_n   (),
+		.scsi_rdata    (scsi_rdata),
+		.scsi_dsack0_n (scsi_dsack0_n),
+		.scsi_dsack1_n (scsi_dsack1_n),
+		.scsi_berr_n   (scsi_berr_n),
 		.scsi_irq      (scsi_irq),
 		.dma_req       (dma_req),
 		.dma_we        (dma_we),
@@ -698,7 +1035,7 @@ module iifx_machine
 
 	scsi_targets scsi_devs (
 		.clk_40        (clk_40),
-		.reset         (reset),
+		.reset         (cold_reset),
 		.bus_rst       (scsi_bus_rst),
 		.bus_sel       (scsi_bus_sel),
 		.bus_bsy_i     (scsi_bus_bsy_i),
@@ -735,15 +1072,18 @@ module iifx_machine
 		.sd_buff_wr    (sd_buff_wr)
 	);
 
+	// -------------------------------------------------------------------------
+	// 10. NuBus Slot $9 Apple Macintosh Display Card 8-24 (JMFB)
+	// -------------------------------------------------------------------------
 	nubus_jmfb_824 video_824 (
 		.clk_80            (clk_80),
 		.clk_40            (clk_40),
 		.clk_vid_100       (clk_vid_100),
-		.reset             (reset),
+		.reset             (periph_reset),
 		.cfg_monitor_sense (cfg_monitor_sense),
-		.declrom_wr        (1'b0),
-		.declrom_addr      (14'h0),
-		.declrom_wdata     (8'h0),
+		.declrom_wr        (declrom_wr),
+		.declrom_addr      (declrom_addr),
+		.declrom_wdata     (declrom_wdata),
 		.slot_req          (slot9_req),
 		.slot_we           (slot9_we),
 		.slot_addr         (slot9_addr),
@@ -777,8 +1117,80 @@ module iifx_machine
 		.new_vmode         (new_vmode)
 	);
 
-	wire _unused_ok = &{1'b0, ioctl_download, ioctl_index, ioctl_wr, ioctl_addr,
-		ioctl_dout, img_mounted[6], sd_ack[6], cpu_rmc_n, cpu_reset_oe,
-		ce.ce_16m9344, io_sel.sel_clocksel, io_sel.sel_adbsel, io_sel.sel_io_berr};
+	// -------------------------------------------------------------------------
+	// 11. MC68030 Master Data & Bus-Control Response Multiplexer
+	// -------------------------------------------------------------------------
+	always_comb begin
+		cpu_di       = 32'h0000_0000;
+		cpu_dsack0_n = 1'b1;
+		cpu_dsack1_n = 1'b1;
+		cpu_sterm_n  = 1'b1;
+		cpu_cback_n  = 1'b1;
+		cpu_berr_n   = 1'b1;
+		cpu_halt_n   = 1'b1;
+		cpu_avec_n   = 1'b1;
+
+		if (!cpu_as_n) begin
+			if (is_iack) begin
+				cpu_avec_n = 1'b0;
+			end else if (is_fpu_space) begin
+				cpu_di       = fpu_rdata;
+				cpu_dsack0_n = fpu_dsack0_n;
+				cpu_dsack1_n = fpu_dsack1_n;
+			end else if (is_cpuspc_err) begin
+				cpu_berr_n = 1'b0;
+			end else if (is_fmc_space) begin
+				cpu_di      = fmc_cpu_rdata;
+				cpu_sterm_n = fmc_sterm_n;
+				cpu_cback_n = fmc_cback_n;
+				cpu_berr_n  = fmc_berr_n;
+				cpu_halt_n  = fmc_halt_n;
+			end else if (is_nubus_space) begin
+				cpu_di       = biu_cpu_rdata;
+				cpu_dsack0_n = biu_dsack0_n;
+				cpu_dsack1_n = biu_dsack1_n;
+				cpu_berr_n   = biu_berr_n;
+			end else if (undecoded_berr) begin
+				cpu_berr_n = 1'b0;
+			end else if (io_sel.sel_via1) begin
+				cpu_di       = {via_dout, 24'h0};
+				cpu_dsack0_n = via_dsack0_n;
+			end else if (io_sel.sel_clocksel || io_sel.sel_adbsel) begin
+				cpu_di       = 32'hFF00_0000;
+				cpu_dsack0_n = cpu_ds_n;
+			end else if (io_sel.sel_iop0_scc) begin
+				cpu_di       = {iop0_dout, 24'h0};
+				cpu_dsack0_n = iop0_dsack0_n;
+				cpu_berr_n   = iop0_berr_n;
+			end else if (io_sel.sel_scsi_dma) begin
+				cpu_di       = scsi_rdata;
+				cpu_dsack0_n = scsi_dsack0_n;
+				cpu_dsack1_n = scsi_dsack1_n;
+				cpu_berr_n   = scsi_berr_n;
+			end else if (io_sel.sel_asc) begin
+				cpu_di       = {asc_dout, 24'h0};
+				cpu_dsack0_n = ~asc_ack_r;
+			end else if (io_sel.sel_iop1_swim) begin
+				cpu_di       = {iop1_dout, 24'h0};
+				cpu_dsack0_n = iop1_dsack0_n;
+				cpu_berr_n   = iop1_berr_n;
+			end else if (io_sel.sel_biu30) begin
+				cpu_di      = {6'b0, biu_reg_dout, 24'h0};
+				cpu_sterm_n = biu_reg_sterm_n;
+			end else if (io_sel.sel_oss) begin
+				cpu_di       = {oss_dout, 24'h0};
+				cpu_dsack0_n = oss_dsack0_n;
+			end else if (io_sel.sel_fmc) begin
+				cpu_di       = {7'b0, fmc_io_dout_d24, 24'h0};
+				cpu_dsack0_n = ~fmc_io_active;
+			end else if (io_sel.sel_rpu) begin
+				cpu_di       = {7'b0, rpu_io_dout_d24, 24'h0};
+				cpu_dsack0_n = ~rpu_io_active;
+			end
+		end
+	end
+
+	wire _unused_ok = &{1'b0, ioctl_index[15:6], ioctl_addr[0], cpu_rmc_n,
+		ce.ce_16m9344, io_sel.sel_io_berr, snd_mute};
 
 endmodule
