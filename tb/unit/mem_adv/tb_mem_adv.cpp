@@ -1,0 +1,576 @@
+// Adversarial black-box Verilator testbench for Mac IIfx memory subsystem:
+//   - iifx_fmc (FMCConfig serial shift/latch, Bank A+B stitching, 32 KB L2 cache)
+//   - iifx_rpu (WWP wrong-parity write, lane-accurate detection, heal on overwrite)
+//   - iifx_ddram_arb (4-port priority + DDRAM_BUSY stalls + multi-beat bursts)
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <unordered_map>
+#include <vector>
+
+#include "Viifx_fmc.h"
+#include "Viifx_rpu.h"
+#include "Viifx_ddram_arb.h"
+#include "verilated.h"
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+#define CHECK(cond, msg, ...)                                                     \
+    do {                                                                          \
+        if (cond) {                                                               \
+            ++g_pass;                                                             \
+        } else {                                                                  \
+            ++g_fail;                                                             \
+            std::printf("FAIL [%s:%d]: " msg "\n", __FILE__, __LINE__,            \
+                        ##__VA_ARGS__);                                           \
+        }                                                                         \
+    } while (0)
+
+// ---------------------------------------------------------------------------
+// FMC Harness (clk_80 = 2x clk_40, behavioural SDRAM + ROM backends)
+// ---------------------------------------------------------------------------
+struct FmcHarness {
+    Viifx_fmc dut;
+    std::unordered_map<uint32_t, uint32_t> sdram;
+    std::unordered_map<uint32_t, uint64_t> rom;
+    uint64_t sdram_rd_count = 0;
+    uint64_t sdram_wr_count = 0;
+    uint64_t rom_rd_count   = 0;
+
+    // Pending SDRAM burst state
+    bool     sdram_burst_active = false;
+    uint32_t sdram_burst_base   = 0;
+    int      sdram_burst_beat   = 0;
+
+    // Pending ROM burst state
+    bool     rom_burst_active = false;
+    uint32_t rom_burst_line   = 0;
+    int      rom_burst_beat   = 0;
+
+    FmcHarness() {
+        reset();
+    }
+
+    void reset() {
+        dut.clk_80           = 0;
+        dut.clk_40           = 0;
+        dut.reset            = 1;
+        dut.cfg_ram_size_sel = 0;
+        dut.rom_overlay_map0 = 0;
+        dut.rom_wait_cfg     = 0;
+        dut.fmc_io_cs        = 0;
+        dut.fmc_io_we        = 0;
+        dut.fmc_io_addr      = 0;
+        dut.fmc_io_din_d24   = 0;
+        dut.cpu_mem_sel      = 0;
+        dut.cpu_addr         = 0;
+        dut.cpu_siz          = 0;
+        dut.cpu_rw           = 1;
+        dut.cpu_as_n         = 1;
+        dut.cpu_ds_n         = 1;
+        dut.cpu_cbreq_n      = 1;
+        dut.cpu_ciout_n      = 1;
+        dut.cpu_wdata        = 0;
+        dut.dma_req          = 0;
+        dut.dma_we           = 0;
+        dut.dma_addr         = 0;
+        dut.dma_be           = 0;
+        dut.dma_wdata        = 0;
+        dut.sdram_ack        = 0;
+        dut.sdram_rvalid     = 0;
+        dut.sdram_rword_idx  = 0;
+        dut.sdram_rdata      = 0;
+        dut.rom_rd_valid     = 0;
+        dut.rom_rd_beat      = 0;
+        dut.rom_rd_data      = 0;
+
+        for (int i = 0; i < 8; ++i) tick_40();
+        dut.reset = 0;
+        tick_40();
+    }
+
+    void step_backends() {
+        dut.sdram_ack    = 0;
+        dut.sdram_rvalid = 0;
+        dut.rom_rd_valid = 0;
+
+        if (sdram_burst_active) {
+            dut.sdram_rvalid    = 1;
+            dut.sdram_rword_idx = sdram_burst_beat & 3;
+            uint32_t waddr      = (sdram_burst_base & ~3u) | (sdram_burst_beat & 3u);
+            dut.sdram_rdata     = sdram.count(waddr) ? sdram[waddr] : 0u;
+            ++sdram_burst_beat;
+            if (sdram_burst_beat >= 4) sdram_burst_active = false;
+        } else if (dut.sdram_rd_req) {
+            dut.sdram_ack      = 1;
+            sdram_burst_active = true;
+            sdram_burst_base   = dut.sdram_addr;
+            sdram_burst_beat   = 0;
+            ++sdram_rd_count;
+        } else if (dut.sdram_wr_req) {
+            dut.sdram_ack = 1;
+            uint32_t cur  = sdram.count(dut.sdram_addr) ? sdram[dut.sdram_addr] : 0u;
+            uint32_t mask = 0;
+            if (dut.sdram_be & 0x8) mask |= 0xFF000000u;
+            if (dut.sdram_be & 0x4) mask |= 0x00FF0000u;
+            if (dut.sdram_be & 0x2) mask |= 0x0000FF00u;
+            if (dut.sdram_be & 0x1) mask |= 0x000000FFu;
+            sdram[dut.sdram_addr] = (cur & ~mask) | (dut.sdram_wdata & mask);
+            ++sdram_wr_count;
+        }
+
+        if (rom_burst_active) {
+            dut.rom_rd_valid = 1;
+            dut.rom_rd_beat  = rom_burst_beat & 1;
+            uint32_t key     = (rom_burst_line << 1) | (rom_burst_beat & 1);
+            dut.rom_rd_data  = rom.count(key) ? rom[key] : 0ULL;
+            ++rom_burst_beat;
+            if (rom_burst_beat >= 2) rom_burst_active = false;
+        } else if (dut.rom_rd_req) {
+            rom_burst_active = true;
+            rom_burst_line   = dut.rom_line_addr;
+            rom_burst_beat   = 0;
+            ++rom_rd_count;
+        }
+    }
+
+    void tick_80(bool toggle_40) {
+        dut.clk_80 = 1;
+        if (toggle_40) dut.clk_40 = !dut.clk_40;
+        dut.eval();
+        step_backends();
+        dut.clk_80 = 0;
+        dut.eval();
+    }
+
+    void tick_40() {
+        tick_80(true);
+        tick_80(true);
+    }
+
+    // FMCConfig serial shift ($50F1_C000 +$00) / latch (+$10)
+    uint8_t fmc_shift_read() {
+        dut.fmc_io_cs   = 1;
+        dut.fmc_io_we   = 0;
+        dut.fmc_io_addr = 0x00;
+        tick_40();
+        uint8_t bit = dut.fmc_io_dout_d24 & 1;
+        dut.fmc_io_cs = 0;
+        tick_40();
+        return bit;
+    }
+
+    void fmc_shift_write(uint8_t bit) {
+        dut.fmc_io_cs      = 1;
+        dut.fmc_io_we      = 1;
+        dut.fmc_io_addr    = 0x00;
+        dut.fmc_io_din_d24 = bit & 1;
+        tick_40();
+        dut.fmc_io_cs = 0;
+        dut.fmc_io_we = 0;
+        tick_40();
+    }
+
+    void fmc_latch() {
+        dut.fmc_io_cs   = 1;
+        dut.fmc_io_we   = 1;
+        dut.fmc_io_addr = 0x10;
+        tick_40();
+        dut.fmc_io_cs = 0;
+        dut.fmc_io_we = 0;
+        tick_40();
+    }
+
+    struct CpuResult {
+        bool     ok;
+        bool     berr;
+        bool     halt;
+        bool     cback;
+        uint32_t data[4];
+        int      beats;
+    };
+
+    CpuResult cpu_read(uint32_t addr, uint8_t siz, bool burst, bool ciout_n = true) {
+        CpuResult res{};
+        dut.cpu_mem_sel = 1;
+        dut.cpu_addr    = addr;
+        dut.cpu_siz     = siz & 3;
+        dut.cpu_rw      = 1;
+        dut.cpu_as_n    = 0;
+        dut.cpu_ds_n    = 0;
+        dut.cpu_cbreq_n = burst ? 0 : 1;
+        dut.cpu_ciout_n = ciout_n ? 1 : 0;
+
+        for (int cyc = 0; cyc < 64; ++cyc) {
+            tick_40();
+            if (!dut.cpu_berr_n) {
+                res.berr = true;
+                res.halt = !dut.cpu_halt_n;
+                break;
+            }
+            if (!dut.cpu_sterm_n) {
+                res.ok    = true;
+                res.cback = !dut.cpu_cback_n;
+                res.data[res.beats++] = dut.cpu_rdata;
+                if (!burst || !res.cback || res.beats >= 4) break;
+            }
+        }
+
+        dut.cpu_mem_sel = 0;
+        dut.cpu_as_n    = 1;
+        dut.cpu_ds_n    = 1;
+        dut.cpu_cbreq_n = 1;
+        dut.cpu_ciout_n = 1;
+        tick_40();
+        return res;
+    }
+
+    CpuResult cpu_write(uint32_t addr, uint8_t siz, uint32_t wdata) {
+        CpuResult res{};
+        dut.cpu_mem_sel = 1;
+        dut.cpu_addr    = addr;
+        dut.cpu_siz     = siz & 3;
+        dut.cpu_rw      = 0;
+        dut.cpu_as_n    = 0;
+        dut.cpu_ds_n    = 0;
+        dut.cpu_wdata   = wdata;
+
+        for (int cyc = 0; cyc < 64; ++cyc) {
+            tick_40();
+            if (!dut.cpu_berr_n) {
+                res.berr = true;
+                break;
+            }
+            if (!dut.cpu_sterm_n) {
+                res.ok = true;
+                break;
+            }
+        }
+
+        dut.cpu_mem_sel = 0;
+        dut.cpu_as_n    = 1;
+        dut.cpu_ds_n    = 1;
+        dut.cpu_rw      = 1;
+        tick_40();
+        return res;
+    }
+
+    bool dma_write(uint32_t addr, uint8_t be, uint32_t wdata) {
+        dut.dma_req   = 1;
+        dut.dma_we    = 1;
+        dut.dma_addr  = addr;
+        dut.dma_be    = be;
+        dut.dma_wdata = wdata;
+        bool acked    = false;
+        for (int cyc = 0; cyc < 64; ++cyc) {
+            tick_40();
+            if (dut.dma_ack) {
+                acked = true;
+                break;
+            }
+        }
+        dut.dma_req = 0;
+        dut.dma_we  = 0;
+        tick_40();
+        return acked;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// 1. FMCConfig 16-bit serial shift register & FMCLatch
+// ---------------------------------------------------------------------------
+static void test_fmc_config() {
+    FmcHarness h;
+
+    // Shift in 16-bit pattern 0xA55A (MSB first) without latching
+    uint16_t pattern = 0xA55A;
+    for (int i = 15; i >= 0; --i) {
+        h.fmc_shift_write((pattern >> i) & 1);
+    }
+    // Parity enable must NOT change before FMCLatch (+$10)
+    CHECK(h.dut.fmc_parity_en == 0, "FMCConfig: parity_en changed before FMCLatch");
+
+    // Non-destructive 16-read rotation
+    uint16_t read1 = 0, read2 = 0;
+    for (int i = 0; i < 16; ++i) read1 = (read1 << 1) | h.fmc_shift_read();
+    for (int i = 0; i < 16; ++i) read2 = (read2 << 1) | h.fmc_shift_read();
+    CHECK(read1 == pattern, "FMCConfig: 16-read rotation mismatch (got 0x%04X)", read1);
+    CHECK(read2 == pattern, "FMCConfig: second 16-read rotation not non-destructive (got 0x%04X)", read2);
+
+    // Latch pattern with bit 4 = 1 (parity enable)
+    h.fmc_latch();
+    CHECK(h.dut.fmc_parity_en == 1, "FMCConfig: fmc_parity_en not asserted after FMCLatch");
+}
+
+// ---------------------------------------------------------------------------
+// 2. Unpopulated Bank B 'Tina' failure & Bank A+B contiguous stitching
+// ---------------------------------------------------------------------------
+static void test_bank_ab_stitching() {
+    FmcHarness h;
+    // RAM_CFG_4MB (0): Bank A = 4 MB, Bank B = empty
+    h.dut.cfg_ram_size_sel = 0;
+    h.tick_40();
+    h.cpu_write(0x00400000u, 0, 0x54696E61u); // 'Tina' at 4 MB
+    auto r = h.cpu_read(0x00400000u, 0, false);
+    CHECK(r.berr || (r.ok && r.data[0] != 0x54696E61u),
+          "Bank B unpopulated (4MB) unexpectedly returned 'Tina'");
+
+    // RAM_CFG_128MB (5): Bank A = 64 MB, Bank B = 64 MB
+    h.dut.cfg_ram_size_sel = 5;
+    h.tick_40();
+    h.cpu_write(0x04000000u, 0, 0x54696E61u); // 64 MB boundary
+    auto r128 = h.cpu_read(0x04000000u, 0, false);
+    CHECK(r128.ok && r128.data[0] == 0x54696E61u,
+          "Bank B populated (128MB) failed 'Tina' readback");
+}
+
+// ---------------------------------------------------------------------------
+// 3. 32 KB Direct-Mapped L2 Cache adversarial cases
+// ---------------------------------------------------------------------------
+static void test_l2_cache() {
+    FmcHarness h;
+    h.dut.cfg_ram_size_sel = 1; // 8 MB
+    h.sdram[0x00001000u >> 2] = 0x11223344u;
+    h.sdram[0x00001004u >> 2] = 0x55667788u;
+    h.sdram[0x00001008u >> 2] = 0x99AABBCCu;
+    h.sdram[0x0000100Cu >> 2] = 0xDDEEFF00u;
+
+    // 3a. Single non-burst read miss must NOT allocate in L2
+    uint64_t rd_before = h.sdram_rd_count;
+    auto r_single = h.cpu_read(0x00001000u, 0, false);
+    CHECK(r_single.ok && r_single.data[0] == 0x11223344u, "L2: single read miss failed");
+    auto r_single2 = h.cpu_read(0x00001000u, 0, false);
+    CHECK(r_single2.ok && h.sdram_rd_count >= rd_before + 2,
+          "L2: single non-burst read miss allocated in L2");
+
+    // 3b. Burst read miss asserts /BERR+/HALT retry, then fills 4 wrapped longwords
+    auto r_retry = h.cpu_read(0x00001004u, 0, true);
+    CHECK(r_retry.berr && r_retry.halt, "L2: burst miss did not assert /BERR+/HALT retry");
+    auto r_fill = h.cpu_read(0x00001004u, 0, true);
+    CHECK(r_fill.ok && r_fill.cback && r_fill.beats == 4 &&
+          r_fill.data[0] == 0x55667788u && r_fill.data[1] == 0x99AABBCCu &&
+          r_fill.data[2] == 0xDDEEFF00u && r_fill.data[3] == 0x11223344u,
+          "L2: burst fill wrapped order mismatch");
+
+    // 3c. Subsequent read hit returns /STERM=0 with /CBACK=1 (no burst on hit)
+    rd_before = h.sdram_rd_count;
+    auto r_hit = h.cpu_read(0x00001008u, 0, true);
+    CHECK(r_hit.ok && !r_hit.cback && r_hit.data[0] == 0x99AABBCCu &&
+          h.sdram_rd_count == rd_before,
+          "L2: read hit did not return /CBACK=1 without SDRAM access");
+
+    // 3d. MAP1 (rom_overlay_map0) swap test (POST #90 FMCCacheTest)
+    h.rom[(0x00008000u >> 3)] = 0xCAFEBABEDEADBEEFULL;
+    h.dut.rom_overlay_map0    = 1;
+    h.tick_40();
+    (void)h.cpu_read(0x00008000u, 0, true); // retry
+    auto r_rom = h.cpu_read(0x00008000u, 0, true);
+    CHECK(r_rom.ok && r_rom.data[0] == 0xCAFEBABEu, "L2 MAP1: ROM burst fill failed");
+
+    h.dut.rom_overlay_map0 = 0;
+    h.tick_40();
+    auto r_map0 = h.cpu_read(0x00008000u, 0, false);
+    CHECK(r_map0.ok && r_map0.data[0] == 0xCAFEBABEu, "L2 MAP1: stale ROM hit failed");
+    h.cpu_write(0x00008000u, 0, ~0xCAFEBABEu);
+    h.dut.rom_overlay_map0 = 1;
+    h.tick_40();
+    auto r_map1 = h.cpu_read(0x00008000u, 0, false);
+    CHECK(r_map1.ok && r_map1.data[0] == ~0xCAFEBABEu, "L2 MAP1: ~ROM hit failed");
+
+    // 3e. Sub-word CPU write-through & SCSI DMA write snoop
+    h.cpu_write(0x00001001u, 1, 0xAA000000u); // byte lane
+    CHECK(h.dma_write(0x00001008u, 0x4, 0x00550000u), "DMA write snoop ack failed");
+    auto r_snoop = h.cpu_read(0x00001008u, 0, false);
+    CHECK(r_snoop.ok && r_snoop.data[0] == 0x9955BBCCu,
+          "L2: DMA write snoop corrupted neighboring lanes (got 0x%08X)", r_snoop.data[0]);
+
+    // 3f. Cache-inhibited (cpu_ciout_n=0) read bypasses L2
+    h.sdram[0x0000100Cu >> 2] = 0x12345678u;
+    auto r_ci = h.cpu_read(0x0000100Cu, 0, false, false);
+    CHECK(r_ci.ok && r_ci.data[0] == 0x12345678u, "L2: CIOUT=0 did not bypass L2");
+}
+
+// ---------------------------------------------------------------------------
+// 4. iifx_rpu WWP wrong-parity write & lane-accurate heal
+// ---------------------------------------------------------------------------
+static void test_rpu() {
+    Viifx_rpu dut;
+    dut.clk_40        = 0;
+    dut.reset         = 1;
+    dut.rpu_enable    = 1;
+    dut.fmc_parity_en = 1;
+    dut.io_cs         = 0;
+    dut.io_we         = 0;
+    dut.io_addr       = 0;
+    dut.io_din_d24    = 0;
+    dut.mem_rd_stb    = 0;
+    dut.mem_wr_stb    = 0;
+    dut.mem_word_addr = 0;
+    dut.mem_be        = 0;
+
+    auto tick = [&]() {
+        dut.clk_40 = 1;
+        dut.eval();
+        dut.clk_40 = 0;
+        dut.eval();
+    };
+    for (int i = 0; i < 4; ++i) tick();
+    dut.reset = 0;
+    tick();
+
+    // Enable WWP (wrong-parity write)
+    dut.io_cs      = 1;
+    dut.io_we      = 1;
+    dut.io_addr    = 0x00;
+    dut.io_din_d24 = 1;
+    tick();
+    dut.io_cs = 0;
+    dut.io_we = 0;
+    tick();
+
+    // Write byte lane 2 (be=0x4) at word 0x100
+    dut.mem_wr_stb    = 1;
+    dut.mem_word_addr = 0x100;
+    dut.mem_be        = 0x4;
+    tick();
+    dut.mem_wr_stb = 0;
+    tick();
+
+    // Clear WWP
+    dut.io_cs      = 1;
+    dut.io_we      = 1;
+    dut.io_addr    = 0x00;
+    dut.io_din_d24 = 0;
+    tick();
+    dut.io_cs = 0;
+    dut.io_we = 0;
+    tick();
+
+    // Read different lane (be=0x1) -> must NOT fire rpu_irq
+    dut.mem_rd_stb    = 1;
+    dut.mem_word_addr = 0x100;
+    dut.mem_be        = 0x1;
+    tick();
+    dut.mem_rd_stb = 0;
+    tick();
+    CHECK(dut.rpu_irq == 0, "RPU: reading clean lane fired rpu_irq");
+
+    // Read corrupted lane (be=0x4) -> MUST fire rpu_irq
+    dut.mem_rd_stb    = 1;
+    dut.mem_word_addr = 0x100;
+    dut.mem_be        = 0x4;
+    tick();
+    dut.mem_rd_stb = 0;
+    tick();
+    CHECK(dut.rpu_irq == 1, "RPU: reading corrupted lane did not fire rpu_irq");
+
+    // Overwrite corrupted lane with WWP=0 + clear error -> heals parity
+    dut.mem_wr_stb    = 1;
+    dut.mem_word_addr = 0x100;
+    dut.mem_be        = 0x4;
+    tick();
+    dut.mem_wr_stb = 0;
+    dut.io_cs      = 1;
+    dut.io_we      = 1;
+    dut.io_addr    = 0x00;
+    dut.io_din_d24 = 0;
+    tick();
+    dut.io_cs = 0;
+    dut.io_we = 0;
+    tick();
+
+    dut.mem_rd_stb    = 1;
+    dut.mem_word_addr = 0x100;
+    dut.mem_be        = 0x4;
+    tick();
+    dut.mem_rd_stb = 0;
+    tick();
+    CHECK(dut.rpu_irq == 0, "RPU: overwriting with WWP=0 did not heal parity");
+}
+
+// ---------------------------------------------------------------------------
+// 5. iifx_ddram_arb 4-port arbitration + DDRAM_BUSY stalls + multi-beat bursts
+// ---------------------------------------------------------------------------
+static void test_ddram_arb() {
+    Viifx_ddram_arb dut;
+    dut.clk_80           = 0;
+    dut.reset            = 1;
+    dut.DDRAM_BUSY       = 0;
+    dut.DDRAM_DOUT       = 0;
+    dut.DDRAM_DOUT_READY = 0;
+    dut.vscan_rd_req     = 0;
+    dut.vscan_word_addr  = 0;
+    dut.vscan_burst_len  = 0;
+    dut.rom_wr_req       = 0;
+    dut.rom_wr_word_addr = 0;
+    dut.rom_wr_be        = 0;
+    dut.rom_wr_data      = 0;
+    dut.rom_rd_req       = 0;
+    dut.rom_line_addr    = 0;
+    dut.vcpu_req         = 0;
+    dut.vcpu_we          = 0;
+    dut.vcpu_word_addr   = 0;
+    dut.vcpu_be          = 0;
+    dut.vcpu_wdata       = 0;
+    dut.flp_req          = 0;
+    dut.flp_we           = 0;
+    dut.flp_word_addr    = 0;
+    dut.flp_be           = 0;
+    dut.flp_wdata        = 0;
+
+    auto tick = [&]() {
+        dut.clk_80 = 1;
+        dut.eval();
+        dut.clk_80 = 0;
+        dut.eval();
+    };
+    for (int i = 0; i < 4; ++i) tick();
+    dut.reset = 0;
+    tick();
+
+    // Simultaneous requests on all 4 ports with DDRAM_BUSY stalls
+    dut.vscan_rd_req    = 1;
+    dut.vscan_word_addr = 0x10;
+    dut.vscan_burst_len = 4;
+    dut.rom_rd_req      = 1;
+    dut.rom_line_addr   = 0x20;
+    dut.vcpu_req        = 1;
+    dut.vcpu_we         = 1;
+    dut.vcpu_word_addr  = 0x30;
+    dut.vcpu_be         = 0xFF;
+    dut.vcpu_wdata      = 0xDEADBEEFCAFEBABEULL;
+    dut.flp_req         = 1;
+    dut.flp_we          = 0;
+    dut.flp_word_addr   = 0x40;
+
+    int vscan_acks = 0, rom_beats = 0, vcpu_acks = 0, flp_acks = 0;
+    for (int cyc = 0; cyc < 128; ++cyc) {
+        dut.DDRAM_BUSY       = (cyc % 3 == 0) ? 1 : 0;
+        dut.DDRAM_DOUT_READY = (!dut.DDRAM_BUSY && dut.DDRAM_RD) ? 1 : 0;
+        dut.DDRAM_DOUT       = 0x0102030405060708ULL + cyc;
+        tick();
+        if (dut.vscan_rd_ack) { ++vscan_acks; dut.vscan_rd_req = 0; }
+        if (dut.rom_rd_valid) { ++rom_beats;  if (rom_beats >= 2) dut.rom_rd_req = 0; }
+        if (dut.vcpu_ack)     { ++vcpu_acks;  dut.vcpu_req = 0; }
+        if (dut.flp_ack)      { ++flp_acks;   dut.flp_req = 0; }
+    }
+    CHECK(vscan_acks > 0 && rom_beats >= 2 && vcpu_acks > 0 && flp_acks > 0,
+          "DDRAM_ARB: starved port(s) vscan=%d rom=%d vcpu=%d flp=%d",
+          vscan_acks, rom_beats, vcpu_acks, flp_acks);
+}
+
+int main(int argc, char** argv) {
+    Verilated::commandArgs(argc, argv);
+
+    test_fmc_config();
+    test_bank_ab_stitching();
+    test_l2_cache();
+    test_rpu();
+    test_ddram_arb();
+
+    std::printf("SUMMARY: %d passed, %d failed\n", g_pass, g_fail);
+    return (g_fail == 0) ? 0 : 1;
+}
