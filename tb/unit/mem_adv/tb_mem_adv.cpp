@@ -137,9 +137,18 @@ struct FmcHarness {
         }
     }
 
-    void tick_80(bool toggle_40) {
+    void half_s0_s2() {
         dut.clk_80 = 1;
-        if (toggle_40) dut.clk_40 = !dut.clk_40;
+        dut.clk_40 = 1;
+        dut.eval();
+        step_backends();
+        dut.clk_80 = 0;
+        dut.eval();
+    }
+
+    void half_s1_s3() {
+        dut.clk_80 = 1;
+        dut.clk_40 = 0;
         dut.eval();
         step_backends();
         dut.clk_80 = 0;
@@ -147,8 +156,8 @@ struct FmcHarness {
     }
 
     void tick_40() {
-        tick_80(true);
-        tick_80(true);
+        half_s0_s2();
+        half_s1_s3();
     }
 
     // FMCConfig serial shift ($50F1_C000 +$00) / latch (+$10)
@@ -195,65 +204,101 @@ struct FmcHarness {
 
     CpuResult cpu_read(uint32_t addr, uint8_t siz, bool burst, bool ciout_n = true) {
         CpuResult res{};
-        dut.cpu_mem_sel = 1;
         dut.cpu_addr    = addr;
         dut.cpu_siz     = siz & 3;
         dut.cpu_rw      = 1;
-        dut.cpu_as_n    = 0;
-        dut.cpu_ds_n    = 0;
         dut.cpu_cbreq_n = burst ? 0 : 1;
         dut.cpu_ciout_n = ciout_n ? 1 : 0;
+        half_s0_s2();
+
+        half_s1_s3();
+        dut.cpu_mem_sel = 1;
+        dut.cpu_as_n    = 0;
+        dut.cpu_ds_n    = 0;
+        dut.eval();
 
         for (int cyc = 0; cyc < 64; ++cyc) {
-            tick_40();
-            if (!dut.cpu_berr_n) {
+            bool pre_sterm = !dut.cpu_sterm_n;
+            bool pre_cback = !dut.cpu_cback_n;
+            uint32_t pre_d = dut.cpu_rdata;
+            half_s0_s2();
+
+            bool pre_berr = !dut.cpu_berr_n;
+            bool pre_halt = !dut.cpu_halt_n;
+            uint32_t s3_d = pre_sterm ? pre_d : dut.cpu_rdata;
+            half_s1_s3();
+
+            bool berr  = pre_berr  || !dut.cpu_berr_n;
+            bool halt  = pre_halt  || !dut.cpu_halt_n;
+            bool sterm = pre_sterm;
+            bool cback = pre_cback;
+            uint32_t d = s3_d;
+
+            if (berr) {
                 res.berr = true;
-                res.halt = !dut.cpu_halt_n;
+                res.halt = halt;
                 break;
             }
-            if (!dut.cpu_sterm_n) {
-                res.ok    = true;
-                res.cback = !dut.cpu_cback_n;
-                res.data[res.beats++] = dut.cpu_rdata;
-                if (!burst || !res.cback || res.beats >= 4) break;
+            if (sterm) {
+                res.ok = true;
+                if (cback) res.cback = true;
+                res.data[res.beats++] = d;
+                if (!burst || !cback || res.beats >= 4) break;
             }
         }
 
+        half_s0_s2();
         dut.cpu_mem_sel = 0;
         dut.cpu_as_n    = 1;
         dut.cpu_ds_n    = 1;
         dut.cpu_cbreq_n = 1;
         dut.cpu_ciout_n = 1;
-        tick_40();
+        half_s1_s3();
+        for (int w = 0; w < (res.berr && res.halt ? 4 : 1); ++w) tick_40();
         return res;
+    }
+
+    CpuResult cpu_read_with_retry(uint32_t addr, uint8_t siz, bool burst, bool ciout_n = true) {
+        CpuResult r = cpu_read(addr, siz, burst, ciout_n);
+        if (r.berr && r.halt) r = cpu_read(addr, siz, burst, ciout_n);
+        return r;
     }
 
     CpuResult cpu_write(uint32_t addr, uint8_t siz, uint32_t wdata) {
         CpuResult res{};
+        dut.cpu_addr  = addr;
+        dut.cpu_siz   = siz & 3;
+        dut.cpu_rw    = 0;
+        dut.cpu_wdata = wdata;
+        half_s0_s2();
+
+        half_s1_s3();
         dut.cpu_mem_sel = 1;
-        dut.cpu_addr    = addr;
-        dut.cpu_siz     = siz & 3;
-        dut.cpu_rw      = 0;
         dut.cpu_as_n    = 0;
         dut.cpu_ds_n    = 0;
-        dut.cpu_wdata   = wdata;
+        dut.eval();
 
         for (int cyc = 0; cyc < 64; ++cyc) {
-            tick_40();
-            if (!dut.cpu_berr_n) {
+            bool pre_sterm = !dut.cpu_sterm_n;
+            half_s0_s2();
+            bool pre_berr  = !dut.cpu_berr_n;
+            half_s1_s3();
+            if (pre_berr || !dut.cpu_berr_n) {
                 res.berr = true;
                 break;
             }
-            if (!dut.cpu_sterm_n) {
+            if (pre_sterm) {
                 res.ok = true;
                 break;
             }
         }
 
+        half_s0_s2();
         dut.cpu_mem_sel = 0;
         dut.cpu_as_n    = 1;
         dut.cpu_ds_n    = 1;
         dut.cpu_rw      = 1;
+        half_s1_s3();
         tick_40();
         return res;
     }
@@ -285,18 +330,18 @@ struct FmcHarness {
 static void test_fmc_config() {
     FmcHarness h;
 
-    // Shift in 16-bit pattern 0xA55A (MSB first) without latching
+    // Shift in 16-bit pattern 0xA55A (LSB first, matching real FMCConfig D24 shift) without latching
     uint16_t pattern = 0xA55A;
-    for (int i = 15; i >= 0; --i) {
+    for (int i = 0; i < 16; ++i) {
         h.fmc_shift_write((pattern >> i) & 1);
     }
     // Parity enable must NOT change before FMCLatch (+$10)
     CHECK(h.dut.fmc_parity_en == 0, "FMCConfig: parity_en changed before FMCLatch");
 
-    // Non-destructive 16-read rotation
+    // Non-destructive 16-read rotation (LSB first)
     uint16_t read1 = 0, read2 = 0;
-    for (int i = 0; i < 16; ++i) read1 = (read1 << 1) | h.fmc_shift_read();
-    for (int i = 0; i < 16; ++i) read2 = (read2 << 1) | h.fmc_shift_read();
+    for (int i = 0; i < 16; ++i) read1 |= (uint16_t(h.fmc_shift_read()) << i);
+    for (int i = 0; i < 16; ++i) read2 |= (uint16_t(h.fmc_shift_read()) << i);
     CHECK(read1 == pattern, "FMCConfig: 16-read rotation mismatch (got 0x%04X)", read1);
     CHECK(read2 == pattern, "FMCConfig: second 16-read rotation not non-destructive (got 0x%04X)", read2);
 
@@ -322,7 +367,7 @@ static void test_bank_ab_stitching() {
     h.dut.cfg_ram_size_sel = 5;
     h.tick_40();
     h.cpu_write(0x04000000u, 0, 0x54696E61u); // 64 MB boundary
-    auto r128 = h.cpu_read(0x04000000u, 0, false);
+    auto r128 = h.cpu_read_with_retry(0x04000000u, 0, false);
     CHECK(r128.ok && r128.data[0] == 0x54696E61u,
           "Bank B populated (128MB) failed 'Tina' readback");
 }
@@ -340,9 +385,9 @@ static void test_l2_cache() {
 
     // 3a. Single non-burst read miss must NOT allocate in L2
     uint64_t rd_before = h.sdram_rd_count;
-    auto r_single = h.cpu_read(0x00001000u, 0, false);
+    auto r_single = h.cpu_read_with_retry(0x00001000u, 0, false);
     CHECK(r_single.ok && r_single.data[0] == 0x11223344u, "L2: single read miss failed");
-    auto r_single2 = h.cpu_read(0x00001000u, 0, false);
+    auto r_single2 = h.cpu_read_with_retry(0x00001000u, 0, false);
     CHECK(r_single2.ok && h.sdram_rd_count >= rd_before + 2,
           "L2: single non-burst read miss allocated in L2");
 
@@ -380,6 +425,8 @@ static void test_l2_cache() {
     auto r_map1 = h.cpu_read(0x00008000u, 0, false);
     CHECK(r_map1.ok && r_map1.data[0] == ~0xCAFEBABEu, "L2 MAP1: ~ROM hit failed");
 
+    h.dut.rom_overlay_map0 = 0;
+
     // 3e. Sub-word CPU write-through & SCSI DMA write snoop
     h.cpu_write(0x00001001u, 1, 0xAA000000u); // byte lane
     CHECK(h.dma_write(0x00001008u, 0x4, 0x00550000u), "DMA write snoop ack failed");
@@ -389,7 +436,7 @@ static void test_l2_cache() {
 
     // 3f. Cache-inhibited (cpu_ciout_n=0) read bypasses L2
     h.sdram[0x0000100Cu >> 2] = 0x12345678u;
-    auto r_ci = h.cpu_read(0x0000100Cu, 0, false, false);
+    auto r_ci = h.cpu_read_with_retry(0x0000100Cu, 0, false, false);
     CHECK(r_ci.ok && r_ci.data[0] == 0x12345678u, "L2: CIOUT=0 did not bypass L2");
 }
 
@@ -439,15 +486,10 @@ static void test_rpu() {
     dut.mem_wr_stb = 0;
     tick();
 
-    // Clear WWP
-    dut.io_cs      = 1;
-    dut.io_we      = 1;
-    dut.io_addr    = 0x00;
-    dut.io_din_d24 = 0;
-    tick();
-    dut.io_cs = 0;
-    dut.io_we = 0;
-    tick();
+    // Reset RPU pointer (+$10) then clear WWP (+$00 = 0)
+    dut.io_cs = 1; dut.io_we = 1; dut.io_addr = 0x10; tick(); dut.io_cs = 0; dut.io_we = 0; tick();
+    dut.io_cs = 1; dut.io_we = 1; dut.io_addr = 0x00; dut.io_din_d24 = 0; tick();
+    dut.io_cs = 0; dut.io_we = 0; tick();
 
     // Read different lane (be=0x1) -> must NOT fire rpu_irq
     dut.mem_rd_stb    = 1;
@@ -473,14 +515,10 @@ static void test_rpu() {
     dut.mem_be        = 0x4;
     tick();
     dut.mem_wr_stb = 0;
-    dut.io_cs      = 1;
-    dut.io_we      = 1;
-    dut.io_addr    = 0x00;
-    dut.io_din_d24 = 0;
-    tick();
-    dut.io_cs = 0;
-    dut.io_we = 0;
-    tick();
+    // Clear parity error latch per Apple RPU sequence: rpuReset (+$10), clr.b (+$00=0), st.b (+$00=1)
+    dut.io_cs = 1; dut.io_we = 1; dut.io_addr = 0x10; tick(); dut.io_cs = 0; dut.io_we = 0; tick();
+    dut.io_cs = 1; dut.io_we = 1; dut.io_addr = 0x00; dut.io_din_d24 = 0; tick(); dut.io_cs = 0; dut.io_we = 0; tick();
+    dut.io_cs = 1; dut.io_we = 1; dut.io_addr = 0x00; dut.io_din_d24 = 1; tick(); dut.io_cs = 0; dut.io_we = 0; tick();
 
     dut.mem_rd_stb    = 1;
     dut.mem_word_addr = 0x100;
@@ -547,11 +585,20 @@ static void test_ddram_arb() {
     dut.flp_word_addr   = 0x40;
 
     int vscan_acks = 0, rom_beats = 0, vcpu_acks = 0, flp_acks = 0;
+    int pending_beats = 0;
     for (int cyc = 0; cyc < 128; ++cyc) {
-        dut.DDRAM_BUSY       = (cyc % 3 == 0) ? 1 : 0;
-        dut.DDRAM_DOUT_READY = (!dut.DDRAM_BUSY && dut.DDRAM_RD) ? 1 : 0;
-        dut.DDRAM_DOUT       = 0x0102030405060708ULL + cyc;
+        dut.DDRAM_BUSY = (cyc % 3 == 0) ? 1 : 0;
+        if (pending_beats > 0 && (cyc % 2 == 1)) {
+            dut.DDRAM_DOUT_READY = 1;
+            dut.DDRAM_DOUT       = 0x0102030405060708ULL + cyc;
+            --pending_beats;
+        } else {
+            dut.DDRAM_DOUT_READY = 0;
+        }
+        bool cmd_rd = (!dut.DDRAM_BUSY && dut.DDRAM_RD);
+        uint8_t cmd_cnt = dut.DDRAM_BURSTCNT;
         tick();
+        if (cmd_rd) pending_beats += (cmd_cnt ? cmd_cnt : 1);
         if (dut.vscan_rd_ack) { ++vscan_acks; dut.vscan_rd_req = 0; }
         if (dut.rom_rd_valid) { ++rom_beats;  if (rom_beats >= 2) dut.rom_rd_req = 0; }
         if (dut.vcpu_ack)     { ++vcpu_acks;  dut.vcpu_req = 0; }

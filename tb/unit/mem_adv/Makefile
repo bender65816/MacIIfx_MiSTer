@@ -6,7 +6,7 @@ OBJ_DIR   := obj_dir
 
 VFLAGS    := --cc --Wall -Wno-DECLFILENAME -Wno-UNUSEDPARAM -O2
 VERILATOR_ROOT := $(shell $(VERILATOR) -getenv VERILATOR_ROOT)
-VINC      := -I$(VERILATOR_ROOT)/include -I$(VERILATOR_ROOT)/include/vltstd
+VINC      := -isystem $(VERILATOR_ROOT)/include -isystem $(VERILATOR_ROOT)/include/vltstd -Wno-sign-compare -Wno-unused-parameter
 
 FMC_MK    := $(OBJ_DIR)/fmc/Viifx_fmc.mk
 RPU_MK    := $(OBJ_DIR)/rpu/Viifx_rpu.mk
