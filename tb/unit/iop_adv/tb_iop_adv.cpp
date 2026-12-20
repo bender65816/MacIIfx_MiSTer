@@ -279,9 +279,9 @@ struct IopHarness {
     }
 
     void ram_write(uint16_t addr, uint8_t data) {
-        host_write(0x00, static_cast<uint8_t>(addr >> 8));   // iopRamAddrH
-        host_write(0x01, static_cast<uint8_t>(addr & 0xFF)); // iopRamAddrL
-        host_write(0x04, data);                              // iopRamData
+        host_write(0x00, static_cast<uint8_t>(addr >> 8));   // iopRamAddrH (+$00)
+        host_write(0x02, static_cast<uint8_t>(addr & 0xFF)); // iopRamAddrL (+$02)
+        host_write(0x08, data);                              // iopRamData  (+$08)
     }
 };
 
@@ -290,13 +290,13 @@ void test_iop_344s1021() {
     IopHarness iop(sim);
     sim.reset_all();
 
-    // 2a. Power-on state: iopInBypassMode == 1, iopRun == 0
-    uint8_t stat = iop.host_read(0x02);
-    check((sim.dut.iop_scc_ctl_out & 0x01) == 1 && (stat & 0x03) == 0x01,
+    // 2a. Power-on state: iopInBypassMode == 1 (bit 0), iopRun == 0 (bit 2)
+    uint8_t stat = iop.host_read(0x04);
+    check((sim.dut.iop_scc_ctl_out & 0x01) == 1 && (stat & 0x05) == 0x01,
           "iop: power-on iopInBypassMode==1, iopRun==0");
 
     // 2b. 68030 host iopInBypassMode read-only protection
-    iop.host_write(0x02, 0x00);
+    iop.host_write(0x04, 0x00);
     check((sim.dut.iop_scc_ctl_out & 0x01) == 1,
           "iop: 68030 write 0 to iopStatCtl[0] must NOT exit bypass mode");
 
@@ -331,8 +331,8 @@ void test_iop_344s1021() {
     // Halt loop
     emit(0x4C); emit(0x16); emit(0x02); // JMP $0216
 
-    // Start 65C02 (iopRun = 1 -> write $02 to +$02)
-    iop.host_write(0x02, 0x02);
+    // Start 65C02 (iopRun = bit 2 = $04 to +$04)
+    iop.host_write(0x04, 0x04);
     iop.step_iop(400);
 
     // Verify bypass mode exited
@@ -345,12 +345,12 @@ void test_iop_344s1021() {
     check(berr, "iop: bypass +$20 asserts host_berr_n=0 when $F030[0]==0");
 
     // Verify $F035 W1S hazard: both INT0 (bit 4) and INT1 (bit 5) must be set in iopStatCtl
-    stat = iop.host_read(0x02);
+    stat = iop.host_read(0x04);
     check((stat & 0x30) == 0x30, "iop: $F035 W1S hazard preserves INT0 when setting INT1");
 
     // Verify iopStatCtl W1C: writing $16 clears INT0 (bit 4) without clearing INT1 (bit 5)
-    iop.host_write(0x02, 0x16);
-    stat = iop.host_read(0x02);
+    iop.host_write(0x04, 0x16);
+    stat = iop.host_read(0x04);
     check((stat & 0x30) == 0x20, "iop: iopStatCtl W1C $16 clears INT0 without clearing INT1");
 
     // Verify $F032 GPOUT0 latched

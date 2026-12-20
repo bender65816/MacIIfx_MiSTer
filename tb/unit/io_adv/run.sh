@@ -13,7 +13,7 @@ fi
 mkdir -p "$BUILD_DIR"
 
 verilator --cc -Wall --Mdir "$BUILD_DIR/obj_scc" \
-    -I"$ROOT/rtl/io" "$ROOT/rtl/io/iifx_scc_wrap.sv"
+    "$ROOT/tb/common/verilator_vendor.vlt" -I"$ROOT/rtl/io" "$ROOT/rtl/io/iifx_scc_wrap.sv"
 
 verilator --cc -Wall --Mdir "$BUILD_DIR/obj_asc" \
     -I"$ROOT/rtl/io" "$ROOT/rtl/io/asc_344s0063.sv"

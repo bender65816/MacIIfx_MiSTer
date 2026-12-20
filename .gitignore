@@ -39,3 +39,4 @@ tb/**/sim_*
 *.png
 *.jpg
 .DS_Store
+tb/**/build/

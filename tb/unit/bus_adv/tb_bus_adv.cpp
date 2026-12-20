@@ -95,22 +95,26 @@ static void oss_tick(Viifx_oss& dut, int ce20 = 1, int ce15 = 1, int ce60 = 0) {
 
 static void oss_write(Viifx_oss& dut, uint16_t addr, uint8_t val) {
     dut.oss_cs   = 1;
+    dut.cpu_ds_n = 0;
     dut.oss_we   = 1;
     dut.oss_addr = addr & 0x1FFF;
     dut.oss_din  = val;
     oss_tick(dut);
     dut.oss_cs   = 0;
+    dut.cpu_ds_n = 1;
     dut.oss_we   = 0;
     oss_tick(dut);
 }
 
 static uint8_t oss_read(Viifx_oss& dut, uint16_t addr) {
     dut.oss_cs   = 1;
+    dut.cpu_ds_n = 0;
     dut.oss_we   = 0;
     dut.oss_addr = addr & 0x1FFF;
     oss_tick(dut);
     uint8_t val = dut.oss_dout;
-    dut.oss_cs = 0;
+    dut.oss_cs   = 0;
+    dut.cpu_ds_n = 1;
     oss_tick(dut);
     return val;
 }
