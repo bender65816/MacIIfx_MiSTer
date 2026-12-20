@@ -16,11 +16,10 @@ task dreq;
 	input  [3:0] dst_sel;
 	input  [7:0] ret;
 	begin
-		d_stb <= 1'b1;
-		d_addr <= addr; d_size <= size; d_rw <= rw; d_wdata <= wdata; d_fc <= fc;
-		d_rmc <= rmc; d_rmc_last <= rmc_last; d_iack <= 1'b0; d_nocache <= 1'b0;
-		dw_dst <= dst_sel; dw_ret <= ret;
-		state <= S_DWAIT;
+		dreq_fire = 1'b1;
+		dreq_addr = addr; dreq_size = size; dreq_rw = rw; dreq_wdata = wdata; dreq_fc = fc;
+		dreq_rmc = rmc; dreq_rmc_last = rmc_last; dreq_nc = 1'b0;
+		dreq_dst = dst_sel; dreq_ret = ret;
 	end
 endtask
 
@@ -30,22 +29,8 @@ endtask
 task ea_ready;
  input [31:0] addr;
  begin
-  ea <= addr;
-  if (ea_ret == S_GEN_RD)
-   dreq(addr, g_size, 1'b1, 32'd0,
-        (ea_pcrel && PCREL_PROGRAM_SPACE) ? fc_prog : fc_data,
-        1'b0, 1'b0, (g_srck == SK_EA) ? DW_SRC : DW_DST,
-        g_move_mem ? S_MOVE_DEA : nx);
-  else if (ea_ret == S_MOVE_WR) begin
-   // MOVE's source and ALU controls are already registered. Its store
-   // and flags can be issued with the completed destination address.
-   sr[4:0] <= alu_f;
-   finish;
-   wr(addr, g_size, src, S_FETCH);
-  end else if (ea_ret == S_LEA) begin
-   wreg({1'b1, ir[11:9]}, addr);
-   finish;
-  end else state <= ea_ret;
+  ea_fire = 1'b1;
+  ea_fire_addr = addr;
  end
 endtask
 
@@ -70,8 +55,7 @@ task cir_wr; input [4:0] off; input [1:0] size; input [31:0] data; input [7:0] r
 // change (RTE) has already switched stacks
 task wreg; input [3:0] idx; input [31:0] val;
 	begin
-		rf_we <= 1'b1; rf_waddr <= idx; rf_wdata <= val;
-		rf_wact <= !sr_s ? 2'd0 : (sr_m ? 2'd2 : 2'd1);
+		wreg_fire = 1'b1; wreg_idx = idx; wreg_val = val;
 		if (state == S_GEN_EXEC || state == S_MOVEM1 || state == S_DBCC) begin
 			byp_we = 1'b1; byp_reg = idx; byp_data = val;
 		end
@@ -122,19 +106,14 @@ endtask
 // instruction complete: trace disposition, back to the boundary
 task finish;
 	begin
-		trace_pend <= tr_t1 | (tr_t0 & flow);
-		state <= S_FETCH;
+		finish_fire = 1'b1;
 	end
 endtask
 
-// instruction complete with same-clock dispatch when no boundary event waits
+// instruction complete: enforce authentic MC68030 2-clock minimum internal microcycle
 task finish_dispatch;
 	begin
-		if (!tr_t1 && !(tr_t0 & flow) && !irq_pend && !late_fault_pend && !stopped &&
-		    w0_v && !w0_f && !(dc_needs_ext && (!w1_v || w1_f)))
-			disp_req = 1'b1;
-		else
-			finish;
+		finish;
 	end
 endtask
 
@@ -142,15 +121,8 @@ endtask
 task go_pc;
 	input [31:0] npc;
 	begin
-		flow <= 1'b1;
-		if (npc[0]) begin
-			exc_addr_err(npc);
-		end else begin
-			flush_req = 1'b1;
-			flush_pc = npc;
-			trace_pend <= tr_t1 | tr_t0;
-			state <= S_FETCH;
-		end
+		go_pc_fire = 1'b1;
+		go_pc_npc = npc;
 	end
 endtask
 
@@ -161,29 +133,14 @@ task exc_go;
 	input [31:0] pcv;
 	input [31:0] iav;
 	begin
-		exc_vec <= vec; exc_fmt <= fmt; exc_pc <= pcv;
-		if (fmt == `FMT_SIXWORD || fmt == `FMT_CPMID) exc_fa <= iav;
-		exc_sr <= sr;
-		exc_is_irq <= 1'b0; exc_throw <= 1'b0; exc_late <= 1'b0;
-		exc_busfault <= (vec == `VEC_BUSERR) || (vec == `VEC_ADDRERR);
-		// A trace pending for an instruction whose own exception is part of
-		// its execution is taken after that exception's processing (UM 8.1.4,
-		// 8.1.12 Table 8-5): TRAP #n, TRAPcc/TRAPV/cpTRAPcc, CHK/CHK2 and divide
-		// by zero (instruction traps, traced in both trace modes, UM 8.1.7),
-		// and a coprocessor post-instruction exception (UM 10.5.2.5).  Decided
-		// by the instruction, not the vector: an interrupt or a coprocessor
-		// can supply any vector, and a pre-instruction exception (not
-		// executed) or a mid-instruction one (resumed) has no trace now
-		trace_after_exc <= (vec != `VEC_BUSERR) &&
-		                   (((state == S_TRAP || state == S_TRAPCC || state == S_CHK || state == S_CHK2_2 ||
-		                      state == S_DIVZ || state == S_CPTRAP2) && (tr_t1 | tr_t0)) ||
-		                    (state == S_CP_EXC && sub[1:0] == 2'd2 && (tr_t1 | cp_trace_wait)));
-		trace_pend <= 1'b0;
-		if (vec == `VEC_BUSERR || vec == `VEC_ADDRERR || vec == `VEC_SPURIOUS || vec == `VEC_FLINE ||
-		    (vec >= `VEC_AUTOVEC && vec < `VEC_TRAP)) status_cnt <= 2'd3;
-		// a bus/address error stacks its frame after the posted writes
-		// before it (see the posted write faults in ap030_core.v)
-		state <= (((vec == `VEC_BUSERR) || (vec == `VEC_ADDRERR)) && d_wpend) ? S_EXCW : S_EXC0;
+		exc_fire = 1'b1;
+		exc_go_vec = vec;
+		exc_go_fmt = fmt;
+		exc_go_pcv = pcv;
+		exc_go_iav = iav;
+		exc_go_sr = sr;
+		exc_go_irq = 1'b0;
+		exc_go_late = 1'b0;
 	end
 endtask
 
@@ -199,9 +156,7 @@ task go_priv;    begin exc_pre(`VEC_PRIV); end endtask
 // stage images for the bus fault frames
 task capture_pipe;
 	begin
-		exc_stage_c <= w0;
-		exc_stage_b <= w1;
-		exc_baddr <= scan_pc + 32'd2;
+		cap_pipe_fire = 1'b1;
 	end
 endtask
 
@@ -234,7 +189,7 @@ task exc_late_fault;
 		exc_ssw <= {1'b0, 1'b0, ~w0_v | w0_f, ~w1_v | w1_f, 3'b000, lf_ssw};
 		exc_rk <= RK_BOUNDARY; exc_rs <= S_FETCH;
 		exc_go(`VEC_BUSERR, `FMT_SHORTBUS, scan_pc, 32'd0);
-		exc_late <= 1'b1;
+		exc_go_late = 1'b1;
 	end
 endtask
 

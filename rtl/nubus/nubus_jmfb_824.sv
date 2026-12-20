@@ -159,6 +159,7 @@ module nubus_jmfb_824
 	reg in_vfp_meta, in_vfp_sync;
 	reg in_vsync_meta, in_vsync_sync;
 	reg vbl_irq_pend;
+	reg slot_nmrq_r;
 
 	always @(posedge clk_40) begin
 		if (reset) begin
@@ -169,6 +170,7 @@ module nubus_jmfb_824
 			in_vfp_sync   <= 1'b0;
 			in_vsync_meta <= 1'b0;
 			in_vsync_sync <= 1'b0;
+			slot_nmrq_r   <= 1'b0;
 		end else begin
 			vbl_tog_meta  <= vbl_toggle_vid;
 			vbl_tog_sync  <= vbl_tog_meta;
@@ -177,11 +179,12 @@ module nubus_jmfb_824
 			in_vfp_sync   <= in_vfp_meta;
 			in_vsync_meta <= in_vsync_vid;
 			in_vsync_sync <= in_vsync_meta;
+			slot_nmrq_r   <= vbl_irq_pend & ~swic_reg[1] & swic_reg[0] & jmfb_csr[15];
 		end
 	end
 
 	wire vbl_edge_40 = vbl_tog_sync ^ vbl_tog_prev;
-	assign slot_nmrq = vbl_irq_pend & ~swic_reg[1] & swic_reg[0] & jmfb_csr[15];
+	assign slot_nmrq = slot_nmrq_r;
 
 	// -------------------------------------------------------------------------
 	// 5. NuBus Slot $9 Slave FSM (clk_40) + CPU VRAM Bridge Handshake
@@ -770,11 +773,27 @@ module nubus_jmfb_824
 		end
 	end
 
+	reg [10:0] pf_y_meta80, pf_y_80;
+	reg [20:0] pf_prod_80;
+
+	always @(posedge clk_80) begin
+		if (rst80_sync) begin
+			pf_y_meta80 <= 11'd0;
+			pf_y_80     <= 11'd0;
+			pf_prod_80  <= 21'd0;
+		end else begin
+			pf_y_meta80 <= prefetch_y_vid;
+			pf_y_80     <= pf_y_meta80;
+			pf_prod_80  <= pf_y_80 * rwords_80;
+		end
+	end
+
 	wire pf_start_80 = pf_tog_sync ^ pf_tog_prev;
 
 	localparam [1:0] VSCAN_IDLE = 2'd0;
 	localparam [1:0] VSCAN_REQ  = 2'd1;
 	localparam [1:0] VSCAN_DATA = 2'd2;
+	localparam [1:0] VSCAN_PREP = 2'd3;
 
 	reg  [1:0] vscan_state;
 	reg        vscan_rd_req_r;
@@ -784,13 +803,14 @@ module nubus_jmfb_824
 	reg  [8:0] vscan_wr_idx;
 	reg  [9:0] vscan_words_rem;
 	reg  [3:0] vscan_beats_rem;
+	reg        pf_prep_d1;
 
 	assign vscan_rd_req    = vscan_rd_req_r;
 	assign vscan_word_addr = vscan_word_addr_r;
 	assign vscan_burst_len = vscan_burst_len_r;
 
-	wire [20:0] pf_stride_lin  = {10'd0, prefetch_y_vid} * {9'd0, rwords_80, 2'b00};
-	wire [20:0] pf_stride_24   = {10'd0, prefetch_y_vid} * {8'd0, rwords_80, 3'b000};
+	wire [20:0] pf_stride_lin  = {pf_prod_80[18:0], 2'b00};
+	wire [20:0] pf_stride_24   = {pf_prod_80[17:0], 3'b000};
 	wire [20:0] pf_byte_addr   = mode24_80 ?
 		({vbase_80, 6'b000000} + pf_stride_24) :
 		({1'b0, vbase_80, 5'b00000} + pf_stride_lin);
@@ -808,6 +828,7 @@ module nubus_jmfb_824
 			vscan_wr_idx      <= 9'd0;
 			vscan_words_rem   <= 10'd0;
 			vscan_beats_rem   <= 4'd0;
+			pf_prep_d1        <= 1'b0;
 			lb_wr_en          <= 1'b0;
 			lb_wr_addr        <= 10'd0;
 			lb_wr_data        <= 64'h0;
@@ -816,14 +837,25 @@ module nubus_jmfb_824
 
 			case (vscan_state)
 				VSCAN_IDLE: begin
-					if (pf_start_80 && (pf_words_clamp != 10'd0)) begin
-						vscan_bank        <= prefetch_y_vid[0];
+					if (pf_start_80) begin
+						pf_prep_d1  <= 1'b0;
+						vscan_state <= VSCAN_PREP;
+					end
+				end
+
+				VSCAN_PREP: begin
+					if (!pf_prep_d1) begin
+						pf_prep_d1 <= 1'b1;
+					end else if (pf_words_clamp != 10'd0) begin
+						vscan_bank        <= pf_y_80[0];
 						vscan_wr_idx      <= 9'd0;
 						vscan_word_addr_r <= pf_byte_addr[19:3];
 						vscan_words_rem   <= pf_words_clamp;
 						vscan_burst_len_r <= (pf_words_clamp >= 10'd8) ? 4'd8 : pf_words_clamp[3:0];
 						vscan_rd_req_r    <= 1'b1;
 						vscan_state       <= VSCAN_REQ;
+					end else begin
+						vscan_state <= VSCAN_IDLE;
 					end
 				end
 
@@ -948,41 +980,173 @@ module nubus_jmfb_824
 	end
 
 	// Compute active Stopwatch timing (progressive; interlaced scanned full-frame progressively)
-	wire [3:0] mux_v = pbcr_v[0] ? 4'd1 : (4'd1 << pbcr_v[4:3]);
+	wire [1:0] mux_sh = pbcr_v[0] ? 2'd0 : pbcr_v[4:3];
 
-	wire [15:0] sw_h_act_full = (hal_v + 16'd2) * {12'd0, mux_v};
-	wire [15:0] sw_hfp_full   = (hfp_v + 16'd2) * {12'd0, mux_v};
-	wire [15:0] sw_hsp_full   = (hsp_v + 16'd2) * {12'd0, mux_v};
-	wire [15:0] sw_hbp_full   = (hbp_v + 16'd2) * {12'd0, mux_v};
+	wire [15:0] sw_h_act_full = (hal_v + 16'd2) << mux_sh;
+	wire [15:0] sw_hfp_full   = (hfp_v + 16'd2) << mux_sh;
+	wire [15:0] sw_hsp_full   = (hsp_v + 16'd2) << mux_sh;
+	wire [15:0] sw_hbp_full   = (hbp_v + 16'd2) << mux_sh;
 
 	wire [15:0] sw_v_act_full = csr_v[1] ? ((val_v + 16'd1) & 16'hFFFE) : (val_v >> 1);
 	wire [15:0] sw_vbp_full   = vbp_v >> 1;
 	wire [15:0] sw_vsp_full   = (vsp_v + 16'd1) >> 1;
 	wire [15:0] sw_vfp_full   = (vfp_v + 16'd1) >> 1;
 
-	wire timing_valid = csr_v[3] & csr_v[2] & swic_v &
-		(sw_h_act_full >= 16'd64) & (sw_h_act_full <= 16'd2048) &
-		(sw_v_act_full >= 16'd64) & (sw_v_act_full <= 16'd1536);
+	// Stage A: register shifted Stopwatch limits before cascading adders (100 MHz STA)
+	reg [15:0] sw_h_act_q, sw_hfp_q, sw_hsp_q, sw_hbp_q;
+	reg [15:0] sw_v_act_q, sw_vfp_q, sw_vsp_q, sw_vbp_q;
+	reg        csr3_q, csr2_q, swic_q;
 
-	wire [11:0] eff_h_act = timing_valid ? sw_h_act_full[11:0] : 12'd640;
-	wire [11:0] eff_hfp   = timing_valid ? ((sw_hfp_full[11:0] != 12'd0) ? sw_hfp_full[11:0] : 12'd16) : 12'd16;
-	wire [11:0] eff_hsp   = timing_valid ? ((sw_hsp_full[11:0] != 12'd0) ? sw_hsp_full[11:0] : 12'd64) : 12'd96;
-	wire [11:0] eff_hbp   = timing_valid ? ((sw_hbp_full[11:0] >= 12'd8) ? sw_hbp_full[11:0] : 12'd16) : 12'd48;
-	wire [11:0] eff_h_tot = eff_h_act + eff_hfp + eff_hsp + eff_hbp;
+	always @(posedge clk_vid_100) begin
+		if (rstvid_sync) begin
+			sw_h_act_q <= 16'd640; sw_hfp_q <= 16'd16; sw_hsp_q <= 16'd96; sw_hbp_q <= 16'd48;
+			sw_v_act_q <= 16'd480; sw_vfp_q <= 16'd10; sw_vsp_q <= 16'd2;  sw_vbp_q <= 16'd33;
+			csr3_q     <= 1'b0;    csr2_q   <= 1'b0;   swic_q   <= 1'b0;
+		end else begin
+			sw_h_act_q <= sw_h_act_full;
+			sw_hfp_q   <= sw_hfp_full;
+			sw_hsp_q   <= sw_hsp_full;
+			sw_hbp_q   <= sw_hbp_full;
+			sw_v_act_q <= sw_v_act_full;
+			sw_vfp_q   <= sw_vfp_full;
+			sw_vsp_q   <= sw_vsp_full;
+			sw_vbp_q   <= sw_vbp_full;
+			csr3_q     <= csr_v[3];
+			csr2_q     <= csr_v[2];
+			swic_q     <= swic_v;
+		end
+	end
 
-	wire [10:0] eff_v_act = timing_valid ? sw_v_act_full[10:0] : 11'd480;
-	wire [10:0] eff_vfp   = timing_valid ? ((sw_vfp_full[10:0] != 11'd0) ? sw_vfp_full[10:0] : 11'd2) : 11'd10;
-	wire [10:0] eff_vsp   = timing_valid ? ((sw_vsp_full[10:0] != 11'd0) ? sw_vsp_full[10:0] : 11'd3) : 11'd2;
-	wire [10:0] eff_vbp   = timing_valid ? ((sw_vbp_full[10:0] != 11'd0) ? sw_vbp_full[10:0] : 11'd8) : 11'd33;
-	wire [10:0] eff_v_tot = eff_v_act + eff_vfp + eff_vsp + eff_vbp;
+	wire timing_valid_c = csr3_q & swic_q &
+		(sw_h_act_q >= 16'd64) & (sw_h_act_q <= 16'd2048) &
+		(sw_v_act_q >= 16'd64) & (sw_v_act_q <= 16'd1536);
+	wire vid_active_c   = timing_valid_c & csr2_q;
+
+	wire [11:0] eff_h_act_c = timing_valid_c ? sw_h_act_q[11:0] : 12'd640;
+	wire [11:0] eff_hfp_c   = timing_valid_c ? ((sw_hfp_q[11:0] != 12'd0) ? sw_hfp_q[11:0] : 12'd16) : 12'd16;
+	wire [11:0] eff_hsp_c   = timing_valid_c ? ((sw_hsp_q[11:0] != 12'd0) ? sw_hsp_q[11:0] : 12'd64) : 12'd96;
+	wire [11:0] eff_hbp_c   = timing_valid_c ? ((sw_hbp_q[11:0] >= 12'd8) ? sw_hbp_q[11:0] : 12'd16) : 12'd48;
+
+	wire [10:0] eff_v_act_c = timing_valid_c ? sw_v_act_q[10:0] : 11'd480;
+	wire [10:0] eff_vfp_c   = timing_valid_c ? ((sw_vfp_q[10:0] != 11'd0) ? sw_vfp_q[10:0] : 11'd2) : 11'd10;
+	wire [10:0] eff_vsp_c   = timing_valid_c ? ((sw_vsp_q[10:0] != 11'd0) ? sw_vsp_q[10:0] : 11'd3) : 11'd2;
+	wire [10:0] eff_vbp_c   = timing_valid_c ? ((sw_vbp_q[10:0] != 11'd0) ? sw_vbp_q[10:0] : 11'd8) : 11'd33;
 
 	// Endeavor fractional Bresenham pixel clock enable (clk_vid_100 = 100.000 MHz)
-	// f_dot = 80.0 MHz * M / N -> ratio = (4 * M) / (5 * N)
+	// f_dot = 80.0 MHz * M / N -> ratio = (4 * M) / (5 * N); cap 100 MHz 1152x870 to 50 MHz for ascal
 	wire [11:0] bres_num_end = {2'b00, end_m_v, 2'b00};
 	wire [11:0] bres_den_end = {2'b00, end_n_v, 2'b00} + {4'b0000, end_n_v};
+	wire        end_is_100m  = (bres_num_end >= bres_den_end);
 	wire        use_ext_14m  = extclk_v || (end_m_v == 8'd0) || (end_n_v == 8'd0);
-	wire [11:0] bres_num     = !timing_valid ? 12'd1 : (use_ext_14m ? 12'd59  : bres_num_end);
-	wire [11:0] bres_den     = !timing_valid ? 12'd4 : (use_ext_14m ? 12'd400 : bres_den_end);
+	wire [11:0] bres_num_c   = !timing_valid_c ? 12'd1 : (use_ext_14m ? 12'd59  : (end_is_100m ? 12'd1 : bres_num_end));
+	wire [11:0] bres_den_c   = !timing_valid_c ? 12'd4 : (use_ext_14m ? 12'd400 : (end_is_100m ? 12'd2 : bres_den_end));
+
+	// 3-stage mode-timing pipeline on 100 MHz clk_vid_100 (mux -> pairwise add -> final total)
+	reg        timing_valid_m, timing_valid_p, timing_valid;
+	reg        vid_active_m,   vid_active_p,   vid_active;
+	reg [11:0] eff_h_act_m, eff_hfp_m, eff_hsp_m, eff_hbp_m;
+	reg [10:0] eff_v_act_m, eff_vfp_m, eff_vsp_m, eff_vbp_m;
+	reg [11:0] bres_num_m,  bres_den_m;
+
+	reg [11:0] eff_h_act_p, eff_h_hs0_p, eff_hsp_p, eff_h_back_m3_p, eff_h_back_m2_p, eff_h_back_m1_p;
+	reg [10:0] eff_v_act_p, eff_v_vs0_p, eff_vsp_p, eff_v_back_m1_p;
+	reg [11:0] bres_num_p,  bres_den_p;
+
+	reg [11:0] eff_h_act, eff_h_hs0, eff_h_hs1, eff_h_tot_m3, eff_h_tot_m2, eff_h_tot_m1;
+	reg [10:0] eff_v_act, eff_v_act_m1, eff_v_vs0, eff_v_vs1, eff_v_tot_m1;
+	reg [11:0] bres_num, bres_den;
+
+	always @(posedge clk_vid_100) begin
+		if (rstvid_sync) begin
+			timing_valid_m  <= 1'b0;
+			vid_active_m    <= 1'b0;
+			eff_h_act_m     <= 12'd640;
+			eff_hfp_m       <= 12'd16;
+			eff_hsp_m       <= 12'd96;
+			eff_hbp_m       <= 12'd48;
+			eff_v_act_m     <= 11'd480;
+			eff_vfp_m       <= 11'd10;
+			eff_vsp_m       <= 11'd2;
+			eff_vbp_m       <= 11'd33;
+			bres_num_m      <= 12'd1;
+			bres_den_m      <= 12'd4;
+
+			timing_valid_p  <= 1'b0;
+			vid_active_p    <= 1'b0;
+			eff_h_act_p     <= 12'd640;
+			eff_h_hs0_p     <= 12'd656;
+			eff_hsp_p       <= 12'd96;
+			eff_h_back_m3_p <= 12'd141;
+			eff_h_back_m2_p <= 12'd142;
+			eff_h_back_m1_p <= 12'd143;
+			eff_v_act_p     <= 11'd480;
+			eff_v_vs0_p     <= 11'd490;
+			eff_vsp_p       <= 11'd2;
+			eff_v_back_m1_p <= 11'd34;
+			bres_num_p      <= 12'd1;
+			bres_den_p      <= 12'd4;
+
+			timing_valid    <= 1'b0;
+			vid_active      <= 1'b0;
+			eff_h_act       <= 12'd640;
+			eff_h_hs0       <= 12'd656;
+			eff_h_hs1       <= 12'd752;
+			eff_h_tot_m3    <= 12'd797;
+			eff_h_tot_m2    <= 12'd798;
+			eff_h_tot_m1    <= 12'd799;
+			eff_v_act       <= 11'd480;
+			eff_v_act_m1    <= 11'd479;
+			eff_v_vs0       <= 11'd490;
+			eff_v_vs1       <= 11'd492;
+			eff_v_tot_m1    <= 11'd524;
+			bres_num        <= 12'd1;
+			bres_den        <= 12'd4;
+		end else begin
+			timing_valid_m  <= timing_valid_c;
+			vid_active_m    <= vid_active_c;
+			eff_h_act_m     <= eff_h_act_c;
+			eff_hfp_m       <= eff_hfp_c;
+			eff_hsp_m       <= eff_hsp_c;
+			eff_hbp_m       <= eff_hbp_c;
+			eff_v_act_m     <= eff_v_act_c;
+			eff_vfp_m       <= eff_vfp_c;
+			eff_vsp_m       <= eff_vsp_c;
+			eff_vbp_m       <= eff_vbp_c;
+			bres_num_m      <= bres_num_c;
+			bres_den_m      <= bres_den_c;
+
+			timing_valid_p  <= timing_valid_m;
+			vid_active_p    <= vid_active_m;
+			eff_h_act_p     <= eff_h_act_m;
+			eff_h_hs0_p     <= eff_h_act_m + eff_hfp_m;
+			eff_hsp_p       <= eff_hsp_m;
+			eff_h_back_m3_p <= eff_hsp_m + eff_hbp_m - 12'd3;
+			eff_h_back_m2_p <= eff_hsp_m + eff_hbp_m - 12'd2;
+			eff_h_back_m1_p <= eff_hsp_m + eff_hbp_m - 12'd1;
+			eff_v_act_p     <= eff_v_act_m;
+			eff_v_vs0_p     <= eff_v_act_m + eff_vfp_m;
+			eff_vsp_p       <= eff_vsp_m;
+			eff_v_back_m1_p <= eff_vsp_m + eff_vbp_m - 11'd1;
+			bres_num_p      <= bres_num_m;
+			bres_den_p      <= bres_den_m;
+
+			timing_valid    <= timing_valid_p;
+			vid_active      <= vid_active_p;
+			eff_h_act       <= eff_h_act_p;
+			eff_h_hs0       <= eff_h_hs0_p;
+			eff_h_hs1       <= eff_h_hs0_p + eff_hsp_p;
+			eff_h_tot_m3    <= eff_h_hs0_p + eff_h_back_m3_p;
+			eff_h_tot_m2    <= eff_h_hs0_p + eff_h_back_m2_p;
+			eff_h_tot_m1    <= eff_h_hs0_p + eff_h_back_m1_p;
+			eff_v_act       <= eff_v_act_p;
+			eff_v_act_m1    <= eff_v_act_p - 11'd1;
+			eff_v_vs0       <= eff_v_vs0_p;
+			eff_v_vs1       <= eff_v_vs0_p + eff_vsp_p;
+			eff_v_tot_m1    <= eff_v_vs0_p + eff_v_back_m1_p;
+			bres_num        <= bres_num_p;
+			bres_den        <= bres_den_p;
+		end
+	end
 
 	reg [11:0] pix_acc;
 	reg        ce_pixel_r;
@@ -1019,7 +1183,7 @@ module nubus_jmfb_824
 
 	// Line buffer read address (shared for Linear and 24-bpp Chunky-Planar)
 	wire        rd_bank_cur  = v_cnt[0];
-	wire        rd_bank_next = (v_cnt >= eff_v_tot - 11'd1) ? 1'b0 : ~v_cnt[0];
+	wire        rd_bank_next = (v_cnt >= eff_v_tot_m1) ? 1'b0 : ~v_cnt[0];
 	wire  [2:0] lin_byte_off = {(!mode24_v & rwords0_v & v_cnt[0]), 2'b00};
 
 	reg  [11:0] lin_byte_idx;
@@ -1042,9 +1206,9 @@ module nubus_jmfb_824
 	always @* begin
 		if (!mode24_v) begin
 			linebuf_rd_addr = {rd_bank_cur, lin_byte_idx[11:3]};
-		end else if (h_cnt == eff_h_tot - 12'd3) begin
+		end else if (h_cnt == eff_h_tot_m3) begin
 			linebuf_rd_addr = {rd_bank_next, 9'd0};
-		end else if (h_cnt == eff_h_tot - 12'd2) begin
+		end else if (h_cnt == eff_h_tot_m2) begin
 			linebuf_rd_addr = {rd_bank_next, 9'd1};
 		end else if (h_cnt[1:0] == 2'd0) begin
 			linebuf_rd_addr = {rd_bank_cur, cp_nb_w0};
@@ -1119,8 +1283,8 @@ module nubus_jmfb_824
 	reg st2_de, st2_hs, st2_vs;
 
 	wire de_0 = (h_cnt < eff_h_act) && (v_cnt < eff_v_act);
-	wire hs_0 = (h_cnt >= eff_h_act + eff_hfp) && (h_cnt < eff_h_act + eff_hfp + eff_hsp);
-	wire vs_0 = (v_cnt >= eff_v_act + eff_vfp) && (v_cnt < eff_v_act + eff_vfp + eff_vsp);
+	wire hs_0 = (h_cnt >= eff_h_hs0) && (h_cnt < eff_h_hs1);
+	wire vs_0 = (v_cnt >= eff_v_vs0) && (v_cnt < eff_v_vs1);
 
 	always @(posedge clk_vid_100) begin
 		if (rstvid_sync) begin
@@ -1166,9 +1330,9 @@ module nubus_jmfb_824
 			st2_vs       <= st1_vs;
 
 			// 24-bpp block prefetch shift registers
-			if (h_cnt == eff_h_tot - 12'd2) begin
+			if (h_cnt == eff_h_tot_m2) begin
 				cp_next_w0 <= linebuf_q;
-			end else if (h_cnt == eff_h_tot - 12'd1) begin
+			end else if (h_cnt == eff_h_tot_m1) begin
 				cp_cur_r <= cp_next_w0[63:32];
 				cp_cur_g <= cp_next_w0[31:0];
 				cp_cur_b <= linebuf_q[63:32];
@@ -1191,19 +1355,19 @@ module nubus_jmfb_824
 			end
 
 			// Trigger next scanline prefetch at h_cnt == 0
-			if (h_cnt == 12'd0 && timing_valid) begin
-				if (v_cnt >= eff_v_tot - 11'd1) begin
+			if (h_cnt == 12'd0 && vid_active) begin
+				if (v_cnt >= eff_v_tot_m1) begin
 					prefetch_y_vid   <= 11'd0;
 					prefetch_tog_vid <= ~prefetch_tog_vid;
-				end else if (v_cnt < eff_v_act - 11'd1) begin
+				end else if (v_cnt < eff_v_act_m1) begin
 					prefetch_y_vid   <= v_cnt + 11'd1;
 					prefetch_tog_vid <= ~prefetch_tog_vid;
 				end
 			end
 
 			// VFP / VSync status and VBL IRQ pulse at start of VFP
-			in_vfp_vid   <= (v_cnt >= eff_v_act) && (v_cnt < eff_v_act + eff_vfp);
-			in_vsync_vid <= (v_cnt >= eff_v_act + eff_vfp) && (v_cnt < eff_v_act + eff_vfp + eff_vsp);
+			in_vfp_vid   <= (v_cnt >= eff_v_act) && (v_cnt < eff_v_vs0);
+			in_vsync_vid <= (v_cnt >= eff_v_vs0) && (v_cnt < eff_v_vs1);
 			if (h_cnt == 12'd0 && v_cnt == eff_v_act && timing_valid)
 				vbl_toggle_vid <= ~vbl_toggle_vid;
 
@@ -1217,9 +1381,9 @@ module nubus_jmfb_824
 			end
 
 			// Advance raster counters
-			if (h_cnt >= eff_h_tot - 12'd1) begin
+			if (h_cnt >= eff_h_tot_m1) begin
 				h_cnt <= 12'd0;
-				if (v_cnt >= eff_v_tot - 11'd1)
+				if (v_cnt >= eff_v_tot_m1)
 					v_cnt <= 11'd0;
 				else
 					v_cnt <= v_cnt + 11'd1;
@@ -1232,13 +1396,13 @@ module nubus_jmfb_824
 	assign vga_de = st2_de;
 	assign vga_hs = st2_hs;
 	assign vga_vs = st2_vs;
-	assign vga_r  = (st2_de && timing_valid) ? (mono_mode_v ? clut_b_vid_q : clut_r_vid_q) : 8'h00;
-	assign vga_g  = (st2_de && timing_valid) ? (mono_mode_v ? clut_b_vid_q : clut_g_vid_q) : 8'h00;
-	assign vga_b  = (st2_de && timing_valid) ? clut_b_vid_q : 8'h00;
+	assign vga_r  = (st2_de && vid_active) ? (mono_mode_v ? clut_b_vid_q : clut_r_vid_q) : 8'h00;
+	assign vga_g  = (st2_de && vid_active) ? (mono_mode_v ? clut_b_vid_q : clut_g_vid_q) : 8'h00;
+	assign vga_b  = (st2_de && vid_active) ? clut_b_vid_q : 8'h00;
 
 	wire _unused_ok = &{1'b0, slot_addr[1:0], slot_wdata[31:16], cp_phys_base[2:0],
-		pf_byte_addr[20], pf_byte_addr[1:0], sw_h_act_full[15:12], sw_hfp_full[15:12],
-		sw_hsp_full[15:12], sw_hbp_full[15:12], sw_v_act_full[15:11], sw_vbp_full[15:11],
-		sw_vsp_full[15:11], sw_vfp_full[15:11], cp_nb_bytes[13:12], cp_nb_bytes[2:0]};
+		pf_byte_addr[20], pf_byte_addr[1:0], pf_prod_80[20:19], sw_h_act_q[15:12], sw_hfp_q[15:12],
+		sw_hsp_q[15:12], sw_hbp_q[15:12], sw_v_act_q[15:11], sw_vbp_q[15:11],
+		sw_vsp_q[15:11], sw_vfp_q[15:11], cp_nb_bytes[13:12], cp_nb_bytes[2:0]};
 
 endmodule

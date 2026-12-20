@@ -46,7 +46,7 @@ S_EXC2: begin
 	rd_sd(vbr + {22'd0, exc_vec, 2'b00}, `SZ_L, DW_TMP, S_EXC4);
 	// system option: the level 7 autovector is always read from the bus, so
 	// an external overlay of it (an Amiga freezer cartridge) is never missed
-	if (nmi_vec_nocache && exc_vec == `VEC_AUTOVEC + 8'd7) d_nocache <= 1'b1;
+	if (nmi_vec_nocache && exc_vec == `VEC_AUTOVEC + 8'd7) dreq_nc = 1'b1;
 end
 S_EXC4: begin
 	exc_active <= 1'b0; exc_is_irq <= 1'b0; exc_throw <= 1'b0; exc_busfault <= 1'b0;
@@ -84,7 +84,7 @@ S_RTE2: begin
 			go_pc({tmp[15:0], tmp2[31:16]});
 			// an odd PC faults after the SR is restored: the address error
 			// frame holds the SR from the RTE frame (MC68030 RTE address-error silicon)
-			if (tmp2[16]) exc_sr <= tmp[31:16] & `SR_MASK;
+			go_pc_sr_ov = 1'b1;
 		end
 		`FMT_THROWAWAY: begin
 			// SR from the frame, then RTE again on the (possibly different) stack
@@ -98,7 +98,7 @@ S_RTE2: begin
 			go_pc({tmp[15:0], tmp2[31:16]});
 			// an odd PC faults after the SR is restored: the address error
 			// frame holds the SR from the RTE frame (MC68030 RTE address-error silicon)
-			if (tmp2[16]) exc_sr <= tmp[31:16] & `SR_MASK;
+			go_pc_sr_ov = 1'b1;
 		end
 		`FMT_CPMID, `FMT_SHORTBUS, `FMT_LONGBUS: begin
 			exc_sr <= tmp[31:16];
@@ -113,7 +113,7 @@ S_RTE2: begin
 			// the MC68030 clears T1/T0 before the format error: its frame
 			// stacks SR without them (MC68030 format-error silicon)
 			exc_pre(`VEC_FMTERR);
-			exc_sr <= {2'b00, sr[13:0]};
+			exc_go_sr = {2'b00, sr[13:0]};
 			sr[15:14] <= 2'b00;
 		end
 	endcase
@@ -126,7 +126,7 @@ S_RTE4: begin : rte4
 	exc_busfault <= 1'b0;
 	if (exc_fmt == `FMT_LONGBUS && rte_ver_err) begin
 		exc_pre(`VEC_FMTERR);            // version mismatch (UM 8.1.8)
-		exc_sr <= {2'b00, sr[13:0]};     // T1/T0 cleared, as for any format error
+		exc_go_sr = {2'b00, sr[13:0]};     // T1/T0 cleared, as for any format error
 		sr[15:14] <= 2'b00;
 	end else begin
 		sr <= exc_sr & `SR_MASK;
@@ -192,7 +192,7 @@ S_RTE_HELD: begin
 	// the access the instruction was suspended at, then its continuation;
 	// an access that ended the instruction had its trace decided already
 	dreq(exc_partial, exc_held[10:9], exc_held[8], exc_dib, exc_held[7:5], exc_held[4], exc_held[3], exc_dw_dst, exc_dw_ret);
-	d_nocache <= exc_held[2];
+	dreq_nc = exc_held[2];
 	cpu_flt_ill <= exc_held[1]; cpu_flt_fline <= exc_held[0];
 	if (exc_dw_ret == S_FETCH) trace_pend <= tr_t1 | (tr_t0 & flow);
 end
@@ -368,7 +368,7 @@ S_CHK2_2: begin : chk2
 	sr[3:0] <= nf;
 	if (ext[11] && nf[0]) begin
 		exc_go(`VEC_CHK, `FMT_SIXWORD, scan_pc, pc_i);
-		exc_sr <= {sr[15:4], nf};       // the frame holds the updated flags
+		exc_go_sr = {sr[15:4], nf};       // the frame holds the updated flags
 	end else finish;
 end
 

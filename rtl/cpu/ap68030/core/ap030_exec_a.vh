@@ -73,7 +73,7 @@ S_DWAIT: begin
 		       iack_cpmid ? `FMT_CPMID : `FMT_NORMAL, iack_pc_i ? pc_i : scan_pc, iack_cpmid ? pc_i : 32'd0);
 		iack_pc_i <= 1'b0;
 		iack_cpmid <= 1'b0;
-		exc_is_irq <= 1'b1;
+		exc_go_irq = 1'b1;
 		if (exc_ilvl == 3'd7) irq_taken7 <= 1'b1;
 	end else if (rte_fake || d_ack) begin : deliver
 		reg [31:0] data;
@@ -355,20 +355,24 @@ S_BCC: begin : bcc_state
 	ret = scan_pc + {29'd0, npop, 1'b0};
 	if (!ok) ;
 	else if (flt) exc_stream_fault(two, 1'b0);
-	else if (ir[11:8] == 4'h1) begin
-		// BSR: push the return address, then branch
-		pop(npop);
-		ea <= target;
-		wreg(4'd15, rf_c - 32'd4);
-		wr(rf_c - 32'd4, `SZ_L, ret, S_JMP);
-	end else if (ir[11:8] == 4'h0 || cc_true(ir[11:8], sr[4:0])) begin
-		pop(npop);
-		go_pc(target);
-	end else if (npop == 2'd0) begin
-		finish_dispatch;
-	end else begin
-		pop(npop);
-		finish;
+	else if (br_wait < 4'd2) br_wait <= br_wait + 4'd1;
+	else begin
+		br_wait <= 4'd0;
+		if (ir[11:8] == 4'h1) begin
+			// BSR: push the return address, then branch
+			pop(npop);
+			ea <= target;
+			wreg(4'd15, rf_c - 32'd4);
+			wr(rf_c - 32'd4, `SZ_L, ret, S_JMP);
+		end else if (ir[11:8] == 4'h0 || cc_true(ir[11:8], sr[4:0])) begin
+			pop(npop);
+			go_pc(target);
+		end else if (npop == 2'd0) begin
+			finish_dispatch;
+		end else begin
+			pop(npop);
+			finish;
+		end
 	end
 end
 
@@ -412,7 +416,9 @@ S_DBCC: begin : dbcc_state
 	reg [15:0] nw;
 	nw = rf_a[15:0] - 16'd1;
 	if (cc_true(ir[11:8], sr[4:0])) finish_dispatch;
+	else if (br_wait < 4'd10) br_wait <= br_wait + 4'd1;
 	else begin
+		br_wait <= 4'd0;
 		wreg({1'b0, ir[2:0]}, {rf_a[31:16], nw});
 		// the MC68020/030 prefetch from the branch target whenever the
 		// condition is false, so an odd displacement is an address error
@@ -707,7 +713,7 @@ S_CHK: begin : chk_state
 	sr[3:0] <= nf;
 	if (out_of) begin
 		exc_go(`VEC_CHK, `FMT_SIXWORD, scan_pc, pc_i);
-		exc_sr <= {sr[15:4], nf};       // the frame holds the updated flags
+		exc_go_sr = {sr[15:4], nf};       // the frame holds the updated flags
 	end else finish;
 end
 S_DIVZ: exc_go(`VEC_DIVZERO, `FMT_SIXWORD, scan_pc, pc_i);

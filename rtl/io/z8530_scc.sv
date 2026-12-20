@@ -768,6 +768,7 @@ wire        parity_enable_a_s = wr4_a_s[0];
 //   01 = 1 stop bit
 //   10 = 1.5 stop bits      -> treated as 1 stop bit for now (TODO)
 //   11 = 2 stop bits
+wire        sync_mode_a_s    = (wr4_a_s[3:2] == 2'b00);
 wire        two_stop_bits_a_s = (wr4_a_s[3:2] == 2'b11);
 wire        x1_mode_a_s      = (wr4_a_s[7:6] == 2'b00);
 wire [5:0]  clk_mult_a_s     = get_clk_mult(wr4_a_s[7:6]);
@@ -807,7 +808,6 @@ always @(posedge clk or negedge sreset_n_a) begin
         tx_sample_cnt_a       <= 6'd0;
         tx_out_a              <= 1'b1;
         tx_active_a           <= 1'b0;
-        tx_underrun_a         <= 1'b0;
         tx_byte_grab_toggle_a <= 1'b0;
         tx_fifo_ren_a_s       <= 1'b0;
     end else begin
@@ -823,7 +823,8 @@ always @(posedge clk or negedge sreset_n_a) begin
                         tx_par_a              <= calc_tx_parity(tx_fifo_rdata_a, wr5_a_s[6:5], wr4_a_s[1]);
                         tx_fifo_ren_a_s       <= 1'b1;    // pop the FIFO
                         tx_byte_grab_toggle_a <= ~tx_byte_grab_toggle_a; // notify clk
-                        tx_state_a            <= TX_START;
+                        tx_bit_cnt_a          <= 4'd0;
+                        tx_state_a            <= sync_mode_a_s ? TX_DATA : TX_START;
                         tx_active_a           <= 1'b1;
                     end
                 end
@@ -842,11 +843,28 @@ always @(posedge clk or negedge sreset_n_a) begin
                     tx_out_a        <= tx_shift_a[0];
                     tx_sample_cnt_a <= tx_sample_cnt_a + 1'b1;
                     if (tx_sample_cnt_a == clk_mult_a_s) begin
-                        tx_shift_a      <= {1'b0, tx_shift_a[7:1]};
-                        tx_bit_cnt_a    <= tx_bit_cnt_a + 1'b1;
                         tx_sample_cnt_a <= 6'd0;
-                        if (tx_bit_cnt_a == tx_char_bits_a_s - 1)
-                            tx_state_a <= parity_enable_a_s ? TX_PARITY : TX_STOP1;
+                        if (tx_bit_cnt_a == tx_char_bits_a_s - 1) begin
+                            if (sync_mode_a_s) begin
+                                if (!tx_fifo_rempty_a && tx_cts_ok_a_s && tx_enable_a_s) begin
+                                    tx_shift_a            <= tx_fifo_rdata_a;
+                                    tx_fifo_ren_a_s       <= 1'b1;
+                                    tx_byte_grab_toggle_a <= ~tx_byte_grab_toggle_a;
+                                    tx_bit_cnt_a          <= 4'd0;
+                                end else begin
+                                    tx_underrun_a <= ~tx_underrun_a;
+                                    tx_active_a   <= 1'b0;
+                                    tx_state_a    <= TX_IDLE;
+                                end
+                            end else begin
+                                tx_shift_a   <= {1'b0, tx_shift_a[7:1]};
+                                tx_bit_cnt_a <= tx_bit_cnt_a + 1'b1;
+                                tx_state_a   <= parity_enable_a_s ? TX_PARITY : TX_STOP1;
+                            end
+                        end else begin
+                            tx_shift_a   <= {1'b0, tx_shift_a[7:1]};
+                            tx_bit_cnt_a <= tx_bit_cnt_a + 1'b1;
+                        end
                     end
                 end
 
@@ -892,6 +910,7 @@ wire        tx_enable_b_s    = wr5_b_s[3];
 wire [3:0]  tx_char_bits_b_s = get_tx_bits(wr5_b_s);
 wire        parity_enable_b_s = wr4_b_s[0];
 // WR4[3:2] decode: see Channel A comment above.
+wire        sync_mode_b_s    = (wr4_b_s[3:2] == 2'b00);
 wire        two_stop_bits_b_s = (wr4_b_s[3:2] == 2'b11);
 wire        x1_mode_b_s      = (wr4_b_s[7:6] == 2'b00);
 wire [5:0]  clk_mult_b_s     = get_clk_mult(wr4_b_s[7:6]);
@@ -915,7 +934,6 @@ always @(posedge clk or negedge sreset_n_b) begin
         tx_sample_cnt_b       <= 6'd0;
         tx_out_b              <= 1'b1;
         tx_active_b           <= 1'b0;
-        tx_underrun_b         <= 1'b0;
         tx_byte_grab_toggle_b <= 1'b0;
         tx_fifo_ren_b_s       <= 1'b0;
     end else begin
@@ -931,7 +949,8 @@ always @(posedge clk or negedge sreset_n_b) begin
                         tx_par_b              <= calc_tx_parity(tx_fifo_rdata_b, wr5_b_s[6:5], wr4_b_s[1]);
                         tx_fifo_ren_b_s       <= 1'b1;
                         tx_byte_grab_toggle_b <= ~tx_byte_grab_toggle_b;
-                        tx_state_b            <= TX_START;
+                        tx_bit_cnt_b          <= 4'd0;
+                        tx_state_b            <= sync_mode_b_s ? TX_DATA : TX_START;
                         tx_active_b           <= 1'b1;
                     end
                 end
@@ -950,11 +969,28 @@ always @(posedge clk or negedge sreset_n_b) begin
                     tx_out_b        <= tx_shift_b[0];
                     tx_sample_cnt_b <= tx_sample_cnt_b + 1'b1;
                     if (tx_sample_cnt_b == clk_mult_b_s) begin
-                        tx_shift_b      <= {1'b0, tx_shift_b[7:1]};
-                        tx_bit_cnt_b    <= tx_bit_cnt_b + 1'b1;
                         tx_sample_cnt_b <= 6'd0;
-                        if (tx_bit_cnt_b == tx_char_bits_b_s - 1)
-                            tx_state_b <= parity_enable_b_s ? TX_PARITY : TX_STOP1;
+                        if (tx_bit_cnt_b == tx_char_bits_b_s - 1) begin
+                            if (sync_mode_b_s) begin
+                                if (!tx_fifo_rempty_b && tx_cts_ok_b_s && tx_enable_b_s) begin
+                                    tx_shift_b            <= tx_fifo_rdata_b;
+                                    tx_fifo_ren_b_s       <= 1'b1;
+                                    tx_byte_grab_toggle_b <= ~tx_byte_grab_toggle_b;
+                                    tx_bit_cnt_b          <= 4'd0;
+                                end else begin
+                                    tx_underrun_b <= ~tx_underrun_b;
+                                    tx_active_b   <= 1'b0;
+                                    tx_state_b    <= TX_IDLE;
+                                end
+                            end else begin
+                                tx_shift_b   <= {1'b0, tx_shift_b[7:1]};
+                                tx_bit_cnt_b <= tx_bit_cnt_b + 1'b1;
+                                tx_state_b   <= parity_enable_b_s ? TX_PARITY : TX_STOP1;
+                            end
+                        end else begin
+                            tx_shift_b   <= {1'b0, tx_shift_b[7:1]};
+                            tx_bit_cnt_b <= tx_bit_cnt_b + 1'b1;
+                        end
                     end
                 end
 
@@ -1372,13 +1408,18 @@ scc_async_fifo #(.DW(8), .AW(6), .SINGLE_CLOCK(SINGLE_CLOCK)) u_rx_fifo_b (
 
 generate if (SINGLE_CLOCK != 0) begin : g_st_sc
     reg tx_byte_grab_a_d, tx_byte_grab_b_d;
+    reg tx_underrun_a_d,  tx_underrun_b_d;
     always @(posedge clk or negedge reset_n) begin
         if (!reset_n) begin
             tx_byte_grab_a_d <= 1'b0;
             tx_byte_grab_b_d <= 1'b0;
+            tx_underrun_a_d  <= 1'b0;
+            tx_underrun_b_d  <= 1'b0;
         end else begin
             tx_byte_grab_a_d <= tx_byte_grab_toggle_a;
             tx_byte_grab_b_d <= tx_byte_grab_toggle_b;
+            tx_underrun_a_d  <= tx_underrun_a;
+            tx_underrun_b_d  <= tx_underrun_b;
         end
     end
     assign tx_active_a_c        = tx_active_a;
@@ -1391,8 +1432,8 @@ generate if (SINGLE_CLOCK != 0) begin : g_st_sc
     assign rx_framing_err_b_c   = rx_framing_err_b;
     assign rx_parity_err_a_c    = rx_parity_err_a;
     assign rx_parity_err_b_c    = rx_parity_err_b;
-    assign tx_underrun_a_c      = tx_underrun_a;
-    assign tx_underrun_b_c      = tx_underrun_b;
+    assign tx_underrun_a_c      = tx_underrun_a ^ tx_underrun_a_d;
+    assign tx_underrun_b_c      = tx_underrun_b ^ tx_underrun_b_d;
     assign tx_drained_a_c       = tx_drained_a_s;
     assign tx_drained_b_c       = tx_drained_b_s;
     assign tx_byte_grab_pulse_a = tx_byte_grab_toggle_a ^ tx_byte_grab_a_d;
@@ -1404,7 +1445,7 @@ end else begin : g_st_cdc
     reg [1:0] break_a_sync,          break_b_sync;
     reg [1:0] rx_framing_err_a_sync, rx_framing_err_b_sync;
     reg [1:0] rx_parity_err_a_sync,  rx_parity_err_b_sync;
-    reg [1:0] tx_underrun_a_sync,    tx_underrun_b_sync;
+    reg [2:0] tx_underrun_a_sync,    tx_underrun_b_sync;
     reg [1:0] tx_drained_a_sync,     tx_drained_b_sync;
 
     always @(posedge clk or negedge reset_n) begin
@@ -1421,8 +1462,8 @@ end else begin : g_st_cdc
             rx_framing_err_b_sync  <= 2'b0;
             rx_parity_err_a_sync   <= 2'b0;
             rx_parity_err_b_sync   <= 2'b0;
-            tx_underrun_a_sync     <= 2'b0;
-            tx_underrun_b_sync     <= 2'b0;
+            tx_underrun_a_sync     <= 3'b0;
+            tx_underrun_b_sync     <= 3'b0;
             tx_drained_a_sync      <= 2'b11;
             tx_drained_b_sync      <= 2'b11;
         end else begin
@@ -1438,8 +1479,8 @@ end else begin : g_st_cdc
             rx_framing_err_b_sync  <= {rx_framing_err_b_sync[0], rx_framing_err_b};
             rx_parity_err_a_sync   <= {rx_parity_err_a_sync[0],  rx_parity_err_a};
             rx_parity_err_b_sync   <= {rx_parity_err_b_sync[0],  rx_parity_err_b};
-            tx_underrun_a_sync     <= {tx_underrun_a_sync[0],    tx_underrun_a};
-            tx_underrun_b_sync     <= {tx_underrun_b_sync[0],    tx_underrun_b};
+            tx_underrun_a_sync     <= {tx_underrun_a_sync[1:0],  tx_underrun_a};
+            tx_underrun_b_sync     <= {tx_underrun_b_sync[1:0],  tx_underrun_b};
             tx_drained_a_sync      <= {tx_drained_a_sync[0],     tx_drained_a_s};
             tx_drained_b_sync      <= {tx_drained_b_sync[0],     tx_drained_b_s};
         end
@@ -1455,8 +1496,8 @@ end else begin : g_st_cdc
     assign rx_framing_err_b_c   = rx_framing_err_b_sync[1];
     assign rx_parity_err_a_c    = rx_parity_err_a_sync[1];
     assign rx_parity_err_b_c    = rx_parity_err_b_sync[1];
-    assign tx_underrun_a_c      = tx_underrun_a_sync[1];
-    assign tx_underrun_b_c      = tx_underrun_b_sync[1];
+    assign tx_underrun_a_c      = tx_underrun_a_sync[2] ^ tx_underrun_a_sync[1];
+    assign tx_underrun_b_c      = tx_underrun_b_sync[2] ^ tx_underrun_b_sync[1];
     assign tx_drained_a_c       = tx_drained_a_sync[1];
     assign tx_drained_b_c       = tx_drained_b_sync[1];
     assign tx_byte_grab_pulse_a = tx_byte_grab_a_sync[2] ^ tx_byte_grab_a_sync[1];
@@ -1515,10 +1556,11 @@ end
 //============================================================================
 
 reg zc_latch_a, zc_latch_b;
+reg tx_eom_latch_a, tx_eom_latch_b;
 
 assign rr0_a = {
     break_a_c,
-    (wr4_a[5:4] != 2'b10) | tx_underrun_a_c,
+    (wr4_a[3:2] != 2'b00) | tx_eom_latch_a,
     ~ctsa_sync[2],
     ~synca_sync[2],
     ~dcda_sync[2],
@@ -1529,7 +1571,7 @@ assign rr0_a = {
 
 assign rr0_b = {
     break_b_c,
-    (wr4_b[5:4] != 2'b10) | tx_underrun_b_c,
+    (wr4_b[3:2] != 2'b00) | tx_eom_latch_b,
     ~ctsb_sync[2],
     ~syncb_sync[2],
     ~dcdb_sync[2],
@@ -1624,9 +1666,13 @@ assign rr13_b = wr13_b;
 assign rr15_a = wr15_a & 8'hFA;
 assign rr15_b = wr15_b & 8'hFA;
 
-// /W/REQ DMA request outputs (WR1[7]=enable, WR1[6]=0 request mode, WR1[5]=1 RX / 0 TX)
-assign wreq_a_n = ~(wr1_a[7] & ~wr1_a[6] & (wr1_a[5] ? rx_avail_clk_a : tx_room_clk_a));
-assign wreq_b_n = ~(wr1_b[7] & ~wr1_b[6] & (wr1_b[5] ? rx_avail_clk_b : tx_room_clk_b));
+// /W/REQ pin (WR1[7]=enable, WR1[6]=1 DMA request / 0 CPU wait, WR1[5]=1 RX / 0 TX)
+wire wreq_req_a  = wr1_a[5] ? rx_avail_clk_a : tx_room_clk_a;
+wire wreq_wait_a = chip_sel & d_c & (wr1_a[5] ? (read_en & ~rx_avail_clk_a) : (~wr_n & ~tx_room_clk_a));
+wire wreq_req_b  = wr1_b[5] ? rx_avail_clk_b : tx_room_clk_b;
+wire wreq_wait_b = chip_sel & d_c & (wr1_b[5] ? (read_en & ~rx_avail_clk_b) : (~wr_n & ~tx_room_clk_b));
+assign wreq_a_n  = ~(wr1_a[7] & (wr1_a[6] ? wreq_req_a : wreq_wait_a));
+assign wreq_b_n  = ~(wr1_b[7] & (wr1_b[6] ? wreq_req_b : wreq_wait_b));
 
 //============================================================================
 // Interrupt Logic (clk)
@@ -1636,8 +1682,12 @@ wire master_int_enable = wr9_a[3];
 
 wire reset_ext_int_cmd_a = write_en && a_b && !d_c && (reg_ptr_a == 4'd0) && (data_in[5:3] == 3'b010);
 wire reset_ext_int_cmd_b = write_en && !a_b && !d_c && (reg_ptr_b == 4'd0) && (data_in[5:3] == 3'b010);
+wire send_abort_cmd_a    = write_en && a_b && !d_c && (reg_ptr_a == 4'd0) && (data_in[5:3] == 3'b011);
+wire send_abort_cmd_b    = write_en && !a_b && !d_c && (reg_ptr_b == 4'd0) && (data_in[5:3] == 3'b011);
 wire reset_tx_int_cmd_a  = write_en && a_b && !d_c && (reg_ptr_a == 4'd0) && (data_in[5:3] == 3'b101);
 wire reset_tx_int_cmd_b  = write_en && !a_b && !d_c && (reg_ptr_b == 4'd0) && (data_in[5:3] == 3'b101);
+wire reset_tx_eom_cmd_a  = write_en && a_b && !d_c && (reg_ptr_a == 4'd0) && (data_in[7:6] == 2'b11);
+wire reset_tx_eom_cmd_b  = write_en && !a_b && !d_c && (reg_ptr_b == 4'd0) && (data_in[7:6] == 2'b11);
 
 // (rx_int_enable_*, *_int_active_* declared earlier near int_status to
 //  satisfy strict-default-nettype-none parse order; see comment above.)
@@ -1675,20 +1725,30 @@ wire break_change_a = (break_a_c != break_a_d);
 wire break_change_b = (break_b_c != break_b_d);
 
 wire ext_int_set_a = (wr15_a[5] & cts_change_a) | (wr15_a[3] & dcd_change_a)
+                   | (wr15_a[6] & tx_underrun_a_c)
                    | (wr15_a[7] & break_change_a) | (wr15_a[1] & brg_zc_a_pulse);
 wire ext_int_set_b = (wr15_b[5] & cts_change_b) | (wr15_b[3] & dcd_change_b)
+                   | (wr15_b[6] & tx_underrun_b_c)
                    | (wr15_b[7] & break_change_b) | (wr15_b[1] & brg_zc_b_pulse);
 
 always @(posedge clk or negedge reset_n) begin
     if (!reset_n) begin
-        zc_latch_a <= 1'b0;
-        zc_latch_b <= 1'b0;
+        zc_latch_a     <= 1'b0;
+        zc_latch_b     <= 1'b0;
+        tx_eom_latch_a <= 1'b1;
+        tx_eom_latch_b <= 1'b1;
     end else begin
         if (rst_a_clk || reset_ext_int_cmd_a || !wr15_a[1]) zc_latch_a <= 1'b0;
         else if (brg_zc_a_pulse)                            zc_latch_a <= 1'b1;
 
         if (rst_b_clk || reset_ext_int_cmd_b || !wr15_b[1]) zc_latch_b <= 1'b0;
         else if (brg_zc_b_pulse)                            zc_latch_b <= 1'b1;
+
+        if (rst_a_clk || tx_underrun_a_c || send_abort_cmd_a) tx_eom_latch_a <= 1'b1;
+        else if (reset_tx_eom_cmd_a)                          tx_eom_latch_a <= 1'b0;
+
+        if (rst_b_clk || tx_underrun_b_c || send_abort_cmd_b) tx_eom_latch_b <= 1'b1;
+        else if (reset_tx_eom_cmd_b)                          tx_eom_latch_b <= 1'b0;
     end
 end
 

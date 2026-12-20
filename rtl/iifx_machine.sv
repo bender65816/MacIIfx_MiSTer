@@ -221,12 +221,13 @@ module iifx_machine
 	// 3. Slot 6 XPRAM (256-Byte NVRAM) Load & Auto-Save Controller (clk_40)
 	// -------------------------------------------------------------------------
 	typedef enum logic [2:0] {
-		NVR_IDLE    = 3'd0,
-		NVR_RD_REQ  = 3'd1,
-		NVR_RD_WAIT = 3'd2,
-		NVR_WR_FILL = 3'd3,
-		NVR_WR_REQ  = 3'd4,
-		NVR_WR_WAIT = 3'd5
+		NVR_IDLE     = 3'd0,
+		NVR_RD_REQ   = 3'd1,
+		NVR_RD_WAIT  = 3'd2,
+		NVR_WR_FILL  = 3'd3,
+		NVR_WR_FLUSH = 3'd4,
+		NVR_WR_REQ   = 3'd5,
+		NVR_WR_WAIT  = 3'd6
 	} nvr_state_t;
 
 	nvr_state_t  nvr_state;
@@ -236,6 +237,8 @@ module iifx_machine
 	logic        nvr_pend_save;
 	logic [24:0] nvr_save_timer;
 	logic  [7:0] nvr_scan_idx;
+	logic        nvr_fill_valid;
+	logic  [7:0] nvr_fill_idx;
 	logic        nvr_ext_we;
 	logic  [7:0] nvr_ext_addr;
 	logic  [7:0] nvr_ext_wdata;
@@ -244,7 +247,9 @@ module iifx_machine
 	logic        nvr_hi_pend;
 	logic  [6:0] nvr_hi_word;
 	logic  [7:0] nvr_hi_data;
-	logic [15:0] nvr_buf [0:127];
+	(* ramstyle = "M10K" *) logic [7:0] nvr_buf_lo [0:127];
+	(* ramstyle = "M10K" *) logic [7:0] nvr_buf_hi [0:127];
+	logic  [7:0] nvr_q_lo, nvr_q_hi;
 	logic        sd_rd_6, sd_wr_6;
 
 	initial begin
@@ -255,6 +260,8 @@ module iifx_machine
 		nvr_pend_save  = 1'b0;
 		nvr_save_timer = 25'd0;
 		nvr_scan_idx   = 8'd0;
+		nvr_fill_valid = 1'b0;
+		nvr_fill_idx   = 8'd0;
 		nvr_ext_we     = 1'b0;
 		nvr_ext_addr   = 8'd0;
 		nvr_ext_wdata  = 8'h00;
@@ -265,21 +272,35 @@ module iifx_machine
 		sd_wr_6        = 1'b0;
 	end
 
+	always @(posedge clk_40) begin
+		if (nvr_fill_valid && !nvr_fill_idx[0])
+			nvr_buf_lo[nvr_fill_idx[7:1]] <= nvr_ext_rdata;
+		nvr_q_lo <= nvr_buf_lo[sd_buff_addr[6:0]];
+	end
+
+	always @(posedge clk_40) begin
+		if (nvr_fill_valid && nvr_fill_idx[0])
+			nvr_buf_hi[nvr_fill_idx[7:1]] <= nvr_ext_rdata;
+		nvr_q_hi <= nvr_buf_hi[sd_buff_addr[6:0]];
+	end
+
 	assign sd_lba[6]      = 32'd0;
 	assign sd_blk_cnt[6]  = 6'd0;
 	assign sd_rd[6]       = sd_rd_6;
 	assign sd_wr[6]       = sd_wr_6;
-	assign sd_buff_din[6] = (sd_buff_addr < 13'd128) ? nvr_buf[sd_buff_addr[6:0]] : 16'h0000;
+	assign sd_buff_din[6] = (sd_buff_addr < 13'd128) ? {nvr_q_hi, nvr_q_lo} : 16'h0000;
 
 	always @(posedge clk_40) begin
-		nvr_ext_we   <= 1'b0;
-		nvr_img_prev <= img_mounted[6];
+		nvr_ext_we     <= 1'b0;
+		nvr_fill_valid <= 1'b0;
+		nvr_img_prev   <= img_mounted[6];
 
 		if (cold_reset) begin
 			nvr_state      <= NVR_IDLE;
 			nvr_pend_save  <= 1'b0;
 			nvr_save_timer <= 25'd0;
 			nvr_hi_pend    <= 1'b0;
+			nvr_fill_valid <= 1'b0;
 			sd_rd_6        <= 1'b0;
 			sd_wr_6        <= 1'b0;
 		end else begin
@@ -336,18 +357,19 @@ module iifx_machine
 				end
 
 				NVR_WR_FILL: begin
-					if (!nvr_scan_idx[0]) begin
-						nvr_buf[nvr_scan_idx[7:1]][7:0] <= nvr_ext_rdata;
-					end else begin
-						nvr_buf[nvr_scan_idx[7:1]][15:8] <= nvr_ext_rdata;
-					end
+					nvr_fill_valid <= 1'b1;
+					nvr_fill_idx   <= nvr_scan_idx;
 					if (nvr_scan_idx == 8'd255) begin
-						sd_wr_6   <= 1'b1;
-						nvr_state <= NVR_WR_REQ;
+						nvr_state <= NVR_WR_FLUSH;
 					end else begin
 						nvr_scan_idx <= nvr_scan_idx + 8'd1;
 						nvr_ext_addr <= nvr_scan_idx + 8'd1;
 					end
+				end
+
+				NVR_WR_FLUSH: begin
+					sd_wr_6   <= 1'b1;
+					nvr_state <= NVR_WR_REQ;
 				end
 
 				NVR_WR_REQ: begin
@@ -380,9 +402,22 @@ module iifx_machine
 	wire        cpu_reset_oe;
 
 	// Stretch software RESET instruction to reset on-board peripherals cleanly
+	// and split high-fanout clk_40 / clk_80 synchronous resets for Cyclone V STA.
 	logic [3:0] soft_rst_cnt;
-	initial soft_rst_cnt = 4'd0;
+	(* preserve *) logic reset_fmc_q;
+	(* preserve *) logic periph_reset_q;
+	(* preserve *) logic reset_rpu_80;
+	(* preserve *) logic cold_reset_80;
+	initial begin
+		soft_rst_cnt   = 4'd0;
+		reset_fmc_q    = 1'b1;
+		periph_reset_q = 1'b1;
+		reset_rpu_80   = 1'b1;
+		cold_reset_80  = 1'b1;
+	end
 	always @(posedge clk_40) begin
+		reset_fmc_q    <= reset;
+		periph_reset_q <= reset | cpu_reset_oe | (soft_rst_cnt != 4'd0);
 		if (reset)
 			soft_rst_cnt <= 4'd0;
 		else if (cpu_reset_oe)
@@ -390,7 +425,20 @@ module iifx_machine
 		else if (soft_rst_cnt != 4'd0)
 			soft_rst_cnt <= soft_rst_cnt - 4'd1;
 	end
-	wire periph_reset = reset | (soft_rst_cnt != 4'd0);
+	always @(posedge clk_80) begin
+		reset_rpu_80  <= reset;
+		cold_reset_80 <= cold_reset;
+	end
+	wire periph_reset = periph_reset_q;
+
+	logic [2:0] cpu_ipl_n_q;
+	initial cpu_ipl_n_q = 3'b111;
+	always @(posedge clk_40) begin
+		if (reset)
+			cpu_ipl_n_q <= 3'b111;
+		else
+			cpu_ipl_n_q <= cpu_ipl_n;
+	end
 
 	ap030_top #(
 		.PCREL_PROGRAM_SPACE(1),
@@ -426,7 +474,7 @@ module iifx_machine
 		.br_n            (1'b1),
 		.bg_n            (),
 		.bgack_n         (1'b1),
-		.ipl_n           (cpu_ipl_n),
+		.ipl_n           (cpu_ipl_n_q),
 		.ipend_n         (),
 		.reset_n_i       (~reset),
 		.reset_n_oe      (cpu_reset_oe),
@@ -619,7 +667,7 @@ module iifx_machine
 	iifx_fmc fmc (
 		.clk_80           (clk_80),
 		.clk_40           (clk_40),
-		.reset            (reset),
+		.reset            (reset_fmc_q),
 		.cfg_ram_size_sel (cfg_ram_size_sel),
 		.rom_overlay_map0 (rom_overlay_map0),
 		.rom_wait_cfg     (rom_wait_cfg),
@@ -672,8 +720,8 @@ module iifx_machine
 	);
 
 	iifx_rpu rpu (
-		.clk_40        (clk_40),
-		.reset         (reset),
+		.clk_40        (clk_80),
+		.reset         (reset_rpu_80),
 		.rpu_enable    (cfg_rpu_enable),
 		.fmc_parity_en (fmc_parity_en),
 		.io_cs         (rpu_io_active),
@@ -691,7 +739,7 @@ module iifx_machine
 	iifx_sdram sdram (
 		.clk_80     (clk_80),
 		.clk_ram_ph (clk_ram_ph),
-		.init       (cold_reset),
+		.init       (cold_reset_80),
 		.SDRAM_DQ   (SDRAM_DQ),
 		.SDRAM_A    (SDRAM_A),
 		.SDRAM_DQML (SDRAM_DQML),
@@ -730,7 +778,7 @@ module iifx_machine
 
 	iifx_ddram_arb ddram_arb (
 		.clk_80           (clk_80),
-		.reset            (cold_reset),
+		.reset            (cold_reset_80),
 		.DDRAM_CLK        (DDRAM_CLK),
 		.DDRAM_BUSY       (DDRAM_BUSY),
 		.DDRAM_BURSTCNT   (DDRAM_BURSTCNT),
@@ -840,7 +888,25 @@ module iifx_machine
 
 	wire       swim_p_cs, swim_p_rd, swim_p_wr, swim_dat1byte, adb_drive_low, adb_bus_high;
 	wire [3:0] swim_p_addr;
-	wire [7:0] swim_p_wdata, swim_p_rdata;
+	wire [7:0] swim_p_wdata, swim_p_rdata_raw;
+	logic      swim_p_cs_prev;
+	logic [7:0] swim_p_rdata_hold;
+	initial begin
+		swim_p_cs_prev    = 1'b0;
+		swim_p_rdata_hold = 8'hFF;
+	end
+	wire       swim_p_cs_pulse = swim_p_cs && !swim_p_cs_prev;
+	wire [7:0] swim_p_rdata    = swim_p_cs_prev ? swim_p_rdata_hold : swim_p_rdata_raw;
+	always @(posedge clk_40) begin
+		if (periph_reset) begin
+			swim_p_cs_prev    <= 1'b0;
+			swim_p_rdata_hold <= 8'hFF;
+		end else begin
+			swim_p_cs_prev <= swim_p_cs;
+			if (swim_p_cs_pulse)
+				swim_p_rdata_hold <= swim_p_rdata_raw;
+		end
+	end
 	wire [7:0] iop1_dout;
 	wire       iop1_dsack0_n, iop1_berr_n;
 
@@ -890,13 +956,14 @@ module iifx_machine
 		.clk_80            (clk_80),
 		.clk_40            (clk_40),
 		.reset             (periph_reset),
+		.cold_reset        (cold_reset),
 		.ce_15m6           (ce.ce_15m6),
-		.periph_cs         (swim_p_cs),
+		.periph_cs         (swim_p_cs_pulse),
 		.periph_rd         (swim_p_rd),
 		.periph_wr         (swim_p_wr),
 		.periph_addr       (swim_p_addr),
 		.periph_wdata      (swim_p_wdata),
-		.periph_rdata      (swim_p_rdata),
+		.periph_rdata      (swim_p_rdata_raw),
 		.swim_dat1byte     (swim_dat1byte),
 		.img_mounted       (img_mounted[1:0]),
 		.img_readonly      (img_readonly),

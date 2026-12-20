@@ -29,15 +29,7 @@ set_false_path -to [get_keepers {*_meta*}]
 set_false_path -from [get_ports {SDRAM_DQ[*]}] -to *
 set_false_path -from * -to [get_ports {SDRAM_A[*] SDRAM_BA[*] SDRAM_DQ[*] SDRAM_DQML SDRAM_DQMH SDRAM_nCS SDRAM_nRAS SDRAM_nCAS SDRAM_nWE SDRAM_CKE}]
 
-# MC68882 FPU datapath runs on clk_80 gated by a 1-of-2 ce_40m strobe (40 MHz microcycle)
-set iifx_fpu_regs [get_keepers {*|mc68882_top:fpu|ap040_fpu:fpu_core|*}]
-if {[get_collection_size $iifx_fpu_regs] > 0} {
-	set iifx_fpu_ram [get_keepers {*|mc68882_top:fpu|ap040_fpu:fpu_core|altsyncram*}]
-	if {[get_collection_size $iifx_fpu_ram] > 0} {
-		set iifx_fpu_mc [remove_from_collection $iifx_fpu_regs $iifx_fpu_ram]
-	} else {
-		set iifx_fpu_mc $iifx_fpu_regs
-	}
-	set_multicycle_path -setup -end 2 -from $iifx_fpu_mc -to $iifx_fpu_mc
-	set_multicycle_path -hold  -end 1 -from $iifx_fpu_mc -to $iifx_fpu_mc
+# Tighten pll_hdmi setup target during Fitter placement/routing so 148.5 MHz ascal closes across all 4 corners
+if {[info exists ::TimeQuestInfo(nameofexecutable)] && $::TimeQuestInfo(nameofexecutable) eq "quartus_fit"} {
+	set_clock_uncertainty -add -setup 0.950 -from [get_clocks {pll_hdmi|pll_hdmi_inst|altera_pll_i|*[0].*|divclk}] -to [get_clocks {pll_hdmi|pll_hdmi_inst|altera_pll_i|*[0].*|divclk}]
 }

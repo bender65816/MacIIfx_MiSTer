@@ -6,6 +6,7 @@ module iifx_floppy_subsys (
 	input  wire        clk_80,
 	input  wire        clk_40,
 	input  wire        reset,
+	input  wire        cold_reset,
 	input  wire        ce_15m6,
 
 	// IOP 1 Peripheral Bus ($F040..$F04F / Bypass $50F1_2020..3E)
@@ -229,6 +230,7 @@ module iifx_floppy_subsys (
 	// Live CCITT-16 CRC registers (read path & write path)
 	reg [15:0] rd_crc_reg;
 	reg        rd_prev_mark;
+	reg        ism_synced;
 	reg [15:0] wr_crc_reg;
 	reg        wr_prev_mark;
 	reg  [1:0] wr_crc_emit;     // 2=emit hi, 1=emit lo, 0=idle
@@ -250,15 +252,25 @@ module iifx_floppy_subsys (
 	reg  [8:0] drv_step_cnt [0:1];
 	reg  [9:0] drv_tach_cnt;
 
-	wire       drv0_en = ism_mode ? ism_mode_reg[1] : (iwm_motor_on && !iwm_sel_drv2);
-	wire       drv1_en = ism_mode ? ism_mode_reg[2] : (iwm_motor_on &&  iwm_sel_drv2);
+	wire       iwm_latch_acc    = !ism_mode && periph_cs && (periph_rd || periph_wr);
+	wire       eff_iwm_ca0      = (iwm_latch_acc && (periph_addr[3:1] == 3'b000)) ? periph_addr[0] : iwm_ca0;
+	wire       eff_iwm_ca1      = (iwm_latch_acc && (periph_addr[3:1] == 3'b001)) ? periph_addr[0] : iwm_ca1;
+	wire       eff_iwm_ca2      = (iwm_latch_acc && (periph_addr[3:1] == 3'b010)) ? periph_addr[0] : iwm_ca2;
+	wire       eff_iwm_lstrb    = (iwm_latch_acc && (periph_addr[3:1] == 3'b011)) ? periph_addr[0] : iwm_lstrb;
+	wire       eff_iwm_motor_on = (iwm_latch_acc && (periph_addr[3:1] == 3'b100)) ? periph_addr[0] : iwm_motor_on;
+	wire       eff_iwm_sel_drv2 = (iwm_latch_acc && (periph_addr[3:1] == 3'b101)) ? periph_addr[0] : iwm_sel_drv2;
+	wire       eff_iwm_q6       = (iwm_latch_acc && (periph_addr[3:1] == 3'b110)) ? periph_addr[0] : iwm_q6;
+	wire       eff_iwm_q7       = (iwm_latch_acc && (periph_addr[3:1] == 3'b111)) ? periph_addr[0] : iwm_q7;
+
+	wire       drv0_en = ism_mode ? ism_mode_reg[1] : (eff_iwm_motor_on && !eff_iwm_sel_drv2);
+	wire       drv1_en = ism_mode ? ism_mode_reg[2] : (eff_iwm_motor_on &&  eff_iwm_sel_drv2);
 	wire       drive_enabled = drv0_en | drv1_en;
 	wire       active_drv    = drv1_en ? 1'b1 : 1'b0;
 
-	wire       eff_lstrb = ism_mode ? (ism_phase_reg[7] ? ism_phase_reg[3] : 1'b0) : iwm_lstrb;
-	wire       eff_ca2   = ism_mode ? (ism_phase_reg[6] ? ism_phase_reg[2] : 1'b0) : iwm_ca2;
-	wire       eff_ca1   = ism_mode ? (ism_phase_reg[5] ? ism_phase_reg[1] : 1'b0) : iwm_ca1;
-	wire       eff_ca0   = ism_mode ? (ism_phase_reg[4] ? ism_phase_reg[0] : 1'b0) : iwm_ca0;
+	wire       eff_lstrb = ism_mode ? (ism_phase_reg[7] ? ism_phase_reg[3] : 1'b0) : eff_iwm_lstrb;
+	wire       eff_ca2   = ism_mode ? (ism_phase_reg[6] ? ism_phase_reg[2] : 1'b0) : eff_iwm_ca2;
+	wire       eff_ca1   = ism_mode ? (ism_phase_reg[5] ? ism_phase_reg[1] : 1'b0) : eff_iwm_ca1;
+	wire       eff_ca0   = ism_mode ? (ism_phase_reg[4] ? ism_phase_reg[0] : 1'b0) : eff_iwm_ca0;
 	wire       eff_hdsel = ism_mode ? ism_mode_reg[5] : 1'b0;
 
 	reg        prev_lstrb;
@@ -368,6 +380,8 @@ module iifx_floppy_subsys (
 	reg [18:0] flp_ddr_word_addr_r;
 	reg  [7:0] flp_ddr_be_r;
 	reg [63:0] flp_ddr_wdata_r;
+	reg        cold_rst_80;
+	initial cold_rst_80 = 1'b1;
 
 	assign flp_ddr_req       = flp_ddr_req_r;
 	assign flp_ddr_we        = flp_ddr_we_r;
@@ -376,7 +390,8 @@ module iifx_floppy_subsys (
 	assign flp_ddr_wdata     = flp_ddr_wdata_r;
 
 	always @(posedge clk_80) begin
-		if (reset) begin
+		cold_rst_80 <= cold_reset;
+		if (cold_rst_80) begin
 			ddr_req_tog_80      <= 1'b0;
 			ddr_done_tog_80     <= 1'b0;
 			ddr_resp_rdata_80   <= 64'h0;
@@ -427,7 +442,7 @@ module iifx_floppy_subsys (
 	end
 
 	always @(posedge clk_40) begin
-		if (reset)
+		if (cold_reset)
 			ddr_done_tog_40 <= 1'b0;
 		else
 			ddr_done_tog_40 <= ddr_done_tog_80;
@@ -582,13 +597,16 @@ module iifx_floppy_subsys (
 	// Byte-Rate Tick Generator (~16 us HD/GCR, ~32 us DD MFM)
 	// -------------------------------------------------------------------------
 	reg  [8:0] byte_div;
-	wire       is_gcr_mode   = !ism_mode || ism_setup_reg[2];
-	wire [8:0] byte_div_max  = (!is_gcr_mode && ism_setup_reg[3]) ? 9'd499 : 9'd249;
-	wire       byte_tick     = ce_15m6 && (byte_div == byte_div_max);
+	wire       is_gcr_mode      = !ism_mode || ism_setup_reg[2];
+	wire       media_is_mfm     = (drv_fmt[active_drv] == FMT_1440K) || (drv_fmt[active_drv] == FMT_720K);
+	wire       stream_fmt_match = (media_is_mfm == !is_gcr_mode);
+	wire [8:0] byte_div_max     = (!is_gcr_mode && ism_setup_reg[3]) ? 9'd499 : 9'd249;
+	wire       byte_tick        = ce_15m6 && (byte_div == byte_div_max);
 
 	wire       drv_spinning  = drive_enabled && drv_disk_in[active_drv] &&
 	                           (drv_motor[active_drv] || (ism_mode && ism_mode_reg[7]) || (!ism_mode && iwm_motor_on));
-	wire       stream_rd_en  = drv_spinning && (ism_mode ? (ism_action && !ism_wr_mode && !ism_clr_fifo) : (!iwm_q7 && !iwm_q6));
+	wire       stream_rd_en  = drv_spinning && stream_fmt_match &&
+	                           (ism_mode ? (ism_action && !ism_wr_mode && !ism_clr_fifo) : (!iwm_q7 && !iwm_q6));
 	wire       stream_wr_en  = drv_spinning && !drv_wp[active_drv] &&
 	                           (ism_mode ? (ism_action && ism_wr_mode && !ism_clr_fifo) : (iwm_q7 && iwm_q6));
 
@@ -677,9 +695,9 @@ module iifx_floppy_subsys (
 	always @(*) begin
 		periph_rdata_c = 8'hFF;
 		if (!ism_mode) begin
-			case ({iwm_q7, iwm_q6})
-				2'b00: periph_rdata_c = iwm_motor_on ? iwm_rd_latch : 8'hFF;
-				2'b01: periph_rdata_c = {drive_sense, 1'b0, iwm_motor_on, iwm_mode_reg};
+			case ({eff_iwm_q7, eff_iwm_q6})
+				2'b00: periph_rdata_c = eff_iwm_motor_on ? iwm_rd_latch : 8'hFF;
+				2'b01: periph_rdata_c = {drive_sense, 1'b0, eff_iwm_motor_on, iwm_mode_reg};
 				2'b10: periph_rdata_c = {~iwm_wr_pending, 1'b1, 6'b111111};
 				2'b11: periph_rdata_c = 8'hFF;
 			endcase
@@ -718,7 +736,7 @@ module iifx_floppy_subsys (
 	integer i;
 
 	always @(posedge clk_40) begin
-		if (reset) begin
+		if (cold_reset) begin
 			ism_mode         <= 1'b0;
 			ism_seq          <= 2'd0;
 			iwm_ca0          <= 1'b0;
@@ -751,6 +769,7 @@ module iifx_floppy_subsys (
 
 			rd_crc_reg       <= 16'hFFFF;
 			rd_prev_mark     <= 1'b0;
+			ism_synced       <= 1'b0;
 			wr_crc_reg       <= 16'hFFFF;
 			wr_prev_mark     <= 1'b0;
 			wr_crc_emit      <= 2'd0;
@@ -862,46 +881,7 @@ module iifx_floppy_subsys (
 			wrp_buf_we <= 1'b0;
 
 			// -----------------------------------------------------------------
-			// 1. Drive mechanics timers & LSTRB command execution
-			// -----------------------------------------------------------------
-			prev_lstrb <= eff_lstrb;
-
-			if (drv_step_cnt[0] != 9'd0) drv_step_cnt[0] <= drv_step_cnt[0] - 9'd1;
-			if (drv_step_cnt[1] != 9'd0) drv_step_cnt[1] <= drv_step_cnt[1] - 9'd1;
-
-			if (ce_15m6 && (drv_motor[0] || drv_motor[1]))
-				drv_tach_cnt <= drv_tach_cnt + 10'd1;
-
-			if (lstrb_rise && drive_enabled) begin
-				case ({eff_hdsel, eff_ca1, eff_ca0})
-					3'b000: drv_dir[active_drv] <= eff_ca2;
-					3'b001: begin
-						if (!eff_ca2) begin
-							if (!drv_dir[active_drv]) begin
-								if (drv_cyl[active_drv] < 7'd79)
-									drv_cyl[active_drv] <= drv_cyl[active_drv] + 7'd1;
-							end else begin
-								if (drv_cyl[active_drv] > 7'd0)
-									drv_cyl[active_drv] <= drv_cyl[active_drv] - 7'd1;
-							end
-							drv_step_cnt[active_drv] <= 9'd255;
-							sec_rd_valid             <= 1'b0;
-						end
-					end
-					3'b010: drv_motor[active_drv]    <= ~eff_ca2;
-					3'b011: if (eff_ca2) begin
-						drv_disk_in[active_drv]   <= 1'b0;
-						drv_motor[active_drv]     <= 1'b0;
-						drv_eject_lat[active_drv] <= 1'b1;
-					end
-					3'b100: if (eff_ca2) drv_eject_lat[active_drv] <= 1'b0;
-					3'b101: drv_mfm_mode[active_drv] <= ~eff_ca2;
-					default: ;
-				endcase
-			end
-
-			// -----------------------------------------------------------------
-			// 2. Mount pulse capture (Slots 0 & 1)
+			// Mount pulse capture (Slots 0 & 1; active across soft reset)
 			// -----------------------------------------------------------------
 			img_mounted_d <= img_mounted;
 			for (i = 0; i < 2; i = i + 1) begin
@@ -917,6 +897,130 @@ module iifx_floppy_subsys (
 					end
 				end
 			end
+
+			if (reset) begin
+				ism_mode         <= 1'b0;
+				ism_seq          <= 2'd0;
+				iwm_ca0          <= 1'b0;
+				iwm_ca1          <= 1'b0;
+				iwm_ca2          <= 1'b0;
+				iwm_lstrb        <= 1'b0;
+				iwm_motor_on     <= 1'b0;
+				iwm_sel_drv2     <= 1'b0;
+				iwm_q6           <= 1'b0;
+				iwm_q7           <= 1'b0;
+				iwm_mode_reg     <= 5'h00;
+				iwm_rd_latch     <= 8'h00;
+				iwm_wr_pending   <= 1'b0;
+				iwm_wr_latch     <= 8'h00;
+
+				ism_mode_reg     <= 8'h40;
+				ism_setup_reg    <= 8'h00;
+				ism_phase_reg    <= 8'hF0;
+				ism_iwm_cfg_reg  <= 8'h00;
+				r_error          <= 7'h00;
+				param_ptr        <= 4'd0;
+				for (i = 0; i < 16; i = i + 1)
+					param_ram[i] <= 8'h00;
+
+				fifo_mem[0]      <= 11'd0;
+				fifo_mem[1]      <= 11'd0;
+				fifo_rd_ptr      <= 1'b0;
+				fifo_wr_ptr      <= 1'b0;
+				fifo_count       <= 2'd0;
+
+				rd_crc_reg       <= 16'hFFFF;
+				rd_prev_mark     <= 1'b0;
+				ism_synced       <= 1'b0;
+				wr_crc_reg       <= 16'hFFFF;
+				wr_prev_mark     <= 1'b0;
+				wr_crc_emit      <= 2'd0;
+				wr_crc_latched   <= 16'hFFFF;
+
+				drv_dir          <= 2'b00;
+				drv_motor        <= 2'b00;
+				drv_mfm_mode     <= 2'b00;
+				drv_step_cnt[0]  <= 9'd0;
+				drv_step_cnt[1]  <= 9'd0;
+				drv_tach_cnt     <= 10'd0;
+				prev_lstrb       <= 1'b0;
+
+				byte_div         <= 9'd0;
+				str_st           <= STR_MFM_SYNC1;
+				str_cnt          <= 10'd0;
+				str_sec          <= 5'd1;
+				last_id_sec      <= 5'd1;
+				str_gen_crc      <= 16'hFFFF;
+				str_prev_gcr     <= 1'b0;
+				stream_rd_addr   <= 9'd0;
+
+				gcr_c1           <= 8'h00;
+				gcr_c2           <= 8'h00;
+				gcr_c3           <= 8'h00;
+				gcr_ea           <= 8'h00;
+				gcr_eb           <= 8'h00;
+				gcr_ec           <= 8'h00;
+				gcr_grp          <= 8'd0;
+				gcr_sub          <= 2'd0;
+				gcr_raw_a        <= 8'h00;
+				gcr_raw_b        <= 8'h00;
+				gcr_fetch_st     <= 3'd0;
+				gcr_raw_idx      <= 10'd0;
+				gcr_grp_ready    <= 1'b0;
+
+				wrp_st           <= WRP_IDLE;
+				wrp_mark_cnt     <= 2'd0;
+				wrp_byte_cnt     <= 9'd0;
+				wrp_target_sec   <= 5'd1;
+				wrp_gcr_c1       <= 8'h00;
+				wrp_gcr_c2       <= 8'h00;
+				wrp_gcr_c3       <= 8'h00;
+				wrp_gcr_top      <= 6'd0;
+				wrp_gcr_grp      <= 8'd0;
+				wrp_gcr_sub      <= 2'd0;
+				wrp_gcr_out_idx  <= 10'd0;
+				wrp_gcr_c1_carry <= 1'b0;
+				wrp_buf_waddr    <= 9'd0;
+				wrp_buf_wdata    <= 8'h00;
+			end else begin
+				// -----------------------------------------------------------------
+				// 1. Drive mechanics timers & LSTRB command execution
+				// -----------------------------------------------------------------
+				prev_lstrb <= eff_lstrb;
+
+				if (drv_step_cnt[0] != 9'd0) drv_step_cnt[0] <= drv_step_cnt[0] - 9'd1;
+				if (drv_step_cnt[1] != 9'd0) drv_step_cnt[1] <= drv_step_cnt[1] - 9'd1;
+
+				if (ce_15m6 && (drv_motor[0] || drv_motor[1]))
+					drv_tach_cnt <= drv_tach_cnt + 10'd1;
+
+				if (lstrb_rise && drive_enabled) begin
+					case ({eff_hdsel, eff_ca1, eff_ca0})
+						3'b000: drv_dir[active_drv] <= eff_ca2;
+						3'b001: begin
+							if (!eff_ca2) begin
+								if (!drv_dir[active_drv]) begin
+									if (drv_cyl[active_drv] < 7'd79)
+										drv_cyl[active_drv] <= drv_cyl[active_drv] + 7'd1;
+								end else begin
+									if (drv_cyl[active_drv] > 7'd0)
+										drv_cyl[active_drv] <= drv_cyl[active_drv] - 7'd1;
+								end
+								drv_step_cnt[active_drv] <= 9'd255;
+								sec_rd_valid             <= 1'b0;
+							end
+						end
+						3'b010: drv_motor[active_drv]    <= ~eff_ca2;
+						3'b011: if (eff_ca2) begin
+							drv_disk_in[active_drv]   <= 1'b0;
+							drv_motor[active_drv]     <= 1'b0;
+							drv_eject_lat[active_drv] <= 1'b1;
+						end
+						3'b100: if (eff_ca2) drv_eject_lat[active_drv] <= 1'b0;
+						3'b101: drv_mfm_mode[active_drv] <= ~eff_ca2;
+						default: ;
+					endcase
+				end
 
 			// -----------------------------------------------------------------
 			// 3. Byte-rate divider
@@ -999,7 +1103,7 @@ module iifx_floppy_subsys (
 						endcase
 
 						// IWM read data clears MSB latch after read
-						if (periph_rd && !iwm_q7 && !iwm_q6 && iwm_motor_on)
+						if (periph_rd && !eff_iwm_q7 && !eff_iwm_q6 && eff_iwm_motor_on)
 							iwm_rd_latch <= 8'h00;
 
 						// IWM write data when Q7=1 (including write to q7H $F), Q6=1, MotorOn=1
@@ -1263,10 +1367,12 @@ module iifx_floppy_subsys (
 								emit_mark  = 1'b0;
 								emit_valid = 1'b1;
 								if (str_cnt == 10'd11) begin
-									str_cnt        <= 10'd0;
-									str_gen_crc    <= 16'hFFFF;
-									stream_rd_addr <= 9'd0;
-									str_st         <= STR_MFM_DM_MARK;
+									if (sec_rd_valid && (sec_rd_drv == active_drv) && (sec_rd_lsec == desired_lsec)) begin
+										str_cnt        <= 10'd0;
+										str_gen_crc    <= 16'hFFFF;
+										stream_rd_addr <= 9'd0;
+										str_st         <= STR_MFM_DM_MARK;
+									end
 								end else begin
 									str_cnt <= str_cnt + 10'd1;
 								end
@@ -1388,8 +1494,10 @@ module iifx_floppy_subsys (
 								emit_mark  = 1'b0;
 								emit_valid = 1'b1;
 								if (str_cnt == 10'd5) begin
-									str_cnt <= 10'd0;
-									str_st  <= STR_GCR_DATA_HDR;
+									if (sec_rd_valid && (sec_rd_drv == active_drv) && (sec_rd_lsec == desired_lsec)) begin
+										str_cnt <= 10'd0;
+										str_st  <= STR_GCR_DATA_HDR;
+									end
 								end else begin
 									str_cnt <= str_cnt + 10'd1;
 								end
@@ -1448,10 +1556,10 @@ module iifx_floppy_subsys (
 								emit_mark  = 1'b0;
 								emit_valid = 1'b1;
 								case (str_cnt[1:0])
-									2'd0: emit_byte = gcr_enc({gcr_c3[7:6], gcr_c2[7:6], gcr_c1[7:6]});
-									2'd1: emit_byte = gcr_enc(gcr_c3[5:0]);
+									2'd0: emit_byte = gcr_enc({gcr_c1[7:6], gcr_c2[7:6], gcr_c3[7:6]});
+									2'd1: emit_byte = gcr_enc(gcr_c1[5:0]);
 									2'd2: emit_byte = gcr_enc(gcr_c2[5:0]);
-									2'd3: emit_byte = gcr_enc(gcr_c1[5:0]);
+									2'd3: emit_byte = gcr_enc(gcr_c3[5:0]);
 								endcase
 								if (str_cnt == 10'd3) begin
 									str_cnt <= 10'd0;
@@ -1498,11 +1606,21 @@ module iifx_floppy_subsys (
 					end
 				end
 
+				if (!ism_mode || is_gcr_mode || !ism_action || ism_wr_mode) begin
+					ism_synced <= 1'b0;
+					if (!ism_action || ism_wr_mode) begin
+						rd_crc_reg   <= 16'hFFFF;
+						rd_prev_mark <= 1'b0;
+					end
+				end
+
 				// Push streamed read byte into SWIM Read FIFO (ISM) or IWM latch
 				if (emit_valid) begin
 					if (!ism_mode) begin
 						iwm_rd_latch <= emit_byte;
-					end else begin
+					end else if (is_gcr_mode || ism_synced || emit_mark) begin
+						if (!is_gcr_mode && emit_mark)
+							ism_synced <= 1'b1;
 						if (emit_mark && !rd_prev_mark)
 							next_rd_crc = crc16_byte(16'hFFFF, emit_byte);
 						else
@@ -1635,7 +1753,8 @@ module iifx_floppy_subsys (
 									wrp_st <= WRP_IDLE;
 							end
 							WRP_GCR_SEC: begin
-								wrp_target_sec   <= gcr_dec(wr_byte_out)[4:0];
+								dec_val          = {2'b00, gcr_dec(wr_byte_out)};
+								wrp_target_sec   <= dec_val[4:0];
 								wrp_gcr_c1       <= 8'h00;
 								wrp_gcr_c2       <= 8'h00;
 								wrp_gcr_c3       <= 8'h00;
@@ -1733,6 +1852,7 @@ module iifx_floppy_subsys (
 					fifo_count   <= 2'd0;
 					rd_crc_reg   <= 16'hFFFF;
 					rd_prev_mark <= 1'b0;
+					ism_synced   <= 1'b0;
 					wr_crc_reg   <= 16'hFFFF;
 					wr_prev_mark <= 1'b0;
 					wr_crc_emit  <= 2'd0;
@@ -1792,6 +1912,7 @@ module iifx_floppy_subsys (
 						endcase
 					end
 				end
+			end
 			end
 
 			// -----------------------------------------------------------------

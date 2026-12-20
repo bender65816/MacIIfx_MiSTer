@@ -11,7 +11,6 @@ RTL_SRCS := \
 	$(ROOT)/rtl/cpu/ap68030/ap030_muldiv.v \
 	$(ROOT)/rtl/cpu/ap68030/ap030_regfile.v \
 	$(ROOT)/rtl/cpu/ap68030/ap030_top.v \
-	$(ROOT)/rtl/fpu/ap040_fpu.v \
 	$(ROOT)/rtl/fpu/mc68882_top.sv \
 	tb_fpu_smoke.sv
 

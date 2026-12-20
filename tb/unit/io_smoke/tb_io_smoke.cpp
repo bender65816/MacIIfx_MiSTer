@@ -394,12 +394,13 @@ static void test_via1_and_rtc(Sim& sim) {
           sim.rtc_read_xpram(0x0E) == 'M' &&
           sim.rtc_read_xpram(0x0F) == 'c', "RTC factory XPRAM $0C..$0F == 'NuMc'");
     check(sim.rtc_read_xpram(0x10) == 0xA8, "RTC factory XPRAM $10 == $A8");
+    check(sim.rtc_read_xpram(0x77) == 0x01, "RTC factory XPRAM $77 == $01 (osDefault Mac OS)");
     check(sim.rtc_read_xpram(0x89) == 0x00, "RTC factory XPRAM $89 == $00 (Enhanced IOP)");
     check(sim.dut->nvram_dirty == 0, "RTC nvram_dirty == 0 before writes");
 
     // 7. Write Protect ($35): default WP=1 blocks writes
     sim.rtc_write_xpram(0x20, 0x5A);
-    check(sim.rtc_read_xpram(0x20) == 0x00, "RTC WP=1 blocks XPRAM write");
+    check(sim.rtc_read_xpram(0x20) == 0x13, "RTC WP=1 blocks XPRAM write");
     sim.rtc_write_1byte(0x01, 0x11);
     check(sim.rtc_read_1byte(0x81) == 0x81, "RTC WP=1 blocks seconds write");
 
@@ -440,7 +441,7 @@ static void test_via1_and_rtc(Sim& sim) {
         uint8_t pat = (uint8_t)((a * 37) ^ 0xA5);
         uint8_t got = sim.rtc_read_xpram((uint8_t)a);
         sim.dut->nvram_ext_addr = (uint8_t)a;
-        sim.dut->eval();
+        sim.tick();
         uint8_t ext = sim.dut->nvram_ext_rdata;
         if (got != pat || ext != pat) {
             xpram_ok = false;
@@ -554,15 +555,32 @@ static void test_scc(Sim& sim) {
                                           : "SCCTimerTest Ch B WR0=$10 clears scc_irq");
     }
 
-    // 4. WREQ DMA request checks (WR1[7:5])
+    // 4. WREQ DMA request vs CPU Wait checks (WR1[7:5]) & SDLC Tx Underrun/EOM (RR0[6])
     sim.scc_wr_reg(true, 9, 0xC0);
     for (int i = 0; i < 16; i++) sim.tick();
     check(sim.dut->scc_wreq_a == 0 && sim.dut->scc_wreq_b == 0, "SCC WREQ idle=0 after reset");
-    sim.scc_wr_reg(true, 1, 0x80);  // Ch A WREQ on TX empty
-    sim.scc_wr_reg(false, 1, 0xA0); // Ch B WREQ on RX avail
+    sim.scc_wr_reg(true, 1, 0x80);  // Ch A Wait mode (WR1[6]=0): idle when bus inactive
     sim.tick();
-    check(sim.dut->scc_wreq_a == 1, "SCC WREQ Ch A asserts when WR1=$80 (TX empty)");
-    check(sim.dut->scc_wreq_b == 0, "SCC WREQ Ch B stays 0 when WR1=$A0 (RX empty)");
+    check(sim.dut->scc_wreq_a == 0, "SCC WREQ Ch A stays 0 in Wait mode (WR1=$80) when CS inactive");
+    sim.scc_wr_reg(true, 1, 0xC0);  // Ch A DMA Request mode on TX empty (WR1[7:6]=11, WR1[5]=0)
+    sim.scc_wr_reg(false, 1, 0xE0); // Ch B DMA Request mode on RX avail (WR1[7:5]=111)
+    sim.tick();
+    check(sim.dut->scc_wreq_a == 1, "SCC WREQ Ch A asserts when WR1=$C0 (DMA req TX empty)");
+    check(sim.dut->scc_wreq_b == 0, "SCC WREQ Ch B stays 0 when WR1=$E0 (DMA req RX empty)");
+
+    // SDLC Tx Underrun/EOM latch (RR0[6]): set on reset, cleared by WR0=$C0, set on sync TX underrun
+    sim.scc_wr_reg(false, 4, 0x20);  // Ch B x1 SDLC mode (WR4[3:2]=00)
+    sim.scc_wr_reg(false, 12, 0x01); // fast BRG
+    sim.scc_wr_reg(false, 13, 0x00);
+    sim.scc_wr_reg(false, 11, 0x50); // TX/RX clock = BRG
+    sim.scc_wr_reg(false, 14, 0x01); // enable BRG
+    sim.scc_wr_reg(false, 5, 0x6B);  // TX 8-bit, TxEnable=1, RTS=1, TxCRC=1
+    check((sim.scc_rd_reg(false, 0) & 0x40) != 0, "SDLC RR0[6] Tx Underrun/EOM set after reset");
+    sim.scc_write(2, 0x81);
+    sim.scc_wr_reg(false, 0, 0xC0);  // Reset Tx Underrun/EOM latch
+    check((sim.scc_rd_reg(false, 0) & 0x40) == 0, "SDLC RR0[6] cleared by WR0=$C0 while TX active");
+    for (int i = 0; i < 1200; i++) sim.tick();
+    check((sim.scc_rd_reg(false, 0) & 0x40) != 0, "SDLC RR0[6] sets on TX underrun after last byte shifts out");
 }
 
 static void test_asc(Sim& sim) {

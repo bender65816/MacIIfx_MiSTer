@@ -284,7 +284,7 @@ module tb_mem_smoke
 	);
 
 	iifx_rpu u_rpu (
-		.clk_40        (clk_40),
+		.clk_40        (clk_80),
 		.reset         (reset),
 		.rpu_enable    (rpu_enable),
 		.fmc_parity_en (fmc_parity_en),

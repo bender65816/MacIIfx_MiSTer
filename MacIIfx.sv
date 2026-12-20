@@ -109,7 +109,7 @@ hps_io #(.CONF_STR(CONF_STR), .WIDE(1), .VDNUM(7)) hps_io (
 	.clk_sys            (clk_40),
 	.HPS_BUS            (HPS_BUS),
 	.EXT_BUS            (),
-	.gamma_bus          (gamma_bus),
+	.gamma_bus          (),
 
 	.forced_scandoubler (forced_scandoubler),
 	.new_vmode          (new_vmode),
@@ -157,8 +157,17 @@ always_comb begin
 	endcase
 end
 
-wire cold_reset = RESET | ~pll_locked;
-wire reset      = cold_reset | status[0] | buttons[1] | (ioctl_download && (ioctl_index[5:0] == 6'd0));
+wire cold_reset_raw = RESET | ~pll_locked;
+reg  cold_reset;
+reg  reset;
+initial begin
+	cold_reset = 1'b1;
+	reset      = 1'b1;
+end
+always @(posedge clk_40) begin
+	cold_reset <= cold_reset_raw;
+	reset      <= cold_reset_raw | status[0] | buttons[1] | (ioctl_download && (ioctl_index[5:0] == 6'd0));
+end
 wire power_off_req;
 
 assign CLK_VIDEO = clk_vid_100;

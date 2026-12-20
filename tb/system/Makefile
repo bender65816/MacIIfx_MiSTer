@@ -13,7 +13,6 @@ RTL_SRCS := \
 	$(RTL_DIR)/cpu/ap68030/ap030_muldiv.v \
 	$(RTL_DIR)/cpu/ap68030/ap030_regfile.v \
 	$(RTL_DIR)/cpu/ap68030/ap030_top.v \
-	$(RTL_DIR)/fpu/ap040_fpu.v \
 	$(wildcard $(RTL_DIR)/fpu/*.sv) \
 	$(RTL_DIR)/bus/iifx_clocks.sv \
 	$(RTL_DIR)/bus/iifx_oss.sv \
@@ -42,6 +41,7 @@ VFLAGS := --cc --exe --build -j 0 -O3 -Wall \
 	$(TOP_DIR)/tb/common/verilator_vendor.vlt \
 	-I$(RTL_DIR)/cpu/ap68030 -I$(RTL_DIR)/cpu/ap68030/core -I$(RTL_DIR)/fpu \
 	--top-module sim_iifx_top \
+	-MAKEFLAGS "OPT_FAST=-O3" \
 	-CFLAGS "-O3 -std=c++17" \
 	-LDFLAGS "-lz"
 

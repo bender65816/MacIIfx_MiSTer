@@ -4,6 +4,7 @@
 // and writes PNG framebuffer screenshots + 48 kHz stereo WAV audio captures.
 
 #include "Vsim_iifx_top.h"
+#include "Vsim_iifx_top___024root.h"
 #include "verilated.h"
 
 #include <cstdint>
@@ -425,6 +426,7 @@ struct SystemSim {
 } // namespace
 
 int main(int argc, char** argv) {
+	std::setvbuf(stdout, nullptr, _IONBF, 0);
 	Verilated::commandArgs(argc, argv);
 
 	std::string rom_path, vrom_path, hdd0_path, cdrom_path, flp0_path, wav_path, final_png, png_prefix;
@@ -432,6 +434,8 @@ int main(int argc, char** argv) {
 	int ram_cfg = 0; // 0 = 4 MB fast cold-boot Mod3Test default in sim, override with --ram-cfg 5 for 128 MB
 	int mon_cfg = 0;
 	int rpu_en  = 0;
+	bool fast_post  = false;
+	bool trace_swim = false;
 
 	for (int i = 1; i < argc; ++i) {
 		std::string a = argv[i];
@@ -447,6 +451,8 @@ int main(int argc, char** argv) {
 		else if (a == "--ram-cfg" && i + 1 < argc) ram_cfg = std::atoi(argv[++i]);
 		else if (a == "--mon"   && i + 1 < argc) mon_cfg = std::atoi(argv[++i]);
 		else if (a == "--rpu"   && i + 1 < argc) rpu_en  = std::atoi(argv[++i]);
+		else if (a == "--fast-post") fast_post = true;
+		else if (a == "--trace-swim") trace_swim = true;
 	}
 
 	if (rom_path.empty()) {
@@ -477,7 +483,7 @@ int main(int argc, char** argv) {
 
 	if (!hdd0_path.empty()) {
 		std::printf("[SIM] Mounting SCSI ID 0 HDD (%s)...\n", hdd0_path.c_str());
-		sim.mount_slot(2, hdd0_path, true); // mount read-only in sim so test images are never mutated!
+		sim.mount_slot(2, hdd0_path, false); // in-RAM vector copy; disk file is never modified
 	}
 	if (!cdrom_path.empty()) {
 		std::printf("[SIM] Mounting SCSI ID 3 CD-ROM (%s)...\n", cdrom_path.c_str());
@@ -496,15 +502,116 @@ int main(int argc, char** argv) {
 	bool seen_rom_test    = false;
 	bool seen_boot_beep   = false;
 	bool seen_size_mem    = false;
-	bool seen_mod3_test   = false;
-	bool seen_fmc_cache   = false;
-	bool seen_oss_int     = false;
+	bool seen_size_done   = false;
+	uint32_t mod3_chunks  = 0;
+	bool in_mod3_call     = false;
+	bool seen_dyn_bus     = false;
+	bool seen_copy_vecs   = false;
+	uint32_t seen_nc_mask = 0;
+	bool seen_sad_mac     = false;
+	uint32_t nc_fail_cnt  = 0;
+	uint32_t exc_cnt      = 0;
+	uint32_t last_nc_id   = 0;
 	bool seen_init_iop    = false;
 	bool seen_init_slots  = false;
 	bool seen_ram_code    = false;
+	bool seen_scsi_drv    = false;
+	bool seen_boot_drv    = false;
+	bool seen_sony_pre    = false;
+	bool seen_sony_post   = false;
 
+	struct NcEntry { uint32_t off; uint16_t id; const char* name; };
+	static const NcEntry nc_tests[] = {
+		{0x41B9Au, 0x84, "SCCRegTest"},
+		{0x41C7Eu, 0x86, "SCCTimerTest"},
+		{0x41B08u, 0x85, "SCCLoopTest"},
+		{0x41D7Eu, 0x87, "VIATest (10x60Hz vs VIA1 T1)"},
+		{0x41F32u, 0x88, "TestSCSI"},
+		{0x4201Au, 0x89, "TestASC"},
+		{0x42160u, 0x8A, "PramTest"},
+		{0x421EAu, 0x8B, "TestRBV"},
+		{0x42344u, 0x8C, "TestSWIM"},
+		{0x42632u, 0x8D, "Float_Test (MC68882)"},
+		{0x42DC8u, 0x8E, "TestPGC"},
+		{0x42E34u, 0x8F, "FMCRegTest"},
+		{0x42EB2u, 0x90, "FMCCacheTest (32KB L2 + OSS MAP1)"},
+		{0x42FC4u, 0x91, "OSSRegTest"},
+		{0x4306Eu, 0x92, "OSSIntTest (60Hz IPL 6..1)"},
+		{0x430DCu, 0x93, "RPUTest"}
+	};
+
+	uint32_t prev_rom_off = 0xFFFFFFFFu;
+	uint64_t prev_swim_sig = 0xFFFFFFFFFFFFFFFFULL;
+	uint32_t swim_log_cnt  = 0;
+	uint8_t  prev_m202     = 0;
+	uint8_t  prev_m302     = 0;
 	for (uint64_t c = 0; c < max_cycles; ++c) {
 		sim.step_clk40();
+		if (trace_swim && ((c & 15ULL) == 0)) {
+			auto* r = sim.dut.rootp;
+			uint8_t m202 = r->sim_iifx_top__DOT__u_machine__DOT__iop1_swim__DOT__sram[0x0202];
+			uint8_t m302 = r->sim_iifx_top__DOT__u_machine__DOT__iop1_swim__DOT__sram[0x0302];
+			if (m202 != prev_m202) {
+				std::printf("[SWIM-CMD @ %9llu] $0202 %02X->%02X msg:", (unsigned long long)c, prev_m202, m202);
+				for (int k = 0; k < 20; ++k)
+					std::printf(" %02X", unsigned(r->sim_iifx_top__DOT__u_machine__DOT__iop1_swim__DOT__sram[0x0240 + k]));
+				std::printf("\n");
+				prev_m202 = m202;
+			}
+			if (m302 != prev_m302) {
+				std::printf("[SWIM-EVT @ %9llu] $0302 %02X->%02X evt:", (unsigned long long)c, prev_m302, m302);
+				for (int k = 0; k < 20; ++k)
+					std::printf(" %02X", unsigned(r->sim_iifx_top__DOT__u_machine__DOT__iop1_swim__DOT__sram[0x0340 + k]));
+				std::printf("\n");
+				prev_m302 = m302;
+			}
+		}
+		if (rpu_en) {
+			auto* r = sim.dut.rootp;
+			static uint8_t prev_rpu_irq = 0;
+			uint8_t cur_rpu_irq = r->sim_iifx_top__DOT__u_machine__DOT__rpu__DOT__rpu_irq;
+			if (cur_rpu_irq != prev_rpu_irq) {
+				std::printf("[RPU-IRQ @ %9llu] rpu_irq %u->%u PC=0x%08X fmc_cfg=0x%04X wwp=%u cam_valid=0x%02X\n",
+				            (unsigned long long)c, prev_rpu_irq, cur_rpu_irq, sim.dut.dbg_pc,
+				            unsigned(r->sim_iifx_top__DOT__u_machine__DOT__fmc__DOT__active_cfg),
+				            unsigned(r->sim_iifx_top__DOT__u_machine__DOT__rpu__DOT__wwp_mode),
+				            unsigned(r->sim_iifx_top__DOT__u_machine__DOT__rpu__DOT__cam_valid));
+				prev_rpu_irq = cur_rpu_irq;
+			}
+		}
+		if (trace_swim && c >= 116480000ULL && prev_m202 == 0x02 && swim_log_cnt < 800) {
+			auto* r = sim.dut.rootp;
+			uint8_t str_st  = r->sim_iifx_top__DOT__u_machine__DOT__floppy__DOT__str_st;
+			uint8_t p_pulse = r->sim_iifx_top__DOT__u_machine__DOT__swim_p_cs_pulse;
+			uint8_t dma_en  = r->sim_iifx_top__DOT__u_machine__DOT__iop1_swim__DOT__dma1_en;
+			uint8_t d1_pend = r->sim_iifx_top__DOT__u_machine__DOT__iop1_swim__DOT__dma1_int_pend;
+			uint8_t is_wr   = r->sim_iifx_top__DOT__u_machine__DOT__iop1_swim__DOT__pb_is_wr;
+			uint8_t p_addr  = r->sim_iifx_top__DOT__u_machine__DOT__iop1_swim__DOT__pb_addr_r;
+			uint8_t p_val   = is_wr ? r->sim_iifx_top__DOT__u_machine__DOT__iop1_swim__DOT__pb_wdata_r
+			                        : r->sim_iifx_top__DOT__u_machine__DOT__floppy__DOT__periph_rdata_c;
+			static uint8_t prev_d1_pend = 0;
+			bool interesting_bus = p_pulse && !( !is_wr && p_addr == 0xFu && ((p_val & 0x80u) == 0) );
+			if (interesting_bus || (d1_pend != prev_d1_pend)) {
+				prev_d1_pend = d1_pend;
+				++swim_log_cnt;
+				std::printf("[SWIM-BUS @ %9llu] IOP1=%04X %s $F04%X=%02X str=%u/%u cnt=%u fifo=%u err=%02X ioctl=%02X imsk=%02X d1=%u(cnt=%04X,pend=%u)\n",
+				            (unsigned long long)c,
+				            unsigned(sim.dut.dbg_iop1_pc),
+				            is_wr ? "WR" : "RD",
+				            unsigned(p_addr),
+				            unsigned(p_val),
+				            unsigned(str_st),
+				            unsigned(r->sim_iifx_top__DOT__u_machine__DOT__floppy__DOT__str_sec),
+				            unsigned(r->sim_iifx_top__DOT__u_machine__DOT__floppy__DOT__str_cnt),
+				            unsigned(r->sim_iifx_top__DOT__u_machine__DOT__floppy__DOT__fifo_count),
+				            unsigned(r->sim_iifx_top__DOT__u_machine__DOT__floppy__DOT__r_error),
+				            unsigned(r->sim_iifx_top__DOT__u_machine__DOT__iop1_swim__DOT__io_ctrl_reg),
+				            unsigned(r->sim_iifx_top__DOT__u_machine__DOT__iop1_swim__DOT__int_mask),
+				            unsigned(dma_en),
+				            unsigned(r->sim_iifx_top__DOT__u_machine__DOT__iop1_swim__DOT__dma1_cnt),
+				            unsigned(d1_pend));
+			}
+		}
 		uint32_t pc = sim.dut.dbg_pc;
 		uint32_t rom_off = pc & 0x0007FFFFu;
 		bool in_rom = ((pc >> 28) == 0x4);
@@ -519,18 +626,72 @@ int main(int argc, char** argv) {
 			} else if (!seen_boot_beep && rom_off == 0x07052u) {
 				seen_boot_beep = true;
 				std::printf("[POST @ %8llu] Reached BootBeep (512 KB ROM Checksum $4147DD77 PASSED!)\n", (unsigned long long)c);
+				if (fast_post) {
+					// Short-circuit Mod3Test at 0x408414F0 (4286 4ED6 = clr.l d6; jmp (fp)) across all RAM sizes
+					uint32_t midx = 0x00100000u + (0x414F0u >> 3);
+					sim.ddr3[midx] = (sim.ddr3[midx] & 0x00000000FFFFFFFFULL) | (0x42864ED6ULL << 32);
+					// After BootBeep initializes ASC regs, return early at 0x408070F0 (4ED6 = jmp (fp))
+					uint32_t bidx = 0x00100000u + (0x070F0u >> 3);
+					sim.ddr3[bidx] = (sim.ddr3[bidx] & 0x0000FFFFFFFFFFFFULL) | (0x4ED6ULL << 48);
+					// Shorten empty-ID SCSISelect 250ms loop at 0x40807860 (7240 4E71 = moveq #64,d1; nop)
+					uint32_t sidx = 0x00100000u + (0x07860u >> 3);
+					sim.ddr3[sidx] = (sim.ddr3[sidx] & 0x00000000FFFFFFFFULL) | (0x72404E71ULL << 32);
+					// Shorten 500ms SCSI reset delay at 0x40807A52 (muluw #500,d0 -> muluw #1,d0)
+					uint32_t ridx = 0x00100000u + (0x07A50u >> 3);
+					sim.ddr3[ridx] = (sim.ddr3[ridx] & 0xFFFFFFFF0000FFFFULL) | (0x0001ULL << 16);
+					std::printf("[FAST-POST] Shortened Mod3Test, BootBeep wait, SCSI reset wait, and empty-SCSI timeout!\n");
+				}
 			} else if (!seen_size_mem && rom_off == 0x44180u) {
 				seen_size_mem = true;
 				std::printf("[POST @ %8llu] Reached SizeMemory (ASC BootBeep Chord PASSED!)\n", (unsigned long long)c);
-			} else if (!seen_mod3_test && rom_off == 0x414F0u) {
-				seen_mod3_test = true;
-				std::printf("[POST @ %8llu] Reached Mod3Test (SizeMemory & FMC Stitching PASSED!)\n", (unsigned long long)c);
-			} else if (!seen_fmc_cache && rom_off == 0x42EB2u) {
-				seen_fmc_cache = true;
-				std::printf("[POST @ %8llu] Reached #90 FMCCacheTest (Mod3, DynBus, SCC, VIA, ASC, PRAM, FPU, #8F FMCReg PASSED!)\n", (unsigned long long)c);
-			} else if (!seen_oss_int && rom_off == 0x4306Eu) {
-				seen_oss_int = true;
-				std::printf("[POST @ %8llu] Reached #92 OSSIntTest (#90 FMCCacheTest 32 KB L2 & #91 OSSRegTest PASSED!)\n", (unsigned long long)c);
+			} else if (!seen_size_done && rom_off == 0x41286u) {
+				seen_size_done = true;
+				std::printf("[POST @ %8llu] Returned from SizeMemory -> 0x40841286!\n", (unsigned long long)c);
+			} else if (!in_mod3_call && rom_off == 0x414F0u) {
+				in_mod3_call = true;
+				++mod3_chunks;
+				std::printf("[POST @ %8llu] Entering Mod3Test chunk #%u...\n", (unsigned long long)c, mod3_chunks);
+			} else if (in_mod3_call && rom_off == 0x412E4u) {
+				in_mod3_call = false;
+				std::printf("[POST @ %8llu] Completed Mod3Test chunk #%u!\n", (unsigned long long)c, mod3_chunks);
+			} else if (!seen_dyn_bus && rom_off == 0x4192Au) {
+				seen_dyn_bus = true;
+				std::printf("[POST @ %8llu] Reached DynamicBusSizingTest (All Mod3Test Chunks PASSED!)\n", (unsigned long long)c);
+			} else if (!seen_copy_vecs && rom_off == 0x41470u) {
+				seen_copy_vecs = true;
+				std::printf("[POST @ %8llu] Reached CopyVectorsToRAM (DynamicBusSizingTest PASSED!)\n", (unsigned long long)c);
+			} else if (!seen_sad_mac && (rom_off == 0x43150u || rom_off == 0x4315Au)) {
+				seen_sad_mac = true;
+				std::printf("[POST ERROR @ %8llu] *** ENTERED SAD MAC / CRITICAL ERROR HANDLER (PC=0x%08X)! ***\n",
+				            (unsigned long long)c, pc);
+			} else if (rom_off == 0x42BBCu && prev_rom_off != 0x42BBCu && prev_rom_off != 0x42BBAu) {
+				std::printf("[TRACE #8D  @ %8llu] Float_Test early exit at PC=0x%08X (from 0x408%05X)\n", (unsigned long long)c, pc, prev_rom_off);
+			} else if (rom_off == 0x430AEu && prev_rom_off != 0x430AEu) {
+				std::printf("[TRACE #92  @ %8llu] OSSIntTest timeout at PC=0x%08X\n", (unsigned long long)c, pc);
+			} else if (rom_off == 0x43132u && prev_rom_off != 0x43132u) {
+				std::printf("[TRACE #93  @ %8llu] RPUTest failure at PC=0x%08X\n", (unsigned long long)c, pc);
+			} else if (rom_off == 0x4324Cu && prev_rom_off != 0x4324Cu && nc_fail_cnt < 16) {
+				++nc_fail_cnt;
+				std::printf("[POST WARN  @ %8llu] *** Non-Critical POST Test #%02X FAILED (logged to PRAM at 0x4084324C)! ***\n",
+				            (unsigned long long)c, last_nc_id);
+			} else if (rom_off >= 0x40FF0u && rom_off <= 0x41148u && prev_rom_off != rom_off && exc_cnt < 12) {
+				++exc_cnt;
+				std::printf("[POST EXC   @ %8llu] POST ROM Exception Stub hit at PC=0x%08X!\n",
+				            (unsigned long long)c, pc);
+			}
+
+			for (size_t ti = 0; ti < sizeof(nc_tests)/sizeof(nc_tests[0]); ++ti) {
+				if (!(seen_nc_mask & (1u << ti)) && rom_off == nc_tests[ti].off) {
+					seen_nc_mask |= (1u << ti);
+					last_nc_id = nc_tests[ti].id;
+					std::printf("[POST @ %8llu] Running NCTest #%02X: %s\n",
+					            (unsigned long long)c, nc_tests[ti].id, nc_tests[ti].name);
+				}
+			}
+			if (seen_copy_vecs && rom_off == 0x41354u && !(seen_nc_mask & (1u << 31))) {
+				seen_nc_mask |= (1u << 31);
+				std::printf("[POST @ %8llu] *** ALL NON-CRITICAL POST TESTS COMPLETED (fail_cnt=%u)! ***\n",
+				            (unsigned long long)c, nc_fail_cnt);
 			}
 		} else if (!seen_ram_code && pc >= 0x00002000u && pc < 0x08000000u) {
 			seen_ram_code = true;
@@ -540,16 +701,63 @@ int main(int argc, char** argv) {
 			seen_init_iop = true;
 			std::printf("[BOOT @ %8llu] Entered StartInit OS Hardware Bring-Up (PC=0x%08X)!\n", (unsigned long long)c, pc);
 		}
+		if (!seen_scsi_drv && in_rom && rom_off == 0x072CCu) {
+			seen_scsi_drv = true;
+			std::printf("[BOOT @ %8llu] Loaded & Checksum-Verified SCSI Driver -> jsr (a3) (PC=0x%08X)!\n", (unsigned long long)c, pc);
+		}
+		if (!seen_boot_drv && in_rom && rom_off == 0x015DCu) {
+			seen_boot_drv = true;
+			std::printf("[BOOT @ %8llu] Mounted SCSI BootDrive -> loading HFS Boot Blocks (PC=0x%08X)!\n", (unsigned long long)c, pc);
+		}
 		if (!seen_init_slots && ((pc >> 24) == 0xF9)) {
 			seen_init_slots = true;
 			std::printf("[BOOT @ %8llu] Executing Slot $9 8-24 Video Card PrimaryInit/Driver at PC=0x%08X!\n", (unsigned long long)c, pc);
 		}
 
-		if ((c > 0) && (c % 5000000ULL == 0)) {
-			std::printf("[PROGRESS %8llu clks] PC=0x%08X frames=%u sdram_errs=%u audio_samples=%zu\n",
-			            (unsigned long long)c, pc, sim.frame_count,
-			            sim.dut.sdram_proto_errors, sim.audio_pcm.size() / 2);
+		if (trace_swim && in_rom && !seen_sony_pre && rom_off == 0x010F4u) {
+			seen_sony_pre = true;
+			auto* r = sim.dut.rootp;
+			std::printf("[SONY-PRE @ %9llu] Entering InitSony (0x408010F4)! IOP1 $4ED7=%02X $4EF4=%02X %02X %02X %02X\n",
+			            (unsigned long long)c,
+			            unsigned(r->sim_iifx_top__DOT__u_machine__DOT__iop1_swim__DOT__sram[0x4ED7]),
+			            unsigned(r->sim_iifx_top__DOT__u_machine__DOT__iop1_swim__DOT__sram[0x4EF4]),
+			            unsigned(r->sim_iifx_top__DOT__u_machine__DOT__iop1_swim__DOT__sram[0x4EF5]),
+			            unsigned(r->sim_iifx_top__DOT__u_machine__DOT__iop1_swim__DOT__sram[0x4EF6]),
+			            unsigned(r->sim_iifx_top__DOT__u_machine__DOT__iop1_swim__DOT__sram[0x4EF7]));
 		}
+		if (trace_swim && in_rom && !seen_sony_post && rom_off == 0x01138u) {
+			seen_sony_post = true;
+			auto* r = sim.dut.rootp;
+			std::printf("[SONY-POST @ %9llu] Returned from _Open(.Sony)! IOP1 $4ED7=%02X $4EF4=%02X %02X %02X %02X $0202=%02X $0302=%02X\n",
+			            (unsigned long long)c,
+			            unsigned(r->sim_iifx_top__DOT__u_machine__DOT__iop1_swim__DOT__sram[0x4ED7]),
+			            unsigned(r->sim_iifx_top__DOT__u_machine__DOT__iop1_swim__DOT__sram[0x4EF4]),
+			            unsigned(r->sim_iifx_top__DOT__u_machine__DOT__iop1_swim__DOT__sram[0x4EF5]),
+			            unsigned(r->sim_iifx_top__DOT__u_machine__DOT__iop1_swim__DOT__sram[0x4EF6]),
+			            unsigned(r->sim_iifx_top__DOT__u_machine__DOT__iop1_swim__DOT__sram[0x4EF7]),
+			            unsigned(r->sim_iifx_top__DOT__u_machine__DOT__iop1_swim__DOT__sram[0x0202]),
+			            unsigned(r->sim_iifx_top__DOT__u_machine__DOT__iop1_swim__DOT__sram[0x0302]));
+			std::printf("  IOP1 $0240..$024F:");
+			for (int k = 0; k < 16; ++k)
+				std::printf(" %02X", unsigned(r->sim_iifx_top__DOT__u_machine__DOT__iop1_swim__DOT__sram[0x0240 + k]));
+			std::printf("\n  IOP1 $0340..$034F:");
+			for (int k = 0; k < 16; ++k)
+				std::printf(" %02X", unsigned(r->sim_iifx_top__DOT__u_machine__DOT__iop1_swim__DOT__sram[0x0340 + k]));
+			std::printf("\n  IOP1 $7CC0..$7CE3:");
+			for (int k = 0; k < 0x24; ++k)
+				std::printf(" %02X", unsigned(r->sim_iifx_top__DOT__u_machine__DOT__iop1_swim__DOT__sram[0x7CC0 + k]));
+			std::printf("\n  IOP1 $7D00..$7D3F:");
+			for (int k = 0; k < 0x40; k += 2)
+				std::printf(" %04X", unsigned(r->sim_iifx_top__DOT__u_machine__DOT__iop1_swim__DOT__sram[0x7D00 + k]) |
+				                     (unsigned(r->sim_iifx_top__DOT__u_machine__DOT__iop1_swim__DOT__sram[0x7D01 + k]) << 8));
+			std::printf("\n");
+		}
+		if ((c > 0) && (c % 5000000ULL == 0)) {
+			std::printf("[PROGRESS %8llu clks] PC=0x%08X IOP0=0x%04X IOP1=0x%04X frames=%u sdram_errs=%u audio_samples=%zu\n",
+			            (unsigned long long)c, pc, sim.dut.dbg_iop0_pc, sim.dut.dbg_iop1_pc,
+			            sim.frame_count, sim.dut.sdram_proto_errors, sim.audio_pcm.size() / 2);
+		}
+		prev_rom_off = in_rom ? rom_off : 0xFFFFFFFFu;
 	}
 
 	if (!final_png.empty() && sim.frame_w > 0 && sim.frame_h > 0) {

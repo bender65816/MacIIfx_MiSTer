@@ -192,6 +192,7 @@ public:
 
     void reset_dut() {
         dut.reset = 1;
+        dut.cold_reset = 1;
         dut.periph_cs = 0; dut.periph_rd = 0; dut.periph_wr = 0;
         dut.periph_addr = 0; dut.periph_wdata = 0;
         dut.img_mounted = 0; dut.img_readonly = 0; dut.img_size = 0;
@@ -199,6 +200,7 @@ public:
         dut.flp_ddr_ack = 0; dut.flp_ddr_rvalid = 0; dut.flp_ddr_rdata = 0;
         step_clk40(12);
         dut.reset = 0;
+        dut.cold_reset = 0;
         step_clk40(8);
     }
 

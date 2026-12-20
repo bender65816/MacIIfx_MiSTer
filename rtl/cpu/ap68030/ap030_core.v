@@ -223,6 +223,14 @@ reg        pipe_load;      // RTE: preload stages C/B from the frame
 reg [15:0] pipe_c, pipe_b;
 reg        pipe_c_v, pipe_b_v;
 reg        disp_req, sf_req, sf_need_b, sf_boundary;
+reg        ea_fire, cap_pipe_fire, wreg_fire, dreq_fire, exc_fire, finish_fire, go_pc_fire, go_pc_sr_ov;
+reg [31:0] ea_fire_addr, wreg_val, dreq_addr, dreq_wdata, exc_go_pcv, exc_go_iav, go_pc_npc;
+reg  [3:0] wreg_idx, dreq_dst, exc_go_fmt;
+reg  [1:0] dreq_size;
+reg        dreq_rw, dreq_rmc, dreq_rmc_last, dreq_nc, exc_go_irq, exc_go_late;
+reg  [2:0] dreq_fc;
+reg  [7:0] dreq_ret, exc_go_vec;
+reg [15:0] exc_go_sr;
 
 wire        w0_v  = pq_v[0];
 wire        w1_v  = pq_v[1];
@@ -351,6 +359,7 @@ wire [31:0] cp_base = {14'd0, 1'b1, 1'b0, cp_id, 13'd0};  // CIR base address
 reg  [3:0] cp_kind;        // instruction category for the resume
 // RESET instruction counter
 reg  [9:0] rst_cnt;
+reg  [3:0] br_wait;
 // STATUS
 reg  [1:0] status_cnt;
 reg        status_p;
@@ -670,6 +679,35 @@ always @(posedge clk) if (ce) begin
 	sf_req = 1'b0;
 	sf_need_b = 1'b0;
 	sf_boundary = 1'b0;
+	ea_fire = 1'b0;
+	ea_fire_addr = 32'd0;
+	finish_fire = 1'b0;
+	go_pc_fire = 1'b0;
+	go_pc_sr_ov = 1'b0;
+	go_pc_npc = 32'd0;
+	cap_pipe_fire = 1'b0;
+	wreg_fire = 1'b0;
+	wreg_idx = 4'd0;
+	wreg_val = 32'd0;
+	dreq_fire = 1'b0;
+	dreq_addr = 32'd0;
+	dreq_size = 2'd0;
+	dreq_rw = 1'b1;
+	dreq_wdata = 32'd0;
+	dreq_fc = 3'd0;
+	dreq_rmc = 1'b0;
+	dreq_rmc_last = 1'b0;
+	dreq_nc = 1'b0;
+	dreq_dst = DW_NONE;
+	dreq_ret = S_FETCH;
+	exc_fire = 1'b0;
+	exc_go_vec = 8'd0;
+	exc_go_fmt = 4'd0;
+	exc_go_pcv = 32'd0;
+	exc_go_iav = 32'd0;
+	exc_go_sr = sr;
+	exc_go_irq = 1'b0;
+	exc_go_late = 1'b0;
 	byp_we = 1'b0;
 	byp_reg = 4'd0;
 	byp_data = 32'd0;
@@ -707,7 +745,7 @@ always @(posedge clk) if (ce) begin
 		lf_fa <= 32'd0; lf_dob <= 32'd0; lf_ssw <= 9'd0; exc_late <= 1'b0;
 		exc_held <= 11'd0; d_cancel <= 1'b0; d_unhold <= 1'b0;
 		stopped <= 1'b0; halted_r <= 1'b0; status_p <= 1'b1;
-		reset_drive <= 1'b0; rst_cnt <= 10'd0;
+		reset_drive <= 1'b0; rst_cnt <= 10'd0; br_wait <= 4'd0;
 		ipend_r <= 1'b0;
 		exc_busfault <= 1'b1;          // faults during the reset sequence halt (UM 8.1.1)
 		exc_is_irq <= 1'b0; exc_throw <= 1'b0;
@@ -744,14 +782,33 @@ always @(posedge clk) if (ce) begin
 		// (a failed posted write, d_late_fault, is handled after the states)
 		ipend_r <= irq_pend && !exc_is_irq_active;
 
+		if (state != S_BCC && state != S_DBCC) br_wait <= 4'd0;
+
 		//---------------------------------------------------------- the states
 		`include "core/ap030_exec.vh"
+
+		if (ea_fire) begin
+			ea <= ea_fire_addr;
+			if (ea_ret == S_GEN_RD)
+				dreq(ea_fire_addr, g_size, 1'b1, 32'd0,
+				     (ea_pcrel && PCREL_PROGRAM_SPACE) ? fc_prog : fc_data,
+				     1'b0, 1'b0, (g_srck == SK_EA) ? DW_SRC : DW_DST,
+				     g_move_mem ? S_MOVE_DEA : nx);
+			else if (ea_ret == S_MOVE_WR) begin
+				sr[4:0] <= alu_f;
+				finish;
+				wr(ea_fire_addr, g_size, src, S_FETCH);
+			end else if (ea_ret == S_LEA) begin
+				wreg({1'b1, ir[11:9]}, ea_fire_addr);
+				finish;
+			end else state <= ea_ret;
+		end
 
 		if (disp_req) begin
 			dispatch;
 			// an exception taken at an overlapped dispatch (illegal, privilege,
 			// A/F-line) stacks the SR the finishing instruction leaves behind
-			if (state == S_GEN_EXEC && g_flags) exc_sr[4:0] <= alu_f;
+			if (state == S_GEN_EXEC && g_flags) exc_go_sr[4:0] = alu_f;
 		end
 		if (sf_req) begin
 			capture_pipe;
@@ -760,6 +817,55 @@ always @(posedge clk) if (ce) begin
 			exc_rk <= sf_boundary ? RK_BOUNDARY : RK_STREAM;
 			exc_rs <= state;
 			exc_go(`VEC_BUSERR, `FMT_LONGBUS, sf_boundary ? scan_pc : pc_i, 32'd0);
+		end
+
+		if (finish_fire) begin
+			trace_pend <= tr_t1 | (tr_t0 & flow);
+			state <= S_FETCH;
+		end
+		if (go_pc_fire) begin
+			flow <= 1'b1;
+			if (go_pc_npc[0]) begin
+				exc_addr_err(go_pc_npc);
+				if (go_pc_sr_ov) exc_go_sr = tmp[31:16] & `SR_MASK;
+			end else begin
+				flush_req = 1'b1;
+				flush_pc = go_pc_npc;
+				trace_pend <= tr_t1 | tr_t0;
+				state <= S_FETCH;
+			end
+		end
+		if (cap_pipe_fire) begin
+			exc_stage_c <= w0;
+			exc_stage_b <= w1;
+			exc_baddr <= scan_pc + 32'd2;
+		end
+		if (wreg_fire) begin
+			rf_we <= 1'b1; rf_waddr <= wreg_idx; rf_wdata <= wreg_val;
+			rf_wact <= !sr_s ? 2'd0 : (sr_m ? 2'd2 : 2'd1);
+		end
+		if (dreq_fire) begin
+			d_stb <= 1'b1;
+			d_addr <= dreq_addr; d_size <= dreq_size; d_rw <= dreq_rw; d_wdata <= dreq_wdata;
+			d_fc <= dreq_fc; d_rmc <= dreq_rmc; d_rmc_last <= dreq_rmc_last;
+			d_iack <= 1'b0; d_nocache <= dreq_nc;
+			dw_dst <= dreq_dst; dw_ret <= dreq_ret;
+			state <= S_DWAIT;
+		end
+		if (exc_fire) begin
+			exc_vec <= exc_go_vec; exc_fmt <= exc_go_fmt; exc_pc <= exc_go_pcv;
+			if (exc_go_fmt == `FMT_SIXWORD || exc_go_fmt == `FMT_CPMID) exc_fa <= exc_go_iav;
+			exc_sr <= exc_go_sr;
+			exc_is_irq <= exc_go_irq; exc_throw <= 1'b0; exc_late <= exc_go_late;
+			exc_busfault <= (exc_go_vec == `VEC_BUSERR) || (exc_go_vec == `VEC_ADDRERR);
+			trace_after_exc <= (exc_go_vec != `VEC_BUSERR) &&
+			                   (((state == S_TRAP || state == S_TRAPCC || state == S_CHK || state == S_CHK2_2 ||
+			                      state == S_DIVZ || state == S_CPTRAP2) && (tr_t1 | tr_t0)) ||
+			                    (state == S_CP_EXC && sub[1:0] == 2'd2 && (tr_t1 | cp_trace_wait)));
+			trace_pend <= 1'b0;
+			if (exc_go_vec == `VEC_BUSERR || exc_go_vec == `VEC_ADDRERR || exc_go_vec == `VEC_SPURIOUS || exc_go_vec == `VEC_FLINE ||
+			    (exc_go_vec >= `VEC_AUTOVEC && exc_go_vec < `VEC_TRAP)) status_cnt <= 2'd3;
+			state <= (((exc_go_vec == `VEC_BUSERR) || (exc_go_vec == `VEC_ADDRERR)) && d_wpend) ? S_EXCW : S_EXC0;
 		end
 
 		//---------------------------------------------------------- posted write faults

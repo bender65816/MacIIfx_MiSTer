@@ -82,6 +82,8 @@ module sim_iifx_top
 	output wire signed [15:0] audio_r,
 	output wire               power_off_req,
 	output wire        [31:0] dbg_pc,
+	output wire        [15:0] dbg_iop0_pc,
+	output wire        [15:0] dbg_iop1_pc,
 	output wire        [31:0] sdram_proto_errors
 );
 
@@ -186,6 +188,8 @@ module sim_iifx_top
 	assign SDRAM_DQ = r0_dq_oe ? r0_dq_out : 16'hZZZZ;
 	assign SDRAM_DQ = r1_dq_oe ? r1_dq_out : 16'hZZZZ;
 	assign sdram_proto_errors = r0_errs + r1_errs + ((r0_dq_oe && r1_dq_oe) ? 32'd1 : 32'd0);
+	assign dbg_iop0_pc = u_machine.iop0_scc.cpu_addr;
+	assign dbg_iop1_pc = u_machine.iop1_swim.cpu_addr;
 
 	sdram_rank_model u_rank0 (
 		.clk          (SDRAM_CLK),

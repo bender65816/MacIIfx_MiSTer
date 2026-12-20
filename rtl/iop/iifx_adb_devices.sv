@@ -174,11 +174,11 @@ module iifx_adb_devices (
 	logic signed [6:0] mse_dx_clamp, mse_dy_clamp;
 	always_comb begin
 		if (mse_dx_acc > 11'sd63)       mse_dx_clamp = 7'sd63;
-		else if (mse_dx_acc < -11'sd64) mse_dx_clamp = -7'sd64;
+		else if (mse_dx_acc < -11'sd64) mse_dx_clamp = 7'sh40;
 		else                            mse_dx_clamp = mse_dx_acc[6:0];
 
 		if (mse_dy_acc > 11'sd63)       mse_dy_clamp = 7'sd63;
-		else if (mse_dy_acc < -11'sd64) mse_dy_clamp = -7'sd64;
+		else if (mse_dy_acc < -11'sd64) mse_dy_clamp = 7'sh40;
 		else                            mse_dy_clamp = mse_dy_acc[6:0];
 	end
 

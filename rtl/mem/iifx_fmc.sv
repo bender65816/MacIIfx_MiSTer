@@ -241,10 +241,12 @@ module iifx_fmc
 	(* ramstyle = "M10K" *) logic  [7:0] l2_data_b2 [0:8191];
 	(* ramstyle = "M10K" *) logic  [7:0] l2_data_b1 [0:8191];
 	(* ramstyle = "M10K" *) logic  [7:0] l2_data_b0 [0:8191];
-	(* ramstyle = "M10K" *) logic [16:0] l2_tag_ram [0:2047];
+	(* ramstyle = "M10K" *) logic [24:0] l2_tag_ram [0:2047];
 
-	logic [2047:0] l2_valid_vec;
-	logic          l2_valid_q;
+	logic   [7:0]  l2_cur_gen;
+	logic          l2_reset_d;
+	logic          l2_scrub_busy;
+	logic  [10:0]  l2_scrub_idx;
 
 	logic  [12:0]  l2_data_raddr;
 	logic  [12:0]  l2_data_waddr;
@@ -255,8 +257,8 @@ module iifx_fmc
 	logic  [10:0]  l2_tag_raddr;
 	logic  [10:0]  l2_tag_waddr;
 	logic          l2_tag_we;
-	logic  [16:0]  l2_tag_wdata;
-	logic  [16:0]  l2_tag_q;
+	logic  [24:0]  l2_tag_wdata;
+	logic  [24:0]  l2_tag_q;
 
 	// Reset-free M10K inference blocks
 	always_ff @(posedge clk_80) begin
@@ -370,14 +372,14 @@ module iifx_fmc
 	logic        rpu_wr_r;
 	logic [26:2] rpu_addr_r;
 	logic  [3:0] rpu_be_r;
-	logic        rpu_pend_rd;
-	logic        rpu_pend_wr;
-	logic [26:2] rpu_pend_addr;
-	logic  [3:0] rpu_pend_be;
 
 	initial begin
-		l2_valid_vec          = '0;
-		l2_valid_q            = 1'b0;
+		for (int ti = 0; ti < 2048; ti++)
+			l2_tag_ram[ti] = 25'd0;
+		l2_cur_gen            = 8'd1;
+		l2_reset_d            = 1'b1;
+		l2_scrub_busy         = 1'b0;
+		l2_scrub_idx          = 11'd0;
 		state                 = FMC_IDLE;
 		m10k_last_raddr       = 13'h0;
 		m10k_raddr_valid      = 1'b0;
@@ -438,10 +440,6 @@ module iifx_fmc
 		rpu_wr_r              = 1'b0;
 		rpu_addr_r            = 25'h0;
 		rpu_be_r              = 4'h0;
-		rpu_pend_rd           = 1'b0;
-		rpu_pend_wr           = 1'b0;
-		rpu_pend_addr         = 25'h0;
-		rpu_pend_be           = 4'h0;
 	end
 
 	// CPU address decode
@@ -464,8 +462,8 @@ module iifx_fmc
 	wire        fill_busy      = fill_sdram_pend || fill_sdram_inflight || fill_rom_pend || fill_rom_done;
 	wire        fill_matches   = fill_valid && cpu_rw && (cpu_addr[31:4] == fill_line_addr) && (req_is_rom == fill_line_rom);
 
-	wire        m10k_hit_ready = m10k_raddr_valid && (m10k_last_raddr == cpu_addr[14:2]);
-	wire        l2_tag_match   = l2_valid_q && (l2_tag_q == cpu_addr[31:15]);
+	wire        m10k_hit_ready = !l2_scrub_busy && m10k_raddr_valid && (m10k_last_raddr == cpu_addr[14:2]);
+	wire        l2_tag_match   = (l2_tag_q == {l2_cur_gen, cpu_addr[31:15]});
 
 	// Fast 2-clock (S1 -> S2) read hit and write buffer accept signals
 	wire        fast_rd_hit = !reset && (state == FMC_IDLE) && cpu_cyc_active && fmc_addr_ok &&
@@ -492,9 +490,13 @@ module iifx_fmc
 		l2_data_wdata = 32'h0;
 		l2_tag_we     = 1'b0;
 		l2_tag_waddr  = 11'h0;
-		l2_tag_wdata  = 17'h0;
+		l2_tag_wdata  = 25'h0;
 
-		if (!reset) begin
+		if (l2_scrub_busy) begin
+			l2_tag_we    = 1'b1;
+			l2_tag_waddr = l2_scrub_idx;
+			l2_tag_wdata = 25'd0;
+		end else if (!reset) begin
 			if ((state == FMC_WR_CAPTURE) && ph_negedge40 && wr_l2_hit_lat) begin
 				l2_data_we    = wr_be_lat;
 				l2_data_waddr = wr_addr_lat[14:2];
@@ -504,13 +506,17 @@ module iifx_fmc
 				l2_data_we    = 4'b1111;
 				l2_data_waddr = {ret_cpu_addr[14:4], fill_word_cur};
 				l2_data_wdata = fill_buf[fill_word_cur];
-				if (burst_beat == 2'd3) begin
+				if (burst_beat == 2'd0) begin
 					l2_tag_we    = 1'b1;
 					l2_tag_waddr = ret_cpu_addr[14:4];
-					l2_tag_wdata = ret_cpu_addr[31:15];
+					l2_tag_wdata = 25'd0;
+				end else if (burst_beat == 2'd3) begin
+					l2_tag_we    = 1'b1;
+					l2_tag_waddr = ret_cpu_addr[14:4];
+					l2_tag_wdata = {l2_cur_gen, ret_cpu_addr[31:15]};
 				end
 			end else if ((state == FMC_DMA_LOOKUP) && dma_lookup_ready && !wbuf_valid &&
-			             !fill_busy && dma_we_lat && l2_valid_q && (l2_tag_q == dma_addr_lat[31:15])) begin
+			             !fill_busy && dma_we_lat && (l2_tag_q == {l2_cur_gen, dma_addr_lat[31:15]})) begin
 				l2_data_we    = dma_be_lat;
 				l2_data_waddr = dma_addr_lat[14:2];
 				l2_data_wdata = dma_wdata_lat;
@@ -606,10 +612,27 @@ module iifx_fmc
 	end
 
 	always @(posedge clk_80) begin
-		l2_valid_q <= l2_valid_vec[l2_tag_raddr];
+		l2_reset_d <= reset;
+
+		if (l2_scrub_busy) begin
+			if (l2_scrub_idx == 11'h7FF) begin
+				l2_scrub_busy <= 1'b0;
+				l2_scrub_idx  <= 11'd0;
+			end else begin
+				l2_scrub_idx <= l2_scrub_idx + 11'd1;
+			end
+		end
 
 		if (reset) begin
-			l2_valid_vec          <= '0;
+			if (!l2_reset_d) begin
+				if (l2_cur_gen == 8'hFF) begin
+					l2_cur_gen    <= 8'd1;
+					l2_scrub_busy <= 1'b1;
+					l2_scrub_idx  <= 11'd0;
+				end else begin
+					l2_cur_gen <= l2_cur_gen + 8'd1;
+				end
+			end
 			state                 <= FMC_IDLE;
 			m10k_last_raddr       <= 13'h0;
 			m10k_raddr_valid      <= 1'b0;
@@ -666,10 +689,6 @@ module iifx_fmc
 			rpu_wr_r              <= 1'b0;
 			rpu_addr_r            <= 25'h0;
 			rpu_be_r              <= 4'h0;
-			rpu_pend_rd           <= 1'b0;
-			rpu_pend_wr           <= 1'b0;
-			rpu_pend_addr         <= 25'h0;
-			rpu_pend_be           <= 4'h0;
 		end else begin
 
 			if ((l2_data_we != 4'h0) || l2_tag_we || (state == FMC_DMA_LOOKUP)) begin
@@ -894,14 +913,8 @@ module iifx_fmc
 							sterm_r    <= 1'b1;
 							cback_r    <= (burst_beat != 2'd3);
 							if (burst_beat == 2'd0) begin
-								if (ret_is_rom || ret_ram_pop) begin
-									l2_valid_vec[ret_cpu_addr[14:4]] <= 1'b0;
-								end
 								burst_beat <= 2'd1;
 							end else if (burst_beat == 2'd3) begin
-								if (ret_is_rom || ret_ram_pop) begin
-									l2_valid_vec[ret_cpu_addr[14:4]] <= 1'b1;
-								end
 								fill_valid <= 1'b0;
 								state      <= FMC_SINGLE_END;
 							end else begin
@@ -970,31 +983,12 @@ module iifx_fmc
 				default: state <= FMC_IDLE;
 			endcase
 
-			// Present 1-clk_40-cycle RPU pulses aligned to posedge clk_40
-			if (ph_posedge40) begin
-				if (rpu_fire_rd || rpu_fire_wr) begin
-					rpu_rd_r    <= rpu_fire_rd;
-					rpu_wr_r    <= rpu_fire_wr;
-					rpu_addr_r  <= rpu_fire_addr;
-					rpu_be_r    <= rpu_fire_be;
-					rpu_pend_rd <= 1'b0;
-					rpu_pend_wr <= 1'b0;
-				end else if (rpu_pend_rd || rpu_pend_wr) begin
-					rpu_rd_r    <= rpu_pend_rd;
-					rpu_wr_r    <= rpu_pend_wr;
-					rpu_addr_r  <= rpu_pend_addr;
-					rpu_be_r    <= rpu_pend_be;
-					rpu_pend_rd <= 1'b0;
-					rpu_pend_wr <= 1'b0;
-				end else begin
-					rpu_rd_r <= 1'b0;
-					rpu_wr_r <= 1'b0;
-				end
-			end else if (rpu_fire_rd || rpu_fire_wr) begin
-				rpu_pend_rd   <= rpu_fire_rd;
-				rpu_pend_wr   <= rpu_fire_wr;
-				rpu_pend_addr <= rpu_fire_addr;
-				rpu_pend_be   <= rpu_fire_be;
+			// Present 1-clk_80-cycle RPU pulses synchronously to clk_80 RPU
+			rpu_rd_r <= rpu_fire_rd;
+			rpu_wr_r <= rpu_fire_wr;
+			if (rpu_fire_rd || rpu_fire_wr) begin
+				rpu_addr_r <= rpu_fire_addr;
+				rpu_be_r   <= rpu_fire_be;
 			end
 		end
 	end

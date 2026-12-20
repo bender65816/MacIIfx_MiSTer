@@ -68,9 +68,11 @@ module ap030_cache
 	input       [7:2] clr_index     // CAAR bits 7:2
 );
 
-reg [23:0]        tag_la [0:15];
-reg [FC_BITS-1:0] tag_fc [0:15];
-reg  [3:0]        valid  [0:15];
+(* ramstyle = "MLAB, no_rw_check" *) reg [24+FC_BITS-1:0] tag_mem [0:15];
+reg               tag_wr_pend;
+reg         [3:0] tag_wr_idx;
+reg [24+FC_BITS-1:0] tag_wr_val;
+reg         [3:0] valid  [0:15];
 
 wire [3:0] lk_idx = lk_la[7:4];
 wire [1:0] lk_ent = lk_la[3:2];
@@ -82,7 +84,8 @@ wire [1:0] wr_ent = wr_la[3:2];
 wire [3:0]         cmp_idx = fi_we ? fi_addr[7:4]        : wr_we ? wr_idx               : lk_idx;
 wire [23:0]        cmp_la  = fi_we ? fi_addr[31:8]       : wr_we ? wr_la[31:8]          : lk_la[31:8];
 wire [FC_BITS-1:0] cmp_fc  = fi_we ? fi_fc[2 -: FC_BITS] : wr_we ? wr_fc[2 -: FC_BITS]  : lk_fc[2 -: FC_BITS];
-wire               cmp_tag_hit = (tag_la[cmp_idx] == cmp_la) && (tag_fc[cmp_idx] == cmp_fc);
+wire [24+FC_BITS-1:0] tag_cur = (tag_wr_pend && (tag_wr_idx == cmp_idx)) ? tag_wr_val : tag_mem[cmp_idx];
+wire               cmp_tag_hit = (tag_cur == {cmp_fc, cmp_la});
 
 assign lk_tag_hit    = cmp_tag_hit;
 assign lk_hit        = cmp_tag_hit && valid[lk_idx][lk_ent];
@@ -143,13 +146,21 @@ integer i;
 // (every clock: a snoop is a single-clock pulse from another bus master and
 // must not be lost between enabled clocks; everything else advances with ce)
 always @(posedge clk) begin
+	if (tag_wr_pend)
+		tag_mem[tag_wr_idx] <= tag_wr_val;
+	if (rst) begin
+		tag_wr_pend <= 1'b0;
+	end else begin
+		tag_wr_pend <= ce && !cmp_tag_hit && (fi_we || wr_alloc) && !(ce && clr_all);
+		if (ce && !cmp_tag_hit && (fi_we || wr_alloc)) begin
+			tag_wr_idx <= cmp_idx;
+			tag_wr_val <= {cmp_fc, cmp_la};
+		end
+	end
+
 	if (rst || (ce && clr_all)) begin
 		for (i = 0; i < 16; i = i + 1) valid[i] <= 4'd0;
 	end else begin
-		if (ce && !cmp_tag_hit && (fi_we || wr_alloc)) begin
-			tag_la[cmp_idx] <= cmp_la;
-			tag_fc[cmp_idx] <= cmp_fc;
-		end
 		if (ce && clr_entry) valid[clr_index[7:4]][clr_index[3:2]] <= 1'b0;
 		if (ce && fi_we) begin
 			if (cmp_tag_hit) begin
@@ -187,7 +198,8 @@ end
 
 integer k;
 initial begin
-	for (k = 0; k < 16; k = k + 1) begin tag_la[k] = 24'd0; tag_fc[k] = {FC_BITS{1'b0}}; valid[k] = 4'd0; end
+	tag_wr_pend = 1'b0; tag_wr_idx = 4'd0; tag_wr_val = {(24+FC_BITS){1'b0}};
+	for (k = 0; k < 16; k = k + 1) begin tag_mem[k] = {(24+FC_BITS){1'b0}}; valid[k] = 4'd0; end
 	for (k = 0; k < 64; k = k + 1) begin d0[k] = 8'd0; d1[k] = 8'd0; d2[k] = 8'd0; d3[k] = 8'd0; end
 end
 

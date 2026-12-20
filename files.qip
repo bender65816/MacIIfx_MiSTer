@@ -1,6 +1,7 @@
+set_global_assignment -name SDC_FILE           MacIIfx.sdc
+set_global_assignment -name QIP_FILE           rtl/pll.qip
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/pkg/iifx_pkg.sv
 
-set_global_assignment -name VERILOG_FILE       rtl/pll.v
 set_global_assignment -name SYSTEMVERILOG_FILE MacIIfx.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/iifx_machine.sv
 
@@ -16,7 +17,6 @@ set_global_assignment -name VERILOG_FILE       rtl/cpu/ap68030/ap030_regfile.v
 set_global_assignment -name VERILOG_FILE       rtl/cpu/ap68030/ap030_top.v
 
 # MC68882 FPU
-set_global_assignment -name VERILOG_FILE       rtl/fpu/ap040_fpu.v
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/fpu/mc68882_top.sv
 
 # Clocks, OSS & BIU30

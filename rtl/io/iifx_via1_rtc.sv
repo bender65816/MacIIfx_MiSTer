@@ -137,7 +137,13 @@ module iifx_via1_rtc (
 	reg [31:0] seconds;
 	reg  [7:0] test_reg;
 	reg        write_protect;
-	reg  [7:0] xpram [0:255];
+	(* ramstyle = "M10K" *) reg [7:0] xpram [0:255];
+	reg        xpram_pend_we;
+	reg  [7:0] xpram_pend_addr;
+	reg  [7:0] xpram_pend_data;
+	reg  [7:0] xpram_rtc_q;
+	reg  [7:0] xpram_ext_q;
+	reg        rtc_load_tx_q;
 	reg        dirty_r;
 
 	reg  [2:0] rtc_state;
@@ -188,25 +194,54 @@ module iifx_via1_rtc (
 		rtc_tgt        = TGT_SEC;
 		rtc_sec_idx    = 2'd0;
 		rtc_xpram_addr = 8'h00;
+		xpram_pend_we   = 1'b0;
+		xpram_pend_addr = 8'h00;
+		xpram_pend_data = 8'h00;
+		xpram_rtc_q     = 8'h00;
+		xpram_ext_q     = 8'h00;
+		rtc_load_tx_q   = 1'b0;
 		for (i = 0; i < 256; i = i + 1)
 			xpram[i] = 8'h00;
 		xpram[8'h0C] = 8'h4E; // 'N'
 		xpram[8'h0D] = 8'h75; // 'u'
 		xpram[8'h0E] = 8'h4D; // 'M'
 		xpram[8'h0F] = 8'h63; // 'c'
-		xpram[8'h10] = 8'hA8; // PRAM valid signature
-		xpram[8'h13] = 8'h22; // SPConfig
+		xpram[8'h10] = 8'hA8; // PRAM valid signature (ROM $4080C676 table)
 		xpram[8'h14] = 8'hCC; // SPPortA hi
 		xpram[8'h15] = 8'h0A; // SPPortA lo
 		xpram[8'h16] = 8'hCC; // SPPortB hi
 		xpram[8'h17] = 8'h0A; // SPPortB lo
-		xpram[8'h1D] = 8'h63; // SPKbd
-		xpram[8'h1F] = 8'h4C; // SPVolCtl
+		xpram[8'h1D] = 8'h02; // SPKbd hi
+		xpram[8'h1E] = 8'h63; // SPKbd lo
+		xpram[8'h20] = 8'h13; // SPClikCaret hi
+		xpram[8'h21] = 8'h88; // SPClikCaret lo
+		xpram[8'h23] = 8'h4C; // SPVolCtl
+		xpram[8'h77] = 8'h01; // osDefault = 1 (Mac OS, ROM $4080C68A table)
+		xpram[8'h78] = 8'hFF; // bootDefault
+		xpram[8'h79] = 8'hFF;
+		xpram[8'h7A] = 8'hFF;
+		xpram[8'h7B] = 8'hDF;
 		xpram[8'h89] = 8'h00; // Enhanced IOP mode
 	end
 
+	wire [7:0] rtc_rd_addr = (rtc_state == RTC_EXT_ADDR) ? {rtc_ext_sec, rx_byte[6:2]} :
+	                         (rx_byte[6] == 1'b0)        ? {6'b0000_10, rx_byte[3:2]} :
+	                                                       {4'b0001, rx_byte[5:2]};
+	wire [7:0] rtc_tx_cur  = rtc_load_tx_q ? xpram_rtc_q : rtc_tx_shift;
+
 	always @(posedge clk_40) begin
-		rtc_sck_prev <= rtc_sck;
+		if (xpram_pend_we)
+			xpram[xpram_pend_addr] <= xpram_pend_data;
+		xpram_rtc_q <= xpram[rtc_rd_addr];
+		xpram_ext_q <= xpram[nvram_ext_addr];
+	end
+
+	always @(posedge clk_40) begin
+		rtc_sck_prev  <= rtc_sck;
+		xpram_pend_we <= 1'b0;
+		rtc_load_tx_q <= 1'b0;
+		if (rtc_load_tx_q)
+			rtc_tx_shift <= xpram_rtc_q;
 
 		if (cold_reset) begin
 			seconds        <= (host_timestamp != 33'd0) ? (host_timestamp[31:0] + 32'h7C25_B080) : 32'hA000_0000;
@@ -223,32 +258,22 @@ module iifx_via1_rtc (
 			rtc_tgt        <= TGT_SEC;
 			rtc_sec_idx    <= 2'd0;
 			rtc_xpram_addr <= 8'h00;
-			for (i = 0; i < 256; i = i + 1)
-				xpram[i] <= 8'h00;
-			xpram[8'h0C] <= 8'h4E;
-			xpram[8'h0D] <= 8'h75;
-			xpram[8'h0E] <= 8'h4D;
-			xpram[8'h0F] <= 8'h63;
-			xpram[8'h10] <= 8'hA8;
-			xpram[8'h13] <= 8'h22;
-			xpram[8'h14] <= 8'hCC;
-			xpram[8'h15] <= 8'h0A;
-			xpram[8'h16] <= 8'hCC;
-			xpram[8'h17] <= 8'h0A;
-			xpram[8'h1D] <= 8'h63;
-			xpram[8'h1F] <= 8'h4C;
-			xpram[8'h89] <= 8'h00;
+			rtc_load_tx_q  <= 1'b0;
 		end else begin
 			if (sec_tick)
 				seconds <= seconds + 32'd1;
 
-			if (nvram_ext_we)
-				xpram[nvram_ext_addr] <= nvram_ext_wdata;
+			if (nvram_ext_we) begin
+				xpram_pend_we   <= 1'b1;
+				xpram_pend_addr <= nvram_ext_addr;
+				xpram_pend_data <= nvram_ext_wdata;
+			end
 
 			if (rtc_ce_n) begin
-				rtc_state   <= RTC_CMD;
-				rtc_bit_cnt <= 3'd0;
-				rtc_dout    <= 1'b1;
+				rtc_state     <= RTC_CMD;
+				rtc_bit_cnt   <= 3'd0;
+				rtc_dout      <= 1'b1;
+				rtc_load_tx_q <= 1'b0;
 			end else begin
 				case (rtc_state)
 					RTC_CMD: begin
@@ -289,8 +314,8 @@ module iifx_via1_rtc (
 									rtc_tgt        <= TGT_XPRAM;
 									rtc_xpram_addr <= {6'b0000_10, rx_byte[3:2]};
 									if (rx_byte[7]) begin
-										rtc_tx_shift <= xpram[{6'b0000_10, rx_byte[3:2]}];
-										rtc_state    <= RTC_READ_DATA;
+										rtc_load_tx_q <= 1'b1;
+										rtc_state     <= RTC_READ_DATA;
 									end else begin
 										rtc_state    <= RTC_WRITE_DATA;
 									end
@@ -300,8 +325,8 @@ module iifx_via1_rtc (
 									rtc_tgt        <= TGT_XPRAM;
 									rtc_xpram_addr <= {4'b0001, rx_byte[5:2]};
 									if (rx_byte[7]) begin
-										rtc_tx_shift <= xpram[{4'b0001, rx_byte[5:2]}];
-										rtc_state    <= RTC_READ_DATA;
+										rtc_load_tx_q <= 1'b1;
+										rtc_state     <= RTC_READ_DATA;
 									end else begin
 										rtc_state    <= RTC_WRITE_DATA;
 									end
@@ -321,8 +346,8 @@ module iifx_via1_rtc (
 								rtc_bit_cnt    <= 3'd0;
 								rtc_xpram_addr <= {rtc_ext_sec, rx_byte[6:2]};
 								if (rtc_cmd_rd) begin
-									rtc_tx_shift <= xpram[{rtc_ext_sec, rx_byte[6:2]}];
-									rtc_state    <= RTC_READ_DATA;
+									rtc_load_tx_q <= 1'b1;
+									rtc_state     <= RTC_READ_DATA;
 								end else begin
 									rtc_state    <= RTC_WRITE_DATA;
 								end
@@ -334,8 +359,8 @@ module iifx_via1_rtc (
 
 					RTC_READ_DATA: begin
 						if (sck_fall) begin
-							rtc_dout     <= rtc_tx_shift[7];
-							rtc_tx_shift <= {rtc_tx_shift[6:0], 1'b1};
+							rtc_dout     <= rtc_tx_cur[7];
+							rtc_tx_shift <= {rtc_tx_cur[6:0], 1'b1};
 						end else if (sck_rise) begin
 							if (rtc_bit_cnt == 3'd7) begin
 								rtc_bit_cnt <= 3'd0;
@@ -367,8 +392,10 @@ module iifx_via1_rtc (
 									TGT_WP:   write_protect <= rx_byte[7];
 									TGT_XPRAM: begin
 										if (!write_protect) begin
-											xpram[rtc_xpram_addr] <= rx_byte;
-											dirty_r               <= 1'b1;
+											xpram_pend_we   <= 1'b1;
+											xpram_pend_addr <= rtc_xpram_addr;
+											xpram_pend_data <= rx_byte;
+											dirty_r         <= 1'b1;
 										end
 									end
 								endcase
@@ -384,7 +411,7 @@ module iifx_via1_rtc (
 		end
 	end
 
-	assign nvram_ext_rdata = xpram[nvram_ext_addr];
+	assign nvram_ext_rdata = xpram_ext_q;
 	assign nvram_dirty     = dirty_r;
 
 	wire _unused_ok = &{1'b0, host_timestamp[32], via_pb_out[6:3], via_ddrb[6:3],

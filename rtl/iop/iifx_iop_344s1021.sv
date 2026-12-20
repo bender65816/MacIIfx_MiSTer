@@ -67,11 +67,12 @@ module iifx_iop_344s1021 (
 	logic        cpu_irq_n;
 
 	wire cpu_reset = reset | ~iop_run;
+	wire cpu_ce;
 
 	cpu65c02_cmos u_cpu (
 		.clk   (clk_40),
 		.reset (cpu_reset),
-		.ce    (ce_1m9584),
+		.ce    (cpu_ce),
 		.irq_n (cpu_irq_n),
 		.nmi_n (1'b1),
 		.addr  (cpu_addr),
@@ -239,7 +240,9 @@ module iifx_iop_344s1021 (
 	sram_owner_t sram_owner_prev;
 	logic  [7:0] cpu_sram_q;
 
-	wire cpu_sram_wr_fire = ce_1m9584 && iop_run && cpu_we && cpu_sel_sram;
+	wire cpu_pb_busy      = cpu_pb_rd_req || cpu_pb_wr_req || ((pb_state != PB_IDLE) && (pb_owner == PBO_CPU));
+	assign cpu_ce         = ce_1m9584 && !cpu_pb_busy;
+	wire cpu_sram_wr_fire = cpu_ce && iop_run && cpu_we && cpu_sel_sram;
 	wire host_sram_wr_req = (host_state == H_SRAM_WR_REQ);
 	wire host_sram_rd_req = (host_state == H_SRAM_RD_REQ);
 	wire dma_sram_wr_req  = (dma_state == D_SRAM_WR_REQ);
@@ -523,26 +526,28 @@ module iifx_iop_344s1021 (
 			endcase
 
 			// ----------------------------------------------------------------
-			// 16-bit Timer Tick & 65C02 Internal Register Writes (on ce_1m9584)
+			// 16-bit Timer Tick (on 1.9584 MHz ce_1m9584)
 			// ----------------------------------------------------------------
-			if (ce_1m9584) begin
+			if (ce_1m9584 && tmr_running) begin
+				if (tmr_cnt == 16'h0000) begin
+					tmr_int_pend <= 1'b1;
+					if (tmr_cont) begin
+						tmr_cnt <= tmr_latch;
+					end else begin
+						tmr_cnt     <= 16'hFFFF;
+						tmr_running <= 1'b0;
+					end
+				end else begin
+					tmr_cnt <= tmr_cnt - 16'd1;
+				end
+			end
+
+			// ----------------------------------------------------------------
+			// 65C02 Internal Register & Peripheral Accesses (stretched via cpu_ce)
+			// ----------------------------------------------------------------
+			if (cpu_ce) begin
 				// Arm 65C02 peripheral read for the next 65C02 cycle
 				cpu_pb_rd_armed <= 1'b1;
-
-				// Timer decrement
-				if (tmr_running) begin
-					if (tmr_cnt == 16'h0000) begin
-						tmr_int_pend <= 1'b1;
-						if (tmr_cont) begin
-							tmr_cnt <= tmr_latch;
-						end else begin
-							tmr_cnt     <= 16'hFFFF;
-							tmr_running <= 1'b0;
-						end
-					end else begin
-						tmr_cnt <= tmr_cnt - 16'd1;
-					end
-				end
 
 				// 65C02 Internal Register & Peripheral Writes
 				if (iop_run && cpu_we && cpu_sel_io) begin

@@ -184,8 +184,9 @@ struct SimEnv {
 		ticks_40++;
 	}
 
-	void reset_dut() {
+	void reset_dut(bool cold = true) {
 		dut.reset        = 1;
+		dut.cold_reset   = cold ? 1 : 0;
 		dut.periph_cs    = 0;
 		dut.periph_rd    = 0;
 		dut.periph_wr    = 0;
@@ -202,7 +203,8 @@ struct SimEnv {
 		dut.flp_ddr_rvalid = 0;
 		dut.flp_ddr_rdata  = 0;
 		for (int i = 0; i < 10; i++) tick();
-		dut.reset = 0;
+		dut.reset      = 0;
+		dut.cold_reset = 0;
 		for (int i = 0; i < 4; i++) tick();
 	}
 
@@ -378,11 +380,11 @@ static std::vector<uint8_t> encode_gcr_sector_data(const uint8_t data[512]) {
 		}
 	}
 
-	uint8_t ctop = uint8_t(((c3 & 0xC0) >> 2) | ((c2 & 0xC0) >> 4) | ((c1 & 0xC0) >> 6));
+	uint8_t ctop = uint8_t(((c1 & 0xC0) >> 2) | ((c2 & 0xC0) >> 4) | ((c3 & 0xC0) >> 6));
 	out.push_back(GCR_ENC[ctop & 0x3F]);
-	out.push_back(GCR_ENC[c3 & 0x3F]);
-	out.push_back(GCR_ENC[c2 & 0x3F]);
 	out.push_back(GCR_ENC[c1 & 0x3F]);
+	out.push_back(GCR_ENC[c2 & 0x3F]);
+	out.push_back(GCR_ENC[c3 & 0x3F]);
 	return out;
 }
 
@@ -427,16 +429,16 @@ static bool decode_gcr_sector_data(const std::vector<uint8_t>& nibs, uint8_t out
 	}
 
 	int ctop = gcr_dec_byte(nibs[pos++]);
-	int lc3  = gcr_dec_byte(nibs[pos++]);
-	int lc2  = gcr_dec_byte(nibs[pos++]);
 	int lc1  = gcr_dec_byte(nibs[pos++]);
-	if (ctop < 0 || lc3 < 0 || lc2 < 0 || lc1 < 0) return false;
+	int lc2  = gcr_dec_byte(nibs[pos++]);
+	int lc3  = gcr_dec_byte(nibs[pos++]);
+	if (ctop < 0 || lc1 < 0 || lc2 < 0 || lc3 < 0) return false;
 
-	uint8_t rc3 = uint8_t(((ctop & 0x30) << 2) | lc3);
+	uint8_t rc1 = uint8_t(((ctop & 0x30) << 2) | lc1);
 	uint8_t rc2 = uint8_t(((ctop & 0x0C) << 4) | lc2);
-	uint8_t rc1 = uint8_t(((ctop & 0x03) << 6) | lc1);
+	uint8_t rc3 = uint8_t(((ctop & 0x03) << 6) | lc3);
 
-	if (rc3 != c3 || rc2 != c2 || rc1 != c1) return false;
+	if (rc1 != c1 || rc2 != c2 || rc3 != c3) return false;
 	std::memcpy(out_data, raw + 12, 512);
 	return true;
 }
@@ -450,11 +452,26 @@ int main(int argc, char** argv) {
 	// TEST 1: IWM -> ISM ($57,$17,$57,$57), Parameter RAM + wZeroes reset, ISM -> IWM
 	// =========================================================================
 	{
-		// Power-up in IWM mode: read status (q7=0, q6=1)
+		// Power-up in IWM mode: read status (q7=0, q6=1) on single Cycle-0 access
 		sim.bus_read(0xE); // q7L
-		sim.bus_read(0xD); // q6H
-		uint8_t iwm_st = sim.bus_read(0xD);
-		CHECK((iwm_st & 0x20) == 0, "Power-up IWM mode has MotorOn == 0");
+		uint8_t iwm_st = sim.bus_read(0xD); // q6H returns status immediately on Cycle 0
+		CHECK((iwm_st & 0x20) == 0, "Power-up IWM mode has MotorOn == 0 on Cycle 0");
+
+		// Verify asynchronous IWM latch readback (.Sony LDA ca2H; LDA ca1H; LDA ca0H; BMI NoDrive)
+		sim.bus_read(0xA); // selDrv1
+		sim.bus_read(0x9); // mtrOn
+		sim.bus_read(0x4); // ca2L
+		sim.bus_read(0x2); // ca1L
+		sim.bus_read(0x0); // ca0L
+		uint8_t s_ds  = sim.bus_read(0x5); // ca2H -> 0100 RdData0 (0)
+		s_ds          = sim.bus_read(0x3); // ca1H -> 0110 DoubleSided (1 -> bit7=1)
+		uint8_t s_ins = sim.bus_read(0x1); // ca0H -> 0111 /DriveInstalled (0 -> bit7=0 on Cycle 0!)
+		CHECK((s_ds & 0x80) != 0,  "IWM Cycle-0 DoubleSided (0110) bit 7 == 1");
+		CHECK((s_ins & 0x80) == 0, "IWM Cycle-0 /DriveInstalled (0111) bit 7 == 0");
+		sim.bus_read(0x8); // mtrOff
+		sim.bus_read(0x4); // ca2L
+		sim.bus_read(0x2); // ca1L
+		sim.bus_read(0x0); // ca0L
 
 		// Switch IWM -> ISM
 		sim.switch_iwm_to_ism();
@@ -775,6 +792,13 @@ int main(int argc, char** argv) {
 		sim.mount_image(0, dc42, false);
 		CHECK(sim.wait_mounted(0), ".dc42 1.44M image finished loading on Drive 0");
 		CHECK(sim.read_sense(0xF) == false, ".dc42 1.44M detected as HD media (1MegMedia == 0)");
+
+		// Soft reset (68030 RESET / OSD Reset) resets SWIM to IWM mode without ejecting mounted media
+		sim.reset_dut(false);
+		sim.switch_iwm_to_ism();
+		sim.bus_write(0x7, 0x02); // Select Drive 0
+		CHECK(sim.read_sense(0x8) == false, "Soft reset preserves mounted floppy (/DiskInPlace == 0)");
+		CHECK(sim.read_sense(0xF) == false, "Soft reset preserves HD media sense (1MegMedia == 0)");
 
 		// Configure SWIM ISM MFM Read on Drive 0, Cyl 0, Head 0
 		sim.bus_write(0x5, 0x01);

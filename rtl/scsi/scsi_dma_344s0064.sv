@@ -92,6 +92,7 @@ module scsi_dma_344s0064 (
 	reg  [7:0] reg_icr;       // +$10   Initiator Command Register
 	reg  [7:0] reg_mr;        // +$20   Mode Register
 	reg  [3:0] reg_tcr;       // +$30   Target Command Register
+	reg        tcr_last_byte; // +$30[7] R: Last Byte Sent
 	reg  [7:0] reg_ser;       // +$40 W Select Enable Register
 
 	reg        bsr_end_dma;   // sBSR[7] End of DMA
@@ -107,6 +108,8 @@ module scsi_dma_344s0064 (
 	reg        prev_pm_irq;
 	reg        bm_tx_setup;   // 1-cycle setup for bus-master TX data before /ACK
 	reg  [7:0] bm_tx_byte;
+	reg        tx_odr_full;   // 53C80 1-byte TX ODR prefetch latch full
+	reg        tx_drq_armed;  // 53C80 TX DRQ armed once target enters TX phase
 
 	// 4-byte circular DMA FIFO
 	reg  [7:0] fifo_mem [0:3];
@@ -145,8 +148,10 @@ module scsi_dma_344s0064 (
 
 	wire       bus_bsy_any  = bus_bsy_i | bus_bsy_t;
 	wire       phase_match  = ({bus_msg_t, bus_cd_t, bus_io_t} == reg_tcr[2:0]);
-	wire       bsr_drq      = mr_dma && (dma_dir != DIR_NONE) && phase_match &&
-	                          bus_req_t && !dma_ack_int && !bsr_end_dma;
+	wire       pdma_tx_mode = mr_dma && !dctrl_dmaen && (dma_dir == DIR_TX);
+	wire       bsr_drq      = pdma_tx_mode
+	                        ? ((tx_drq_armed || (phase_match && bus_req_t)) && !tx_odr_full && !dma_ack_int && !bsr_end_dma)
+	                        : (mr_dma && (dma_dir != DIR_NONE) && phase_match && bus_req_t && !dma_ack_int && !bsr_end_dma);
 	wire       pm_cond      = mr_dma && (dma_dir != DIR_NONE) && bus_req_t && !phase_match;
 
 	// Slave pDMA access decode
@@ -155,7 +160,7 @@ module scsi_dma_344s0064 (
 	wire       is_pdma_tx   = pdma_en_base && (dma_dir == DIR_TX) && !cpu_rw && !is_dma_reg &&
 	                          (is_dack_win || ((subwin == 2'b00) && (reg5380 == 3'd0)));
 	wire       is_pdma_rx   = pdma_en_base && (dma_dir == DIR_RX) && cpu_rw && !is_dma_reg &&
-	                          (is_dack_win || ((subwin == 2'b00) && (reg5380 == 3'd6)));
+	                          (is_dack_win || ((subwin == 2'b00) && ((reg5380 == 3'd0) || (reg5380 == 3'd6))));
 	wire       pdma_hsk     = dctrl_hsken && ((subwin == 2'b00) || (subwin == 2'b11));
 	wire       pdma_stalled = bus_active && !bus_done && (is_pdma_tx || is_pdma_rx) &&
 	                          pdma_hsk && !bsr_drq;
@@ -177,7 +182,7 @@ module scsi_dma_344s0064 (
 			3'd0:    reg5380_rd = cdr_val;
 			3'd1:    reg5380_rd = icr_rd;
 			3'd2:    reg5380_rd = reg_mr;
-			3'd3:    reg5380_rd = {4'h0, reg_tcr};
+			3'd3:    reg5380_rd = {tcr_last_byte, 3'b000, reg_tcr};
 			3'd4:    reg5380_rd = csr_rd;
 			3'd5:    reg5380_rd = bsr_rd;
 			3'd6:    reg5380_rd = bus_data_t;
@@ -315,13 +320,14 @@ module scsi_dma_344s0064 (
 			dctrl_dmaen    <= 1'b0;
 			reg_dcnt       <= 32'd0;
 			reg_daddr      <= 32'd0;
-			reg_dtime_rld  <= 32'd0;
-			reg_dtime_cnt  <= 32'd0;
+			reg_dtime_rld  <= 32'hFFFF_FFFF;
+			reg_dtime_cnt  <= 32'hFFFF_FFFF;
 			reg_test       <= 32'd0;
 			reg_odr        <= 8'h00;
 			reg_icr        <= 8'h00;
 			reg_mr         <= 8'h00;
 			reg_tcr        <= 4'h0;
+			tcr_last_byte  <= 1'b0;
 			reg_ser        <= 8'h00;
 			bsr_end_dma    <= 1'b0;
 			bsr_par_err    <= 1'b0;
@@ -335,6 +341,8 @@ module scsi_dma_344s0064 (
 			prev_pm_irq    <= 1'b0;
 			bm_tx_setup    <= 1'b0;
 			bm_tx_byte     <= 8'h00;
+			tx_odr_full    <= 1'b0;
+			tx_drq_armed   <= 1'b0;
 			fifo_mem[0]    <= 8'h00;
 			fifo_mem[1]    <= 8'h00;
 			fifo_mem[2]    <= 8'h00;
@@ -357,9 +365,20 @@ module scsi_dma_344s0064 (
 			prev_bus_bsy <= bus_bsy_any;
 			prev_pm_irq  <= pm_cond;
 
+			if (pdma_tx_mode && phase_match && bus_req_t)
+				tx_drq_armed <= 1'b1;
+
+			// Slave pDMA TX 1-byte ODR prefetch -> SCSI /ACK handshake
+			if (pdma_tx_mode && tx_odr_full && phase_match && bus_req_t && !dma_ack_int)
+				dma_ack_int <= 1'b1;
+
 			// Release internal /ACK once target deasserts /REQ
 			if (dma_ack_int && !bus_req_t) begin
 				dma_ack_int <= 1'b0;
+				if (mr_dma && (dma_dir == DIR_TX)) begin
+					tx_odr_full   <= 1'b0;
+					tcr_last_byte <= 1'b1;
+				end
 				// If bus-master TX just finished the final byte, raise End-of-DMA
 				if (bm_tx_active && (reg_dcnt == 32'd0) && !bsr_end_dma) begin
 					bsr_end_dma <= 1'b1;
@@ -374,14 +393,17 @@ module scsi_dma_344s0064 (
 
 			// 53C80 MonitorBSY loss-of-BSY detection
 			if (mr_mon_bsy && prev_bus_bsy && !bus_bsy_any) begin
-				bsr_busy_err <= 1'b1;
-				bsr_irq      <= 1'b1;
-				reg_mr[1]    <= 1'b0;
-				dma_dir      <= DIR_NONE;
-				dma_ack_int  <= 1'b0;
+				bsr_busy_err  <= 1'b1;
+				bsr_irq       <= 1'b1;
+				reg_mr[1]     <= 1'b0;
+				tcr_last_byte <= 1'b0;
+				tx_odr_full   <= 1'b0;
+				tx_drq_armed  <= 1'b0;
+				dma_dir       <= DIR_NONE;
+				dma_ack_int   <= 1'b0;
 			end
 
-			// 10 MHz sDTIME watchdog countdown
+			// 10 MHz sDTIME watchdog countdown (sDTIME == 0 stops timer)
 			if (ce_10m && wd_running && (reg_dtime_cnt != 32'd0)) begin
 				if (reg_dtime_cnt == 32'd1) begin
 					reg_dtime_cnt <= 32'd0;
@@ -455,11 +477,12 @@ module scsi_dma_344s0064 (
 						dma_xfer_bytes <= tx_want;
 					end else if (bsr_drq && (reg_dcnt != 32'd0) && (fifo_cnt != 3'd0)) begin
 						// Present next FIFO byte on SCSI bus, assert /ACK next cycle
-						bm_tx_byte  <= fifo_mem[fifo_rptr];
-						fifo_rptr   <= fifo_rptr + 2'd1;
-						fifo_cnt    <= fifo_cnt - 3'd1;
-						reg_dcnt    <= reg_dcnt - 32'd1;
-						bm_tx_setup <= 1'b1;
+						bm_tx_byte    <= fifo_mem[fifo_rptr];
+						fifo_rptr     <= fifo_rptr + 2'd1;
+						fifo_cnt      <= fifo_cnt - 3'd1;
+						reg_dcnt      <= reg_dcnt - 32'd1;
+						bm_tx_setup   <= 1'b1;
+						tcr_last_byte <= 1'b0;
 					end
 				end
 			end
@@ -499,6 +522,8 @@ module scsi_dma_344s0064 (
 										dctrl_timep   <= 1'b0;
 										dma_req_r     <= 1'b0;
 										bm_tx_setup   <= 1'b0;
+										tx_odr_full   <= 1'b0;
+										tx_drq_armed  <= 1'b0;
 										fifo_rptr     <= 2'd0;
 										fifo_wptr     <= 2'd0;
 										fifo_cnt      <= 3'd0;
@@ -551,14 +576,16 @@ module scsi_dma_344s0064 (
 						dsack0_n_r    <= 1'b0;
 						dsack1_n_r    <= 1'b1;
 						bus_done      <= 1'b1;
-						dma_ack_int   <= 1'b1;
 						reg_dtime_cnt <= reg_dtime_rld;
-						if (is_pdma_rx)
-							rdata_r <= {4{bus_data_t}};
-						else
-							reg_odr <= cpu_wdata[31:24];
-					end else if (reg_dtime_cnt == 32'd0) begin
-						dctrl_timep <= 1'b1;
+						if (is_pdma_rx) begin
+							rdata_r     <= {4{bus_data_t}};
+							dma_ack_int <= 1'b1;
+						end else begin
+							reg_odr       <= cpu_wdata[31:24];
+							tx_odr_full   <= 1'b1;
+							tcr_last_byte <= 1'b0;
+						end
+					end else if (dctrl_timep) begin
 						berr_n_r    <= 1'b0;
 						bus_done    <= 1'b1;
 					end
@@ -586,35 +613,45 @@ module scsi_dma_344s0064 (
 					end else begin
 						if (is_dack_win) begin
 							reg_odr <= cpu_wdata[31:24];
-							if (is_pdma_tx && bus_req_t)
-								dma_ack_int <= 1'b1;
+							if (is_pdma_tx) begin
+								tx_odr_full   <= 1'b1;
+								tcr_last_byte <= 1'b0;
+							end
 						end else begin
 							case (reg5380)
 								3'd0: begin // +$00 sODR
 									reg_odr <= cpu_wdata[31:24];
-									if (is_pdma_tx && bus_req_t)
-										dma_ack_int <= 1'b1;
+									if (is_pdma_tx) begin
+										tx_odr_full   <= 1'b1;
+										tcr_last_byte <= 1'b0;
+									end
 								end
 								3'd1: begin // +$10 sICR
 									reg_icr <= cpu_wdata[31:24];
 									if (cpu_wdata[31] && !reg_icr[7]) begin
 										// AssertRST rising edge raises IRQ and aborts DMA
-										bsr_irq      <= 1'b1;
-										bsr_end_dma  <= 1'b0;
-										reg_mr[1]    <= 1'b0;
-										dma_dir      <= DIR_NONE;
-										dma_ack_int  <= 1'b0;
-										bm_tx_setup  <= 1'b0;
+										bsr_irq       <= 1'b1;
+										bsr_end_dma   <= 1'b0;
+										reg_mr[1]     <= 1'b0;
+										tcr_last_byte <= 1'b0;
+										tx_odr_full   <= 1'b0;
+										tx_drq_armed  <= 1'b0;
+										dma_dir       <= DIR_NONE;
+										dma_ack_int   <= 1'b0;
+										bm_tx_setup   <= 1'b0;
 									end
 								end
 								3'd2: begin // +$20 sMR
 									reg_mr <= cpu_wdata[31:24];
 									if (!cpu_wdata[25]) begin
 										// Clearing sMR.iDMA exits DMA mode
-										dma_dir     <= DIR_NONE;
-										dma_ack_int <= 1'b0;
-										bsr_end_dma <= 1'b0;
-										bm_tx_setup <= 1'b0;
+										dma_dir       <= DIR_NONE;
+										dma_ack_int   <= 1'b0;
+										bsr_end_dma   <= 1'b0;
+										tcr_last_byte <= 1'b0;
+										tx_odr_full   <= 1'b0;
+										tx_drq_armed  <= 1'b0;
+										bm_tx_setup   <= 1'b0;
 									end
 									if (cpu_wdata[24]) begin
 										// sMR.iARB = 1: start arbitration
@@ -635,17 +672,24 @@ module scsi_dma_344s0064 (
 									reg_ser <= cpu_wdata[31:24];
 								end
 								3'd5: begin // +$50 sDMAtx
-									dma_dir     <= DIR_TX;
-									bsr_end_dma <= 1'b0;
-									bm_tx_setup <= 1'b0;
+									dma_dir       <= DIR_TX;
+									bsr_end_dma   <= 1'b0;
+									tcr_last_byte <= 1'b0;
+									tx_odr_full   <= 1'b0;
+									tx_drq_armed  <= 1'b0;
+									bm_tx_setup   <= 1'b0;
 								end
 								3'd6: begin // +$60 sTDMArx
-									dma_dir     <= DIR_RX;
-									bsr_end_dma <= 1'b0;
+									dma_dir      <= DIR_RX;
+									bsr_end_dma  <= 1'b0;
+									tx_odr_full  <= 1'b0;
+									tx_drq_armed <= 1'b0;
 								end
 								3'd7: begin // +$70 sIDMArx
-									dma_dir     <= DIR_RX;
-									bsr_end_dma <= 1'b0;
+									dma_dir      <= DIR_RX;
+									bsr_end_dma  <= 1'b0;
+									tx_odr_full  <= 1'b0;
+									tx_drq_armed <= 1'b0;
 								end
 							endcase
 						end

@@ -87,13 +87,13 @@ module scsi_targets (
 	(* syn_encoding = "user" *) reg [4:0] state;
 
 	// Split 2048B M10K sector buffer: lo = even bytes (sd_buff[7:0]), hi = odd bytes (sd_buff[15:8])
+	// hps_io SD transfers and SCSI bus byte transfers are strictly time-disjoint, allowing
+	// single-write/single-read Simple Dual-Port M10K inference (2 M10Ks total).
 	(* ramstyle = "M10K" *) reg [7:0] sec_buf_lo [0:1023];
 	(* ramstyle = "M10K" *) reg [7:0] sec_buf_hi [0:1023];
 
-	reg [7:0] hps_rd_lo;
-	reg [7:0] hps_rd_hi;
-	reg [7:0] scsi_rd_lo;
-	reg [7:0] scsi_rd_hi;
+	reg [7:0] buf_rd_lo;
+	reg [7:0] buf_rd_hi;
 
 	reg        scsi_buf_we_lo;
 	reg        scsi_buf_we_hi;
@@ -102,25 +102,32 @@ module scsi_targets (
 	reg [11:0] buf_byte_idx;
 	reg        m10k_valid;
 
-	// Reset-free M10K port A (hps_io WIDE=1)
+	wire [9:0] buf_waddr    = sd_buff_wr ? sd_buff_addr[9:0] : scsi_buf_waddr;
+	wire [7:0] buf_wdata_lo = sd_buff_wr ? sd_buff_dout[7:0]  : scsi_buf_wdata;
+	wire [7:0] buf_wdata_hi = sd_buff_wr ? sd_buff_dout[15:8] : scsi_buf_wdata;
+	wire       buf_we_lo    = sd_buff_wr | scsi_buf_we_lo;
+	wire       buf_we_hi    = sd_buff_wr | scsi_buf_we_hi;
+	wire [9:0] buf_raddr    = ((state == ST_SD_WR_REQ) || (state == ST_SD_WR_WAIT))
+	                        ? sd_buff_addr[9:0]
+	                        : buf_byte_idx[10:1];
+
+	// Reset-free Simple Dual-Port M10K inference blocks
 	always @(posedge clk_40) begin
-		if (sd_buff_wr) begin
-			sec_buf_lo[sd_buff_addr[9:0]] <= sd_buff_dout[7:0];
-			sec_buf_hi[sd_buff_addr[9:0]] <= sd_buff_dout[15:8];
-		end
-		hps_rd_lo <= sec_buf_lo[sd_buff_addr[9:0]];
-		hps_rd_hi <= sec_buf_hi[sd_buff_addr[9:0]];
+		if (buf_we_lo)
+			sec_buf_lo[buf_waddr] <= buf_wdata_lo;
+		buf_rd_lo <= sec_buf_lo[buf_raddr];
 	end
 
-	// Reset-free M10K port B (SCSI target engine)
 	always @(posedge clk_40) begin
-		if (scsi_buf_we_lo)
-			sec_buf_lo[scsi_buf_waddr] <= scsi_buf_wdata;
-		if (scsi_buf_we_hi)
-			sec_buf_hi[scsi_buf_waddr] <= scsi_buf_wdata;
-		scsi_rd_lo <= sec_buf_lo[buf_byte_idx[10:1]];
-		scsi_rd_hi <= sec_buf_hi[buf_byte_idx[10:1]];
+		if (buf_we_hi)
+			sec_buf_hi[buf_waddr] <= buf_wdata_hi;
+		buf_rd_hi <= sec_buf_hi[buf_raddr];
 	end
+
+	wire [7:0] hps_rd_lo  = buf_rd_lo;
+	wire [7:0] hps_rd_hi  = buf_rd_hi;
+	wire [7:0] scsi_rd_lo = buf_rd_lo;
+	wire [7:0] scsi_rd_hi = buf_rd_hi;
 
 	// Per-drive persistent metadata
 	reg  [3:0] prev_img_mounted;

@@ -346,10 +346,13 @@ void test_scanout_and_vbl(TestHarness &tb) {
 	bool saw_nmrq = false;
 
 	for (int cyc = 0; cyc < 40000; ++cyc) {
-		tb.step_clk40(1);
-		if (tb.dut.ce_pixel && tb.dut.vga_de && !saw_pixel) {
-			if (tb.dut.vga_r == 0x12 && tb.dut.vga_g == 0x34 && tb.dut.vga_b == 0x56) {
-				saw_pixel = true;
+		for (int sub = 0; sub < 20; ++sub) {
+			uint8_t prev_vid = tb.dut.clk_vid_100;
+			tb.step_tick();
+			if (!prev_vid && tb.dut.clk_vid_100 && tb.dut.ce_pixel && tb.dut.vga_de && !saw_pixel) {
+				if (tb.dut.vga_r == 0x12 && tb.dut.vga_g == 0x34 && tb.dut.vga_b == 0x56) {
+					saw_pixel = true;
+				}
 			}
 		}
 		if (tb.dut.slot_nmrq) {
