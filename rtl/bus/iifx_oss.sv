@@ -47,16 +47,168 @@ module iifx_oss
 	// Encoded active-low interrupt priority to MC68030
 	output wire    [2:0] cpu_ipl_n
 );
-	assign io_sel           = '0;
-	assign undecoded_berr   = 1'b0;
-	assign oss_dout         = 8'h00;
-	assign oss_dsack0_n     = 1'b1;
-	assign rom_overlay_map0 = 1'b1;
-	assign rom_wait_cfg     = 3'd5;
-	assign power_off_req    = 1'b0;
-	assign cpu_ipl_n        = 3'b111;
-	wire _unused_ok = &{1'b0, clk_40, reset, ce_20m, ce_15m6, ce_60hz, cpu_addr, cpu_fc,
-		cpu_as_n, cpu_ds_n, cpu_rw, rpu_present, oss_cs, oss_we, oss_addr, oss_din,
-		irq_nubus_slots, irq_swim_iop, irq_scc_iop, irq_asc, irq_scsi, irq_via1,
-		irq_rtc_1hz, irq_rpu, irq_pds, ext_audio_jack, scc_wr_req_pin};
+	// Address & chip-select decode ($5000_0000..$53FF_FFFF, 256 KB mirror)
+	wire cpu_valid = (cpu_fc != 3'b111) && !cpu_as_n;
+	wire io_space  = cpu_valid && (cpu_addr[31:26] == 6'b0101_00);
+	wire [4:0] slot5 = cpu_addr[17:13];
+
+	always_comb begin
+		io_sel = '0;
+		if (io_space) begin
+			case (slot5)
+				5'h00: io_sel.sel_via1      = 1'b1;
+				5'h01: io_sel.sel_clocksel  = 1'b1;
+				5'h02: io_sel.sel_iop0_scc  = 1'b1;
+				5'h04,
+				5'h05,
+				5'h06,
+				5'h07: io_sel.sel_scsi_dma  = 1'b1;
+				5'h08: io_sel.sel_asc       = 1'b1;
+				5'h09: io_sel.sel_iop1_swim = 1'b1;
+				5'h0B: io_sel.sel_adbsel    = 1'b1;
+				5'h0C: io_sel.sel_biu30     = 1'b1;
+				5'h0D: io_sel.sel_oss       = 1'b1;
+				5'h0E: io_sel.sel_fmc       = 1'b1;
+				5'h0F: begin
+					if (rpu_present)
+						io_sel.sel_rpu     = 1'b1;
+					else
+						io_sel.sel_io_berr = 1'b1;
+				end
+				default: io_sel.sel_io_berr = 1'b1;
+			endcase
+		end
+	end
+
+	// $5400_0000..$8FFF_FFFF (6'h15..6'h23) and undecoded I/O slots assert BERR
+	wire undecoded_space = (cpu_addr[31:26] >= 6'h15) && (cpu_addr[31:26] <= 6'h23);
+	assign undecoded_berr = cpu_valid && (io_sel.sel_io_berr || undecoded_space);
+
+	// OSS internal state
+	logic  [2:0] msk [0:15];
+	logic  [4:0] rom_cntl;
+	logic        power_off_req_r;
+	logic  [1:0] cntr_cntl;
+	logic        irq_60hz_latch;
+	logic [55:0] counter_56;
+	logic [55:0] counter_hold_reg;
+
+	assign rom_overlay_map0 = ~rom_cntl[3];
+	assign rom_wait_cfg     = rom_cntl[2:0];
+	assign power_off_req    = power_off_req_r;
+	assign oss_dsack0_n     = !(oss_cs && !cpu_ds_n);
+
+	wire [15:0] raw_pend = {
+		irq_pds,         // 15
+		irq_rpu,         // 14
+		1'b0,            // 13 (ADB unused on IIfx OSS)
+		irq_rtc_1hz,     // 12
+		irq_via1,        // 11
+		irq_60hz_latch,  // 10
+		irq_scsi,        // 9
+		irq_asc,         // 8
+		irq_scc_iop,     // 7
+		irq_swim_iop,    // 6
+		irq_nubus_slots  // 5:0
+	};
+
+	wire oss_active = oss_cs && !cpu_ds_n;
+	wire [3:0] reg_idx = oss_addr[3:0];
+
+	always_ff @(posedge clk_40) begin
+		if (reset) begin
+			for (int i = 0; i < 16; i++)
+				msk[i] <= 3'd0;
+			rom_cntl         <= 5'd0;
+			power_off_req_r  <= 1'b0;
+			cntr_cntl        <= 2'd0;
+			irq_60hz_latch   <= 1'b0;
+			counter_56       <= 56'd0;
+			counter_hold_reg <= 56'd0;
+		end else begin
+			// 56-bit upper counter ticks on 15.6672 MHz (bit 1 selects 4-bit parallel test)
+			if (ce_15m6) begin
+				if (cntr_cntl[1]) begin
+					for (int n = 0; n < 14; n++)
+						counter_56[n*4 +: 4] <= counter_56[n*4 +: 4] + 4'd1;
+				end else begin
+					counter_56 <= counter_56 + 56'd1;
+				end
+			end
+
+			if (ce_60hz)
+				irq_60hz_latch <= 1'b1;
+
+			if (oss_active) begin
+				if (!oss_addr[9]) begin
+					if (oss_we)
+						msk[reg_idx] <= oss_din[2:0];
+				end else begin
+					case (reg_idx)
+						4'h4: begin
+							if (oss_we) begin
+								rom_cntl <= oss_din[4:0];
+								if (oss_din[7])
+									power_off_req_r <= 1'b1;
+							end
+						end
+						4'h5: begin
+							if (oss_we) begin
+								if (!cntr_cntl[0] && oss_din[0])
+									counter_hold_reg <= counter_56;
+								cntr_cntl <= oss_din[1:0];
+							end
+						end
+						4'h7: begin
+							// Either read or write acknowledges 60 Hz latch
+							irq_60hz_latch <= 1'b0;
+						end
+						default: ;
+					endcase
+				end
+			end
+		end
+	end
+
+	wire [55:0] cntr_view = cntr_cntl[0] ? counter_hold_reg : counter_56;
+
+	always_comb begin
+		oss_dout = 8'h00;
+		if (!oss_addr[9]) begin
+			oss_dout = {5'b00000, msk[reg_idx]};
+		end else begin
+			case (reg_idx)
+				4'h0: oss_dout = 8'h00;
+				4'h1: oss_dout = 8'h00;
+				4'h2: oss_dout = raw_pend[15:8];
+				4'h3: oss_dout = raw_pend[7:0];
+				4'h4: oss_dout = {3'b000, rom_cntl};
+				4'h5: oss_dout = {6'b000000, cntr_cntl};
+				4'h6: oss_dout = {6'b000000, scc_wr_req_pin, ext_audio_jack};
+				4'h7: oss_dout = 8'h00;
+				4'h8: oss_dout = cntr_view[55:48];
+				4'h9: oss_dout = cntr_view[47:40];
+				4'hA: oss_dout = cntr_view[39:32];
+				4'hB: oss_dout = cntr_view[31:24];
+				4'hC: oss_dout = cntr_view[23:16];
+				4'hD: oss_dout = cntr_view[15:8];
+				4'hE: oss_dout = cntr_view[7:0];
+				4'hF: oss_dout = 8'h00;
+			endcase
+		end
+	end
+
+	// Priority encoder across all 16 interrupt sources
+	logic [2:0] max_lvl;
+	always_comb begin
+		max_lvl = 3'd0;
+		for (int i = 0; i < 16; i++) begin
+			if (raw_pend[i] && (msk[i] > max_lvl))
+				max_lvl = msk[i];
+		end
+	end
+	assign cpu_ipl_n = ~max_lvl;
+
+	wire _unused_ok = &{1'b0, ce_20m, cpu_rw, cpu_addr[25:18], cpu_addr[12:0],
+		oss_addr[12:10], oss_addr[8:4], oss_din[6:5]};
 endmodule
