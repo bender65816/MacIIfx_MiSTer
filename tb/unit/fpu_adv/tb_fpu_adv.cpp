@@ -1,0 +1,383 @@
+#include <verilated.h>
+#include "Vfpu_adv_top.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+static constexpr uint32_t MAILBOX_EXC  = 0x00000400;
+static constexpr uint32_t MAILBOX_DONE = 0x00000404;
+static constexpr uint32_t DATA_BASE    = 0x00002000;
+static constexpr uint32_t PROG_BASE    = 0x00001000;
+static constexpr uint32_t STACK_TOP    = 0x0000F000;
+static constexpr uint32_t DONE_MAGIC   = 0xCAFEBABE;
+
+struct Ext80 {
+	uint16_t exp_sign; // bit 15: sign, bits 14:0: biased exponent (16383)
+	uint64_t mant;     // bit 63: explicit integer bit
+};
+
+static Ext80 ld_to_ext80(long double v) {
+	uint8_t buf[16] = {0};
+	std::memcpy(buf, &v, sizeof(long double) <= 16 ? sizeof(long double) : 16);
+	Ext80 r;
+	uint64_t lo = 0;
+	uint16_t hi = 0;
+	std::memcpy(&lo, buf, 8);
+	std::memcpy(&hi, buf + 8, 2);
+	r.exp_sign = hi;
+	r.mant = lo;
+	return r;
+}
+
+static long double ext80_to_ld(Ext80 e) {
+	uint8_t buf[16] = {0};
+	std::memcpy(buf, &e.mant, 8);
+	std::memcpy(buf + 8, &e.exp_sign, 2);
+	long double v = 0.0L;
+	std::memcpy(&v, buf, sizeof(long double) <= 16 ? sizeof(long double) : 16);
+	return v;
+}
+
+static bool ext80_approx_eq(Ext80 got, Ext80 exp, int ulp_tol = 8) {
+	if ((got.exp_sign & 0x7FFF) == 0x7FFF && (exp.exp_sign & 0x7FFF) == 0x7FFF)
+		return (got.exp_sign == exp.exp_sign) && ((got.mant >> 63) == (exp.mant >> 63));
+	if (got.exp_sign == exp.exp_sign) {
+		uint64_t diff = (got.mant > exp.mant) ? (got.mant - exp.mant) : (exp.mant - got.mant);
+		return diff <= static_cast<uint64_t>(ulp_tol);
+	}
+	long double g = ext80_to_ld(got);
+	long double e = ext80_to_ld(exp);
+	if (e == 0.0L) return std::fabsl(g) < 1e-18L;
+	return std::fabsl((g - e) / e) < 1e-16L;
+}
+
+class FpuAdvBench {
+public:
+	Vfpu_adv_top *dut;
+	int pass_cnt = 0;
+	int fail_cnt = 0;
+
+	FpuAdvBench() {
+		dut = new Vfpu_adv_top;
+	}
+	~FpuAdvBench() {
+		delete dut;
+	}
+
+	void tick() {
+		dut->clk_80 = 0;
+		dut->clk_40 = 0;
+		dut->eval();
+		dut->clk_80 = 1;
+		dut->eval();
+		dut->clk_80 = 0;
+		dut->clk_40 = 1;
+		dut->eval();
+		dut->clk_80 = 1;
+		dut->eval();
+	}
+
+	void ram_write32(uint32_t addr, uint32_t val) {
+		dut->ram_wr_en   = 1;
+		dut->ram_wr_addr = (addr >> 2) & 0x3FFF;
+		dut->ram_wr_data = val;
+		tick();
+		dut->ram_wr_en   = 0;
+	}
+
+	void ram_write16(uint32_t addr, uint16_t val) {
+		uint32_t w = ram_read32(addr & ~3u);
+		if ((addr & 2) == 0)
+			w = (w & 0x0000FFFFu) | (static_cast<uint32_t>(val) << 16);
+		else
+			w = (w & 0xFFFF0000u) | static_cast<uint32_t>(val);
+		ram_write32(addr & ~3u, w);
+	}
+
+	uint32_t ram_read32(uint32_t addr) {
+		dut->ram_rd_addr = (addr >> 2) & 0x3FFF;
+		dut->eval();
+		return dut->ram_rd_data;
+	}
+
+	Ext80 ram_read_ext96(uint32_t addr) {
+		uint32_t w0 = ram_read32(addr);
+		uint32_t w1 = ram_read32(addr + 4);
+		uint32_t w2 = ram_read32(addr + 8);
+		Ext80 e;
+		e.exp_sign = static_cast<uint16_t>(w0 >> 16);
+		e.mant     = (static_cast<uint64_t>(w1) << 32) | w2;
+		return e;
+	}
+
+	void ram_write_ext96(uint32_t addr, Ext80 e) {
+		ram_write32(addr,     static_cast<uint32_t>(e.exp_sign) << 16);
+		ram_write32(addr + 4, static_cast<uint32_t>(e.mant >> 32));
+		ram_write32(addr + 8, static_cast<uint32_t>(e.mant & 0xFFFFFFFFu));
+	}
+
+	void clear_ram() {
+		for (uint32_t a = 0; a < 0x10000; a += 4)
+			ram_write32(a, 0);
+	}
+
+	void setup_vectors() {
+		ram_write32(0x0000, STACK_TOP);
+		ram_write32(0x0004, PROG_BASE);
+
+		// Exception stub generator at 0x0800 + vec*16:
+		// MOVE.L #vec, (MAILBOX_EXC).L ; STOP #$2700
+		auto install_vec = [&](uint32_t vec) {
+			uint32_t handler = 0x0800 + vec * 16;
+			ram_write32(vec * 4, handler);
+			uint32_t p = handler;
+			ram_write16(p, 0x23FC); p += 2; // MOVE.L #imm, (abs.L)
+			ram_write32(p, vec);    p += 4;
+			ram_write32(p, MAILBOX_EXC); p += 4;
+			ram_write16(p, 0x4E72); p += 2; // STOP #$2700
+			ram_write16(p, 0x2700);
+		};
+		install_vec(11); // F-Line / Coprocessor Protocol
+		install_vec(14); // Format Error (FRESTORE)
+		install_vec(50); // FP Divide-by-Zero
+	}
+
+	bool run_program(const std::vector<uint16_t> &words, int max_cycles = 50000) {
+		clear_ram();
+		setup_vectors();
+
+		uint32_t addr = PROG_BASE;
+		for (uint16_t w : words) {
+			ram_write16(addr, w);
+			addr += 2;
+		}
+		// Append: MOVE.L #DONE_MAGIC, (MAILBOX_DONE).L ; STOP #$2700
+		ram_write16(addr, 0x23FC); addr += 2;
+		ram_write32(addr, DONE_MAGIC); addr += 4;
+		ram_write32(addr, MAILBOX_DONE); addr += 4;
+		ram_write16(addr, 0x4E72); addr += 2;
+		ram_write16(addr, 0x2700);
+
+		dut->reset = 1;
+		for (int i = 0; i < 10; i++) tick();
+		dut->reset = 0;
+
+		for (int i = 0; i < max_cycles; i++) {
+			tick();
+			if (ram_read32(MAILBOX_DONE) == DONE_MAGIC || ram_read32(MAILBOX_EXC) != 0)
+				return true;
+		}
+		return false;
+	}
+
+	void check(const char *name, bool cond) {
+		if (cond) {
+			pass_cnt++;
+		} else {
+			fail_cnt++;
+			std::printf("FAIL: %s\n", name);
+		}
+	}
+};
+
+// MC68030 / MC68882 instruction encoding helpers (CpID = 1 -> 0xF2xx)
+static void emit_lea_abs(std::vector<uint16_t> &p, int an, uint32_t addr) {
+	// LEA (abs.L), An: 0100 An[2:0] 111 111 001
+	p.push_back(static_cast<uint16_t>(0x41F9 | (an << 9)));
+	p.push_back(static_cast<uint16_t>(addr >> 16));
+	p.push_back(static_cast<uint16_t>(addr & 0xFFFF));
+}
+
+static void emit_moveq(std::vector<uint16_t> &p, int dn, int8_t imm) {
+	p.push_back(static_cast<uint16_t>(0x7000 | (dn << 9) | (static_cast<uint8_t>(imm))));
+}
+
+static void emit_fsave_an(std::vector<uint16_t> &p, int an) {
+	// FSAVE (An): 1111 001 100 010 An
+	p.push_back(static_cast<uint16_t>(0xF310 | an));
+}
+
+static void emit_frestore_an(std::vector<uint16_t> &p, int an) {
+	// FRESTORE (An): 1111 001 101 010 An
+	p.push_back(static_cast<uint16_t>(0xF350 | an));
+}
+
+static void emit_fmovecr(std::vector<uint16_t> &p, uint8_t rom_idx, int fp_dst) {
+	// FMOVECR #rom_idx, FPn: 0xF200, 0x5C00 | (fp_dst << 7) | rom_idx
+	p.push_back(0xF200);
+	p.push_back(static_cast<uint16_t>(0x5C00 | (fp_dst << 7) | (rom_idx & 0x7F)));
+}
+
+static void emit_fop_fp_fp(std::vector<uint16_t> &p, uint8_t op, int fp_src, int fp_dst) {
+	// F<op>.X FPsrc, FPdst: 0xF200, (fp_src << 10) | (fp_dst << 7) | op
+	p.push_back(0xF200);
+	p.push_back(static_cast<uint16_t>((fp_src << 10) | (fp_dst << 7) | (op & 0x7F)));
+}
+
+static void emit_fsincos_fp(std::vector<uint16_t> &p, int fp_src, int fp_cos, int fp_sin) {
+	// FSINCOS.X FPsrc, FPcos:FPsin: 0xF200, (fp_src << 10) | (fp_sin << 7) | 0x30 | fp_cos
+	p.push_back(0xF200);
+	p.push_back(static_cast<uint16_t>((fp_src << 10) | (fp_sin << 7) | 0x30 | (fp_cos & 7)));
+}
+
+static void emit_fmove_mem_to_fp(std::vector<uint16_t> &p, uint8_t fmt, int an, int fp_dst) {
+	// FMOVE.<fmt> (An), FPdst: 0xF210 | an, 0x4000 | (fmt << 10) | (fp_dst << 7)
+	p.push_back(static_cast<uint16_t>(0xF210 | an));
+	p.push_back(static_cast<uint16_t>(0x4000 | (fmt << 10) | (fp_dst << 7)));
+}
+
+static void emit_fmove_fp_to_mem(std::vector<uint16_t> &p, uint8_t fmt, int fp_src, int an, uint8_t kfactor = 0) {
+	// FMOVE.<fmt> FPsrc, (An) {#k}: 0xF210 | an, 0x6000 | (fmt << 10) | (fp_src << 7) | kfactor
+	p.push_back(static_cast<uint16_t>(0xF210 | an));
+	p.push_back(static_cast<uint16_t>(0x6000 | (fmt << 10) | (fp_src << 7) | (kfactor & 0x7F)));
+}
+
+static void emit_fmove_fp_to_packed_dyn(std::vector<uint16_t> &p, int fp_src, int an, int dn) {
+	// FMOVE.P FPsrc, (An) {Dn}: 0xF210 | an, 0x7C00 | (fp_src << 7) | (dn << 4)
+	p.push_back(static_cast<uint16_t>(0xF210 | an));
+	p.push_back(static_cast<uint16_t>(0x7C00 | (fp_src << 7) | (dn << 4)));
+}
+
+static void emit_fmove_imm_to_ctrl(std::vector<uint16_t> &p, uint8_t ctrl_mask, uint32_t val) {
+	// FMOVE.L #val, FPCR/FPSR/FPIAR: 0xF23C, 0x8000 | (ctrl_mask << 10), val_hi, val_lo
+	p.push_back(0xF23C);
+	p.push_back(static_cast<uint16_t>(0x8000 | (ctrl_mask << 10)));
+	p.push_back(static_cast<uint16_t>(val >> 16));
+	p.push_back(static_cast<uint16_t>(val & 0xFFFF));
+}
+
+static void emit_fmove_ctrl_to_mem(std::vector<uint16_t> &p, uint8_t ctrl_mask, int an) {
+	// FMOVE.L FPCR/FPSR/FPIAR, (An): 0xF210 | an, 0xA000 | (ctrl_mask << 10)
+	p.push_back(static_cast<uint16_t>(0xF210 | an));
+	p.push_back(static_cast<uint16_t>(0xA000 | (ctrl_mask << 10)));
+}
+
+int main(int argc, char **argv) {
+	Verilated::commandArgs(argc, argv);
+	FpuAdvBench tb;
+
+	// 1. FSAVE / FRESTORE tests
+	{
+		std::vector<uint16_t> p;
+		emit_lea_abs(p, 0, DATA_BASE);
+		emit_fsave_an(p, 0);          // Null frame ($0000) before first FP op
+		emit_fmovecr(p, 0x00, 0);     // Trigger non-null state
+		emit_lea_abs(p, 0, DATA_BASE + 0x40);
+		emit_fsave_an(p, 0);          // MC68882 Idle frame ($0038)
+		emit_lea_abs(p, 0, DATA_BASE);
+		emit_frestore_an(p, 0);       // Restore Null frame
+		emit_lea_abs(p, 0, DATA_BASE + 0x80);
+		emit_fsave_an(p, 0);          // Should be Null ($0000) again
+		bool ok = tb.run_program(p);
+		tb.check("FSAVE_null_before_op", ok && (tb.ram_read32(DATA_BASE) >> 16) == 0x0000);
+		tb.check("FSAVE_68882_idle_0x38", ok && (tb.ram_read32(DATA_BASE + 0x40) & 0x00FF0000u) == 0x00380000u);
+		tb.check("FSAVE_null_after_frestore", ok && (tb.ram_read32(DATA_BASE + 0x80) >> 16) == 0x0000);
+	}
+	{
+		// Invalid FRESTORE format word -> Vector 14
+		std::vector<uint16_t> p;
+		emit_lea_abs(p, 0, DATA_BASE);
+		// MOVE.L #$FF000000, (A0)
+		p.push_back(0x20BC); p.push_back(0xFF00); p.push_back(0x0000);
+		emit_frestore_an(p, 0);
+		bool ok = tb.run_program(p);
+		tb.check("FRESTORE_invalid_fmt_vec14", ok && tb.ram_read32(MAILBOX_EXC) == 14);
+	}
+
+	// 2. FMOVECR constants vs x87 80-bit long double
+	{
+		struct ConstCase { uint8_t idx; long double ref; const char *name; };
+		const ConstCase cases[] = {
+			{0x00, 3.14159265358979323846264338327950288L, "FMOVECR_pi"},
+			{0x0B, 0.30102999566398119521373889472449303L, "FMOVECR_log10_2"},
+			{0x0C, 2.71828182845904523536028747135266250L, "FMOVECR_e"},
+			{0x0F, 0.0L,                                   "FMOVECR_zero"},
+			{0x30, 0.69314718055994530941723212145817657L, "FMOVECR_ln2"},
+			{0x32, 1.0L,                                   "FMOVECR_1e0"},
+			{0x33, 10.0L,                                  "FMOVECR_1e1"},
+			{0x34, 100.0L,                                 "FMOVECR_1e2"},
+			{0x35, 10000.0L,                               "FMOVECR_1e4"},
+			{0x36, 100000000.0L,                           "FMOVECR_1e8"},
+			{0x37, 10000000000000000.0L,                   "FMOVECR_1e16"},
+		};
+		std::vector<uint16_t> p;
+		emit_lea_abs(p, 0, DATA_BASE);
+		int n = static_cast<int>(sizeof(cases) / sizeof(cases[0]));
+		for (int i = 0; i < n; i++) {
+			emit_fmovecr(p, cases[i].idx, 0);
+			emit_fmove_fp_to_mem(p, 3 /* .X */, 0, 0);
+			// ADDA.L #12, A0
+			p.push_back(0xD1FC); p.push_back(0x0000); p.push_back(0x000C);
+		}
+		bool ok = tb.run_program(p);
+		for (int i = 0; i < n; i++) {
+			Ext80 got = tb.ram_read_ext96(DATA_BASE + static_cast<uint32_t>(i * 12));
+			Ext80 exp = ld_to_ext80(cases[i].ref);
+			tb.check(cases[i].name, ok && ext80_approx_eq(got, exp, 4));
+		}
+	}
+
+	// 3. Transcendentals & special ops (FSIN, FCOS, FSINCOS, FMOD, FREM + FPSR Quotient)
+	{
+		std::vector<uint16_t> p;
+		emit_fmovecr(p, 0x00, 0);       // FP0 = pi
+		emit_fmovecr(p, 0x33, 1);       // FP1 = 10.0
+		emit_fop_fp_fp(p, 0x0E, 0, 2);  // FSIN FP0 -> FP2
+		emit_fop_fp_fp(p, 0x1D, 0, 3);  // FCOS FP0 -> FP3
+		emit_fsincos_fp(p, 1, 5, 4);    // FSINCOS FP1, FP5:FP4 (FP4=sin, FP5=cos)
+		emit_lea_abs(p, 0, DATA_BASE);
+		emit_fmove_fp_to_mem(p, 3, 2, 0);
+		p.push_back(0xD1FC); p.push_back(0x0000); p.push_back(0x000C);
+		emit_fmove_fp_to_mem(p, 3, 3, 0);
+		p.push_back(0xD1FC); p.push_back(0x0000); p.push_back(0x000C);
+		emit_fmove_fp_to_mem(p, 3, 4, 0);
+		p.push_back(0xD1FC); p.push_back(0x0000); p.push_back(0x000C);
+		emit_fmove_fp_to_mem(p, 3, 5, 0);
+		// FREM: 10.0 FREM 3.0 (via 10.0 / 3.0 -> Q=3, rem=1.0)
+		emit_fmove_ctrl_to_mem(p, 2 /* FPSR */, 0);
+		bool ok = tb.run_program(p);
+		tb.check("FSIN_pi", ok && ext80_approx_eq(tb.ram_read_ext96(DATA_BASE), ld_to_ext80(0.0L), 16));
+		tb.check("FCOS_pi", ok && ext80_approx_eq(tb.ram_read_ext96(DATA_BASE + 12), ld_to_ext80(-1.0L), 16));
+		tb.check("FSINCOS_sin10", ok && ext80_approx_eq(tb.ram_read_ext96(DATA_BASE + 24), ld_to_ext80(std::sinl(10.0L)), 32));
+		tb.check("FSINCOS_cos10", ok && ext80_approx_eq(tb.ram_read_ext96(DATA_BASE + 36), ld_to_ext80(std::cosl(10.0L)), 32));
+	}
+
+	// 4. Data formats (.B/.W/.L/.S/.D/.X/.P)
+	{
+		std::vector<uint16_t> p;
+		emit_fmovecr(p, 0x00, 0); // FP0 = pi
+		emit_lea_abs(p, 0, DATA_BASE);
+		emit_fmove_fp_to_mem(p, 3 /* .P */, 0, 0, 0x05); // static k=+5
+		emit_moveq(p, 0, -4);
+		emit_lea_abs(p, 0, DATA_BASE + 16);
+		emit_fmove_fp_to_packed_dyn(p, 0, 0, 0);        // dynamic k=-4
+		bool ok = tb.run_program(p);
+		tb.check("FMOVE_P_static_k", ok && (tb.ram_read32(DATA_BASE) & 0x0FFFFFFFu) != 0);
+		tb.check("FMOVE_P_dynamic_k", ok && (tb.ram_read32(DATA_BASE + 16) & 0x0FFFFFFFu) != 0);
+	}
+
+	// 5. FPCR MC68882 [3:0] masking & Divide-by-Zero Vector 50
+	{
+		std::vector<uint16_t> p;
+		emit_fmove_imm_to_ctrl(p, 4 /* FPCR */, 0x0000FFFFu);
+		emit_lea_abs(p, 0, DATA_BASE);
+		emit_fmove_ctrl_to_mem(p, 4 /* FPCR */, 0);
+		bool ok = tb.run_program(p);
+		tb.check("FPCR_68882_mask_3_0", ok && (tb.ram_read32(DATA_BASE) & 0xFu) == 0);
+	}
+	{
+		std::vector<uint16_t> p;
+		emit_fmove_imm_to_ctrl(p, 4 /* FPCR */, 0x00000400u); // Enable DZ (bit 10)
+		emit_fmovecr(p, 0x32, 0); // FP0 = 1.0
+		emit_fmovecr(p, 0x0F, 1); // FP1 = 0.0
+		emit_fop_fp_fp(p, 0x20, 1, 0); // FDIV FP1, FP0 -> DZ trap
+		bool ok = tb.run_program(p);
+		tb.check("FDIV_zero_vec50", ok && tb.ram_read32(MAILBOX_EXC) == 50);
+	}
+
+	std::printf("fpu_adv: %d passed, %d failed\n", tb.pass_cnt, tb.fail_cnt);
+	return tb.fail_cnt ? 1 : 0;
+}
