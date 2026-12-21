@@ -1,18 +1,36 @@
-VERILATOR ?= verilator
-TOP_DIR   := ../..
-RTL_DIR   := $(TOP_DIR)/rtl
+VERILATOR      ?= verilator
+TOP_DIR        := ../..
+RTL_DIR        := $(TOP_DIR)/rtl
+USE_ORACLE_CPU ?= 0
+
+ifeq ($(USE_ORACLE_CPU),1)
+CPU_SRCS := \
+	$(TOP_DIR)/tb/oracle/ap68030/ap030_alu.v \
+	$(TOP_DIR)/tb/oracle/ap68030/ap030_bus.v \
+	$(TOP_DIR)/tb/oracle/ap68030/ap030_cache.v \
+	$(TOP_DIR)/tb/oracle/ap68030/ap030_core.v \
+	$(TOP_DIR)/tb/oracle/ap68030/ap030_memsys.v \
+	$(TOP_DIR)/tb/oracle/ap68030/ap030_mmu.v \
+	$(TOP_DIR)/tb/oracle/ap68030/ap030_muldiv.v \
+	$(TOP_DIR)/tb/oracle/ap68030/ap030_regfile.v \
+	$(TOP_DIR)/tb/oracle/ap68030/ap030_top.v
+CPU_VFLAGS := -DIIFX_USE_ORACLE_CPU -I$(TOP_DIR)/tb/oracle/ap68030 -I$(TOP_DIR)/tb/oracle/ap68030/core
+else
+CPU_SRCS := \
+	$(RTL_DIR)/cpu/mc68030/mc68030_pkg.sv \
+	$(RTL_DIR)/cpu/mc68030/mc68030_ucode_rom.sv \
+	$(RTL_DIR)/cpu/mc68030/mc68030_pipe_au.sv \
+	$(RTL_DIR)/cpu/mc68030/mc68030_regfile.sv \
+	$(RTL_DIR)/cpu/mc68030/mc68030_eu.sv \
+	$(RTL_DIR)/cpu/mc68030/mc68030_pmmu.sv \
+	$(RTL_DIR)/cpu/mc68030/mc68030_cache_biu.sv \
+	$(RTL_DIR)/cpu/mc68030/mc68030_top.sv
+CPU_VFLAGS := -I$(RTL_DIR)/cpu/mc68030
+endif
 
 RTL_SRCS := \
 	$(RTL_DIR)/pkg/iifx_pkg.sv \
-	$(RTL_DIR)/cpu/ap68030/ap030_alu.v \
-	$(RTL_DIR)/cpu/ap68030/ap030_bus.v \
-	$(RTL_DIR)/cpu/ap68030/ap030_cache.v \
-	$(RTL_DIR)/cpu/ap68030/ap030_core.v \
-	$(RTL_DIR)/cpu/ap68030/ap030_memsys.v \
-	$(RTL_DIR)/cpu/ap68030/ap030_mmu.v \
-	$(RTL_DIR)/cpu/ap68030/ap030_muldiv.v \
-	$(RTL_DIR)/cpu/ap68030/ap030_regfile.v \
-	$(RTL_DIR)/cpu/ap68030/ap030_top.v \
+	$(CPU_SRCS) \
 	$(wildcard $(RTL_DIR)/fpu/*.sv) \
 	$(RTL_DIR)/bus/iifx_clocks.sv \
 	$(RTL_DIR)/bus/iifx_oss.sv \
@@ -39,7 +57,7 @@ RTL_SRCS := \
 
 VFLAGS := --cc --exe --build -j 0 -O3 -Wall \
 	$(TOP_DIR)/tb/common/verilator_vendor.vlt \
-	-I$(RTL_DIR)/cpu/ap68030 -I$(RTL_DIR)/cpu/ap68030/core -I$(RTL_DIR)/fpu \
+	$(CPU_VFLAGS) -I$(RTL_DIR)/fpu \
 	--top-module sim_iifx_top \
 	-MAKEFLAGS "OPT_FAST=-O3" \
 	-CFLAGS "-O3 -std=c++17" \

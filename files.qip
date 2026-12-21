@@ -5,16 +5,15 @@ set_global_assignment -name SYSTEMVERILOG_FILE rtl/pkg/iifx_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE MacIIfx.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/iifx_machine.sv
 
-# MC68030 CPU + PMMU + I/D Caches (AP68030)
-set_global_assignment -name VERILOG_FILE       rtl/cpu/ap68030/ap030_alu.v
-set_global_assignment -name VERILOG_FILE       rtl/cpu/ap68030/ap030_bus.v
-set_global_assignment -name VERILOG_FILE       rtl/cpu/ap68030/ap030_cache.v
-set_global_assignment -name VERILOG_FILE       rtl/cpu/ap68030/ap030_core.v
-set_global_assignment -name VERILOG_FILE       rtl/cpu/ap68030/ap030_memsys.v
-set_global_assignment -name VERILOG_FILE       rtl/cpu/ap68030/ap030_mmu.v
-set_global_assignment -name VERILOG_FILE       rtl/cpu/ap68030/ap030_muldiv.v
-set_global_assignment -name VERILOG_FILE       rtl/cpu/ap68030/ap030_regfile.v
-set_global_assignment -name VERILOG_FILE       rtl/cpu/ap68030/ap030_top.v
+# MC68030 CPU + On-Die PMMU + I/D Caches
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/mc68030/mc68030_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/mc68030/mc68030_ucode_rom.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/mc68030/mc68030_pipe_au.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/mc68030/mc68030_regfile.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/mc68030/mc68030_eu.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/mc68030/mc68030_pmmu.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/mc68030/mc68030_cache_biu.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/mc68030/mc68030_top.sv
 
 # MC68882 FPU
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/fpu/mc68882_top.sv

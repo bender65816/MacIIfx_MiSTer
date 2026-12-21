@@ -2,22 +2,22 @@ ROOT := ../../..
 VERILATOR ?= verilator
 
 RTL_SRCS := \
-	$(ROOT)/rtl/cpu/ap68030/ap030_alu.v \
-	$(ROOT)/rtl/cpu/ap68030/ap030_bus.v \
-	$(ROOT)/rtl/cpu/ap68030/ap030_cache.v \
-	$(ROOT)/rtl/cpu/ap68030/ap030_core.v \
-	$(ROOT)/rtl/cpu/ap68030/ap030_memsys.v \
-	$(ROOT)/rtl/cpu/ap68030/ap030_mmu.v \
-	$(ROOT)/rtl/cpu/ap68030/ap030_muldiv.v \
-	$(ROOT)/rtl/cpu/ap68030/ap030_regfile.v \
-	$(ROOT)/rtl/cpu/ap68030/ap030_top.v \
+	$(ROOT)/tb/oracle/ap68030/ap030_alu.v \
+	$(ROOT)/tb/oracle/ap68030/ap030_bus.v \
+	$(ROOT)/tb/oracle/ap68030/ap030_cache.v \
+	$(ROOT)/tb/oracle/ap68030/ap030_core.v \
+	$(ROOT)/tb/oracle/ap68030/ap030_memsys.v \
+	$(ROOT)/tb/oracle/ap68030/ap030_mmu.v \
+	$(ROOT)/tb/oracle/ap68030/ap030_muldiv.v \
+	$(ROOT)/tb/oracle/ap68030/ap030_regfile.v \
+	$(ROOT)/tb/oracle/ap68030/ap030_top.v \
 	$(ROOT)/rtl/fpu/mc68882_top.sv \
 	tb_fpu_smoke.sv
 
 VFLAGS := -Wall --cc --exe --build -j 4 \
 	$(ROOT)/tb/common/verilator_vendor.vlt \
-	-I$(ROOT)/rtl/cpu/ap68030 \
-	-I$(ROOT)/rtl/cpu/ap68030/core \
+	-I$(ROOT)/tb/oracle/ap68030 \
+	-I$(ROOT)/tb/oracle/ap68030/core \
 	-I$(ROOT)/rtl/fpu \
 	--top-module tb_fpu_smoke \
 	-CFLAGS "-O2 -std=c++17 -Wall -Wextra"
