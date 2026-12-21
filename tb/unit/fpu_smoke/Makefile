@@ -44,7 +44,7 @@ endif
 
 all: obj_dir/Vtb_fpu_smoke
 
-obj_dir/Vtb_fpu_smoke: $(RTL_SRCS) tb_fpu_smoke.cpp $(ROOT)/rtl/fpu/mc68882_ext.svh
+obj_dir/Vtb_fpu_smoke: $(RTL_SRCS) $(wildcard $(ROOT)/rtl/cpu/mc68030/rom/*.memh) tb_fpu_smoke.cpp $(ROOT)/rtl/fpu/mc68882_ext.svh
 	$(VERILATOR) $(VFLAGS) $(RTL_SRCS) tb_fpu_smoke.cpp
 
 run: obj_dir/Vtb_fpu_smoke

@@ -46,7 +46,7 @@ all: build
 
 build: obj_dir/Vtb_cpu_fault_adv
 
-obj_dir/Vtb_cpu_fault_adv: $(RTL_SRCS) tb_cpu_fault_adv.cpp Makefile
+obj_dir/Vtb_cpu_fault_adv: $(RTL_SRCS) $(wildcard $(ROOT)/rtl/cpu/mc68030/rom/*.memh) tb_cpu_fault_adv.cpp Makefile
 	$(VERILATOR) $(VFLAGS) $(RTL_SRCS) tb_cpu_fault_adv.cpp
 
 run: obj_dir/Vtb_cpu_fault_adv

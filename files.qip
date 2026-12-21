@@ -6,6 +6,8 @@ set_global_assignment -name SYSTEMVERILOG_FILE MacIIfx.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/iifx_machine.sv
 
 # MC68030 CPU + On-Die PMMU + I/D Caches
+set_global_assignment -name SOURCE_FILE        rtl/cpu/mc68030/rom/mc68030_decode.memh
+set_global_assignment -name SOURCE_FILE        rtl/cpu/mc68030/rom/mc68030_ucode.memh
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/mc68030/mc68030_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/mc68030/mc68030_ucode_rom.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/mc68030/mc68030_pipe_au.sv

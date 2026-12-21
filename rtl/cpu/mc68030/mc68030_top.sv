@@ -144,6 +144,20 @@ module mc68030_top
 	logic        flt_ver_err_q;
 	logic        rte_mdr_ready_q, rte_wr_done_q, df_rerun_act_q;
 
+	// Registered clk_40 -> clk_80 (ph_negedge40) PMMU-translated BIU staging registers
+	logic        biu_ifetch_req_q, biu_ifetch_page_ok_q;
+	logic [31:0] biu_ifetch_la_q, biu_ifetch_pa_q;
+	logic  [2:0] biu_ifetch_fc_q;
+	logic        biu_ifetch_ci_q;
+
+	logic        biu_dmem_req_q;
+	mem_op_t     biu_dmem_op_q;
+	logic [31:0] biu_dmem_la_q, biu_dmem_pa_q, biu_dmem_wdata_q;
+	logic  [2:0] biu_dmem_fc_q;
+	op_size_t    biu_dmem_size_q;
+	logic        biu_dmem_ci_q, biu_dmem_mmu_ok_q, biu_rmc_hold_q, biu_dmem_seq_next_q;
+	logic        reset_pin_drive_q;
+
 `ifdef VERILATOR
 	// Differential lockstep retirement state (simulation-only)
 	logic        ret_prev_valid_q;
@@ -220,6 +234,24 @@ module mc68030_top
 		rte_mdr_ready_q   = 1'b0;
 		rte_wr_done_q     = 1'b0;
 		df_rerun_act_q    = 1'b0;
+		biu_ifetch_req_q     = 1'b0;
+		biu_ifetch_page_ok_q = 1'b0;
+		biu_ifetch_la_q      = 32'd0;
+		biu_ifetch_pa_q      = 32'd0;
+		biu_ifetch_fc_q      = 3'd0;
+		biu_ifetch_ci_q      = 1'b0;
+		biu_dmem_req_q    = 1'b0;
+		biu_dmem_op_q     = MEM_NOP;
+		biu_dmem_la_q     = 32'd0;
+		biu_dmem_pa_q     = 32'd0;
+		biu_dmem_wdata_q  = 32'd0;
+		biu_dmem_fc_q     = 3'd0;
+		biu_dmem_size_q   = SZ_LONG;
+		biu_dmem_ci_q     = 1'b0;
+		biu_dmem_mmu_ok_q = 1'b0;
+		biu_rmc_hold_q       = 1'b0;
+		biu_dmem_seq_next_q  = 1'b0;
+		reset_pin_drive_q    = 1'b0;
 `ifdef VERILATOR
 		ret_prev_valid_q  = 1'b0;
 		ret_prev_pc_q     = 32'd0;
@@ -275,26 +307,35 @@ module mc68030_top
 	// -----------------------------------------------------------------------
 	// MOVEM Mask Priority Tree (Zero-Loop Independent of EU op_a)
 	// -----------------------------------------------------------------------
-	wire        movem_predec_dir = (ir_q[5:3] == 3'b100);
+	wire        movem_predec_dir    = (ir_q[5:3] == 3'b100);
+	wire [15:0] movem_next_mask_w   = movem_mask_q & (movem_mask_q - 16'd1);
+	wire [15:0] b_movem_mask_src    = (biu_dmem_req_q && !movem_predec_dir) ? movem_next_mask_w : movem_mask_q;
 	logic [3:0] movem_lsb_idx;
 	logic [3:0] top_movem_reg_idx;
+	logic [3:0] b_movem_reg_idx;
 	wire        top_movem_mask_nz   = (movem_mask_q != 16'd0);
-	wire        top_movem_more_next = ((movem_mask_q & (movem_mask_q - 16'd1)) != 16'd0);
+	wire        top_movem_more_next = (movem_next_mask_w != 16'd0);
 
-	always_comb begin
+	function automatic logic [3:0] pri_lsb16(input logic [15:0] mask);
 		logic [6:0] m7;
 		logic [2:0] m3;
 		logic       lo8_nz, lo4_nz, lo2_nz, m2_0;
+		begin
+			lo8_nz = |mask[7:0];
+			m7     = lo8_nz ? mask[6:0] : mask[14:8];
+			lo4_nz = |m7[3:0];
+			m3     = lo4_nz ? m7[2:0] : m7[6:4];
+			lo2_nz = |m3[1:0];
+			m2_0   = lo2_nz ? m3[0] : m3[2];
+			if (&{1'b0, mask[15], mask[7]}) ;
+			pri_lsb16 = {~lo8_nz, ~lo4_nz, ~lo2_nz, ~m2_0};
+		end
+	endfunction
 
-		lo8_nz = |movem_mask_q[7:0];
-		m7     = lo8_nz ? movem_mask_q[6:0] : movem_mask_q[14:8];
-		lo4_nz = |m7[3:0];
-		m3     = lo4_nz ? m7[2:0] : m7[6:4];
-		lo2_nz = |m3[1:0];
-		m2_0   = lo2_nz ? m3[0] : m3[2];
-
-		movem_lsb_idx     = {~lo8_nz, ~lo4_nz, ~lo2_nz, ~m2_0};
+	always_comb begin
+		movem_lsb_idx     = pri_lsb16(movem_mask_q);
 		top_movem_reg_idx = movem_predec_dir ? (4'd15 - movem_lsb_idx) : movem_lsb_idx;
+		b_movem_reg_idx   = movem_predec_dir ? (4'd15 - movem_lsb_idx) : pri_lsb16(b_movem_mask_src);
 	end
 
 	// -----------------------------------------------------------------------
@@ -435,6 +476,7 @@ module mc68030_top
 		raw_sp  = 1'b0;
 		is_areg = 1'b0;
 		is_a7   = 1'b0;
+		if (&{1'b0, ir_v, cext_v}) ;
 
 		if (!sel[5]) begin
 			if (!is_dst && (sel == SEL_EA_PC)) begin
@@ -554,7 +596,7 @@ module mc68030_top
 				SEL_EXT_DN_14_12: b_rf_addr_dec = {2'b00, ctrl_ext_q[14:12]};
 				SEL_EXT_DN_2_0:   b_rf_addr_dec = {2'b00, ctrl_ext_q[2:0]};
 				SEL_EXT_DN_8_6:   b_rf_addr_dec = {2'b00, ctrl_ext_q[8:6]};
-				SEL_MOVEM_RN:     b_rf_addr_dec = {1'b0,  top_movem_reg_idx};
+				SEL_MOVEM_RN:     b_rf_addr_dec = {1'b0,  b_movem_reg_idx};
 				default:          b_use_rf      = 1'b0;
 			endcase
 		end
@@ -735,7 +777,7 @@ module mc68030_top
 				SEL_SR:         mem_wdata_no_fmt = {16'd0, sr_q};
 				SEL_CCR:        mem_wdata_no_fmt = {24'd0, 3'b000, sr_q[4:0]};
 				SEL_PMMU_DOUT:  mem_wdata_no_fmt = pmmu_dout_mux;
-				SEL_IR_QUICK:   mem_wdata_no_fmt = {16'd0, ir_q};
+				SEL_IR_QUICK:   mem_wdata_no_fmt = {ctrl_ext_q, ir_q};
 				SEL_FAULT_INFO: mem_wdata_no_fmt = exc_inst_addr_q;
 				default:        mem_wdata_no_fmt = 32'd0;
 			endcase
@@ -896,7 +938,6 @@ module mc68030_top
 	wire stop_stall     = stop_inst_act && !irq_pend_unmasked;
 
 	wire pmmu_walk_req_raw = dmem_active && !dmem_no_atc && lu_need_walk;
-	wire pmmu_walk_enter   = pmmu_walk_req_raw && !in_pmmu_walk;
 
 	// Ifetch ATC walk when no data op is active and pipe needs a fetch across an unmapped page
 	wire pipe_starved_for_fetch = ((!pipe_ir_valid && (upc_cur == UPC_IDLE_DISPATCH)) ||
@@ -944,7 +985,7 @@ module mc68030_top
 	// Fast pipe/redirect enable: AU_LOAD_PC_A / AU_ADVANCE_IR / AU_CONSUME_EXT* / AU_DISP16 / AU_PC_DISP16 / AU_BRIEF_IDX
 	// never co-occur with MEM_* or EU_MUL/DIV_START, so pipe shifts & odd-PC checks never wait on PMMU/BIU/EU!
 	wire pipe_fast_ok = ce && !reset && !halted_q && !ext_stall && !wpb_drain_stall &&
-	                    !reset_stall && !stop_stall && !irq_wait_wpb_stall && !sync_ext_fault;
+	                    !reset_stall && !stop_stall && !sync_ext_fault;
 
 	// Odd-PC Address Error on AU_LOAD_PC_A (computed directly from fast 5:1 pc_load_src)
 	wire next_pc_bit0    = pc_load_src[0];
@@ -961,7 +1002,8 @@ module mc68030_top
 	                       !eff_trace_pend && irq_pend_unmasked && wpb_empty;
 	wire bnd_ir_fault    = at_boundary_ready && !stall_seq && !odd_pc_fault && !late_fault_valid &&
 	                       !eff_trace_pend && !irq_pend_unmasked && !stopped_q &&
-	                       ((pipe_ir_valid && pipe_ir_fault) || (!dmem_active && ifetch_req && !lu_need_walk && lu_fault_berr));
+	                       ((pipe_ir_valid && pipe_ir_fault) ||
+	                        (!dmem_active && ifetch_req && (ifetch_la[31:2] == pipe_ir_pc[31:2]) && !lu_need_walk && lu_fault_berr));
 
 	wire bnd_can_dispatch= at_boundary_ready && !stall_seq && !odd_pc_fault && !late_fault_valid &&
 	                       !eff_trace_pend && !irq_pend_unmasked && !stopped_q && !bnd_ir_fault &&
@@ -1146,7 +1188,7 @@ module mc68030_top
 	// Split Portion-2 read merge helper for Format $B DF=1 rerun
 	function automatic logic [31:0] merge_rerun_read(
 		input logic [23:0] part1,
-		input logic [31:0] part2,
+		input logic [23:0] part2,
 		input logic  [1:0] ssw_siz
 	);
 		case (ssw_siz)
@@ -1189,6 +1231,11 @@ module mc68030_top
 		.walk_ret_depth   (seq_walk_ret_depth)
 	);
 
+	wire top_ifetch_suppress    = (uword.au_op == AU_LOAD_PC_A) || is_b1ff_restore;
+	wire biu_ifetch_still_valid = biu_ifetch_req_q && ifetch_req &&
+	                              (ifetch_la == biu_ifetch_la_q) &&
+	                              (ifetch_fc == biu_ifetch_fc_q);
+
 	mc68030_pipe_au u_pipe_au (
 		.clk                 (clk_40),
 		.ce                  (ce),
@@ -1197,10 +1244,10 @@ module mc68030_top
 		.ifetch_req          (ifetch_req),
 		.ifetch_la           (ifetch_la),
 		.ifetch_fc           (ifetch_fc),
-		.ifetch_ready        (ifetch_ready),
+		.ifetch_ready        (ifetch_ready && biu_ifetch_still_valid && !top_ifetch_suppress),
 		.ifetch_rdata        (ifetch_rdata),
-		.ifetch_berr         (ifetch_berr),
-		.ifetch_mmu_fault    (!dmem_active && !lu_need_walk && lu_fault_berr),
+		.ifetch_berr         (ifetch_berr  && biu_ifetch_still_valid && !top_ifetch_suppress),
+		.ifetch_mmu_fault    (!dmem_active && !biu_ifetch_still_valid && !top_ifetch_suppress && !lu_need_walk && lu_fault_berr),
 		.pipe_ir_valid       (pipe_ir_valid),
 		.pipe_ir             (pipe_ir),
 		.pipe_ir_pc          (pipe_ir_pc),
@@ -1221,7 +1268,7 @@ module mc68030_top
 		.au_index            (eff_au_index),
 		.au_scale            (eff_au_scale),
 		.au_disp             ({{16{pipe_ext16[15]}}, pipe_ext16}),
-		.ifetch_suppress     ((uword.au_op == AU_LOAD_PC_A) || is_b1ff_restore),
+		.ifetch_suppress     (1'b0),
 		.pc_load_en          (eff_pc_load_en),
 		.pc_load_val         (eff_pc_load_val),
 		.pipe_restore_en     (pipe_restore_en),
@@ -1325,7 +1372,7 @@ module mc68030_top
 		.pmmu_fc_arg         (eff_pmmu_fc_arg),
 		.pmmu_mask_arg       (ctrl_ext_q[7:5]),
 		.pmmu_ptest_level    ((uword.pmmu_op == PMMU_PLOAD_INIT && ctrl_ext_q[15:13] == 3'b001) ? 3'd0 : ctrl_ext_q[12:10]),
-		.pmmu_ptest_rw       (ctrl_ext_q[9]),
+		.pmmu_ptest_rw       ((uword.pmmu_op == PMMU_REG_WR) ? !ctrl_ext_q[8] : ctrl_ext_q[9]),
 		.pmmu_walk_berr      (dmem_berr),
 		.pmmu_dout_lo        (pmmu_dout_lo),
 		.pmmu_dout_hi        (pmmu_dout_hi),
@@ -1339,11 +1386,36 @@ module mc68030_top
 
 	wire [31:0] cacr_to_biu = cacr_q | {20'd0, cacr_clr_q[3:2], 6'd0, cacr_clr_q[1:0], 2'd0};
 
-	// Pure registered decode for back-to-back 3-BCLK MOVEM.L synchronous /STERM chaining
-	wire dmem_seq_next = !halted_q && !in_pmmu_walk && !df_rerun_active && !dmem_suppressed &&
-	                     (uword.au_op == AU_INC_MAR) && (uword.mem_op == MEM_RD_DATA) &&
-	                     (eff_size == SZ_LONG) && (uword.cond_sel == COND_MOVEM_MORE) &&
-	                     top_movem_more_next && (mar_out[1:0] == 2'b00) && (mar_out[7:2] != 6'h3F);
+	// Same-256B-page MOVEM read/write chaining & registered 3-BCLK synchronous /STERM chaining
+	wire       movem_more_after_next = ((movem_next_mask_w & (movem_next_mask_w - 16'd1)) != 16'd0);
+	wire       movem_rd_same_page    = (eff_size == SZ_WORD)
+	                                 ? ((!biu_dmem_la_q[0]) && (biu_dmem_la_q[7:1] != 7'h7F))
+	                                 : ((biu_dmem_la_q[1:0] == 2'b00) && (biu_dmem_la_q[7:2] != 6'h3F));
+	wire [7:0] movem_rd_inc          = (eff_size == SZ_WORD) ? 8'd2 : 8'd4;
+	wire       movem_chain_base      = biu_dmem_req_q && !halted_q && !in_pmmu_walk &&
+	                                   !df_rerun_active && !dmem_suppressed &&
+	                                   !late_fault_valid && !dmem_berr &&
+	                                   !abort_cur_uword && !any_walk_enter && !fault_inject_req &&
+	                                   (uword.au_op == AU_INC_MAR) &&
+	                                   (uword.cond_sel == COND_MOVEM_MORE) && top_movem_more_next &&
+	                                   movem_rd_same_page;
+	wire       movem_rd_chain_ok     = movem_chain_base && (uword.mem_op == MEM_RD_DATA);
+	wire       movem_wr_chain_ok     = movem_chain_base && (uword.mem_op == MEM_WR_DATA) && !movem_predec_dir;
+	wire       raw_seq_next_arm      = !halted_q && !in_pmmu_walk && !df_rerun_active && !dmem_suppressed &&
+	                                   (uword.au_op == AU_INC_MAR) && (uword.mem_op == MEM_RD_DATA) &&
+	                                   (eff_size == SZ_LONG) && (uword.cond_sel == COND_MOVEM_MORE) &&
+	                                   top_movem_more_next && (eff_dmem_la[1:0] == 2'b00) && (eff_dmem_la[7:2] != 6'h3F);
+	wire       dmem_seq_next         = biu_dmem_seq_next_q;
+
+	wire        raw_ifetch_ok     = !dmem_active && lu_hit && !lu_fault_berr;
+	wire        raw_ifetch_req    = ifetch_req && !top_ifetch_suppress && !dmem_active && raw_ifetch_ok &&
+	                                !eff_pc_load_en && !pipe_restore_en && !odd_pc_fault &&
+	                                (uword.pmmu_op == PMMU_NOP);
+
+	wire        raw_dmem_req      = dmem_active && !any_walk_enter && !abort_cur_uword;
+	wire [31:0] raw_dmem_pa       = dmem_no_atc ? eff_dmem_la : lu_pa;
+	wire        raw_dmem_ci       = dmem_no_atc ? 1'b1 : lu_ci;
+	wire        raw_dmem_mmu_ok   = dmem_no_atc ? 1'b1 : (lu_hit && !lu_fault_berr && !lu_fault_wp);
 
 	mc68030_cache_biu #(
 		.ENABLE_DCACHE (ENABLE_DCACHE)
@@ -1358,27 +1430,27 @@ module mc68030_top
 		.cdis_n            (cdis_n),
 		.snoop_we          (snoop_we),
 		.snoop_addr        (snoop_addr),
-		.ifetch_req        (ifetch_req && !dmem_active),
-		.ifetch_la         (ifetch_la),
-		.ifetch_pa         (lu_pa),
-		.ifetch_fc         (ifetch_fc),
-		.ifetch_ci         (lu_ci),
-		.ifetch_mmu_ok     (!dmem_active && lu_hit && !lu_fault_berr),
+		.ifetch_req        (biu_ifetch_still_valid),
+		.ifetch_la         (biu_ifetch_la_q),
+		.ifetch_pa         (biu_ifetch_pa_q),
+		.ifetch_fc         (biu_ifetch_fc_q),
+		.ifetch_ci         (biu_ifetch_ci_q),
+		.ifetch_mmu_ok     (biu_ifetch_still_valid),
 		.ifetch_ready      (ifetch_ready),
 		.ifetch_rdata      (ifetch_rdata),
 		.ifetch_berr       (ifetch_berr),
-		.dmem_req          (dmem_active && !any_walk_enter),
-		.dmem_op           (eff_mem_op),
-		.dmem_la           (eff_dmem_la),
-		.dmem_pa           (dmem_no_atc ? eff_dmem_la : lu_pa),
-		.dmem_fc           (dmem_fc_sel),
-		.dmem_size         (eff_dmem_size),
-		.dmem_ci           (dmem_no_atc ? 1'b1 : lu_ci),
-		.dmem_mmu_ok       (dmem_no_atc ? 1'b1 : (lu_hit && !lu_fault_berr && !lu_fault_wp)),
-		.dmem_wdata        (eff_dmem_wdata),
-		.rmc_hold          (dmem_active && dmem_is_rmw),
+		.dmem_req          (biu_dmem_req_q),
+		.dmem_op           (biu_dmem_op_q),
+		.dmem_la           (biu_dmem_la_q),
+		.dmem_pa           (biu_dmem_pa_q),
+		.dmem_fc           (biu_dmem_fc_q),
+		.dmem_size         (biu_dmem_size_q),
+		.dmem_ci           (biu_dmem_ci_q),
+		.dmem_mmu_ok       (biu_dmem_mmu_ok_q),
+		.dmem_wdata        (biu_dmem_wdata_q),
+		.rmc_hold          (biu_rmc_hold_q),
 		.cpu_halted        (halted_q),
-		.reset_pin_drive   (reset_inst_act),
+		.reset_pin_drive   (reset_pin_drive_q),
 		.ipend_assert      (irq_pend_unmasked),
 		.dmem_seq_next     (dmem_seq_next),
 		.dmem_ready        (dmem_ready),
@@ -1396,7 +1468,7 @@ module mc68030_top
 		.wpb_restore_state (72'd0),
 		.ipl_level         (ipl_level),
 		.nmi_pend          (nmi_pend),
-		.nmi_ack           ((eff_mem_op == MEM_IACK) && dmem_ready && (irq_lvl_q == 3'd7)),
+		.nmi_ack           ((biu_dmem_op_q == MEM_IACK) && dmem_ready && (irq_lvl_q == 3'd7)),
 		.a                 (a),
 		.fc                (fc),
 		.siz               (siz),
@@ -1485,6 +1557,24 @@ module mc68030_top
 			rte_mdr_ready_q   <= 1'b0;
 			rte_wr_done_q     <= 1'b0;
 			df_rerun_act_q    <= 1'b0;
+			biu_ifetch_req_q     <= 1'b0;
+			biu_ifetch_page_ok_q <= 1'b0;
+			biu_ifetch_la_q      <= 32'd0;
+			biu_ifetch_pa_q      <= 32'd0;
+			biu_ifetch_fc_q      <= 3'd0;
+			biu_ifetch_ci_q      <= 1'b0;
+			biu_dmem_req_q    <= 1'b0;
+			biu_dmem_op_q     <= MEM_NOP;
+			biu_dmem_la_q     <= 32'd0;
+			biu_dmem_pa_q     <= 32'd0;
+			biu_dmem_wdata_q  <= 32'd0;
+			biu_dmem_fc_q     <= 3'd0;
+			biu_dmem_size_q   <= SZ_LONG;
+			biu_dmem_ci_q     <= 1'b0;
+			biu_dmem_mmu_ok_q <= 1'b0;
+			biu_rmc_hold_q       <= 1'b0;
+			biu_dmem_seq_next_q  <= 1'b0;
+			reset_pin_drive_q    <= 1'b0;
 `ifdef VERILATOR
 			ret_prev_valid_q  <= 1'b0;
 			ret_prev_pc_q     <= 32'd0;
@@ -1495,11 +1585,91 @@ module mc68030_top
 			cacr_clr_q       <= 4'd0;
 			late_fault_ack_q <= 1'b0;
 
-			// RESET instruction 512-BCLK counter
+			// RESET instruction 512-BCLK counter & registered reset_n_oe driver
+			reset_pin_drive_q <= reset_inst_act && !halted_q;
 			if (reset_inst_act && !halted_q) begin
 				reset_cnt_q <= reset_cnt_q + 10'd1;
 			end else begin
 				reset_cnt_q <= 10'd0;
+			end
+
+			// Registered clk_40 -> clk_80 (ph_negedge40) BIU request staging with zero-bubble same-page advance
+			if ((uword.pmmu_op != PMMU_NOP) || in_pmmu_walk || any_walk_enter ||
+			    pipe_restore_en || odd_pc_fault || fault_inject_req) begin
+				biu_ifetch_req_q     <= 1'b0;
+				biu_ifetch_page_ok_q <= 1'b0;
+			end else if (eff_pc_load_en) begin
+				if (biu_ifetch_page_ok_q &&
+				    (eff_pc_load_val[31:8] == biu_ifetch_la_q[31:8]) &&
+				    (biu_ifetch_fc_q == {sr_q[13], 2'b10})) begin
+					biu_ifetch_req_q <= 1'b1;
+					biu_ifetch_la_q  <= {eff_pc_load_val[31:2], 2'b00};
+					biu_ifetch_pa_q  <= {biu_ifetch_pa_q[31:8], eff_pc_load_val[7:2], 2'b00};
+				end else begin
+					biu_ifetch_req_q <= 1'b0;
+				end
+			end else if (biu_ifetch_req_q) begin
+				if (!top_ifetch_suppress && biu_ifetch_still_valid && (ifetch_ready || ifetch_berr)) begin
+					if (!ifetch_berr && biu_ifetch_page_ok_q && (biu_ifetch_la_q[7:2] != 6'h3F)) begin
+						biu_ifetch_req_q <= 1'b1;
+						biu_ifetch_la_q  <= {biu_ifetch_la_q[31:8], biu_ifetch_la_q[7:2] + 6'd1, 2'b00};
+						biu_ifetch_pa_q  <= {biu_ifetch_pa_q[31:8], biu_ifetch_pa_q[7:2] + 6'd1, 2'b00};
+					end else begin
+						biu_ifetch_req_q <= 1'b0;
+					end
+				end else if ((ifetch_la != biu_ifetch_la_q) || (ifetch_fc != biu_ifetch_fc_q)) begin
+					if (ifetch_fc != biu_ifetch_fc_q) begin
+						biu_ifetch_page_ok_q <= 1'b0;
+					end
+					if (raw_ifetch_req) begin
+						biu_ifetch_req_q     <= 1'b1;
+						biu_ifetch_page_ok_q <= 1'b1;
+						biu_ifetch_la_q      <= ifetch_la;
+						biu_ifetch_pa_q      <= lu_pa;
+						biu_ifetch_fc_q      <= ifetch_fc;
+						biu_ifetch_ci_q      <= lu_ci;
+					end else begin
+						biu_ifetch_req_q <= 1'b0;
+					end
+				end
+			end else if (raw_ifetch_req) begin
+				biu_ifetch_req_q     <= 1'b1;
+				biu_ifetch_page_ok_q <= 1'b1;
+				biu_ifetch_la_q      <= ifetch_la;
+				biu_ifetch_pa_q      <= lu_pa;
+				biu_ifetch_fc_q      <= ifetch_fc;
+				biu_ifetch_ci_q      <= lu_ci;
+			end
+
+			if (abort_cur_uword || any_walk_enter || fault_inject_req) begin
+				biu_dmem_req_q      <= 1'b0;
+				biu_rmc_hold_q      <= 1'b0;
+				biu_dmem_seq_next_q <= 1'b0;
+			end else if (dmem_ready && !stall_seq) begin
+				if (movem_rd_chain_ok || movem_wr_chain_ok) begin
+					biu_dmem_req_q      <= 1'b1;
+					biu_dmem_la_q       <= {biu_dmem_la_q[31:8], biu_dmem_la_q[7:0] + movem_rd_inc};
+					biu_dmem_pa_q       <= {biu_dmem_pa_q[31:8], biu_dmem_pa_q[7:0] + movem_rd_inc};
+					biu_dmem_wdata_q    <= eff_dmem_wdata;
+					biu_dmem_seq_next_q <= movem_rd_chain_ok && (eff_size == SZ_LONG) &&
+					                       movem_more_after_next && (biu_dmem_la_q[7:2] != 6'h3E);
+				end else begin
+					biu_dmem_req_q      <= 1'b0;
+					biu_rmc_hold_q      <= 1'b0;
+					biu_dmem_seq_next_q <= 1'b0;
+				end
+			end else if (!biu_dmem_req_q && raw_dmem_req) begin
+				biu_dmem_req_q      <= 1'b1;
+				biu_dmem_op_q       <= eff_mem_op;
+				biu_dmem_la_q       <= eff_dmem_la;
+				biu_dmem_pa_q       <= raw_dmem_pa;
+				biu_dmem_fc_q       <= dmem_fc_sel;
+				biu_dmem_size_q     <= eff_dmem_size;
+				biu_dmem_ci_q       <= raw_dmem_ci;
+				biu_dmem_mmu_ok_q   <= raw_dmem_mmu_ok;
+				biu_dmem_wdata_q    <= eff_dmem_wdata;
+				biu_rmc_hold_q      <= dmem_is_rmw;
+				biu_dmem_seq_next_q <= raw_seq_next_arm;
 			end
 
 			// STOP wakeup
@@ -1594,7 +1764,7 @@ module mc68030_top
 					if (flt_ssw_q[6]) begin
 						if (flt_ssw_q[8]) begin
 							mdr_q <= flt_part_q[24]
-							       ? merge_rerun_read(flt_part_q[23:0], dmem_rdata, flt_ssw_q[5:4])
+							       ? merge_rerun_read(flt_part_q[23:0], dmem_rdata[23:0], flt_ssw_q[5:4])
 							       : dmem_rdata;
 						end
 						if (flt_kind_q == FLT_SYNC_RD)
@@ -1746,8 +1916,13 @@ module mc68030_top
 							trace_after_exc_q <= tr_t1_q;
 						end
 						16'h9100: begin
-							in_exc_q  <= 1'b0;
 							inst_pc_q <= mdr_q;
+						end
+						16'h9101: begin
+							{ctrl_ext_q, ir_q} <= mdr_q;
+							in_exc_q           <= 1'b0;
+							tr_t1_q            <= sr_q[15];
+							tr_t0_q            <= sr_q[14];
 						end
 						16'hA000, 16'hB000: begin
 							in_exc_q       <= 1'b1;
@@ -2018,7 +2193,8 @@ module mc68030_top
 	wire _unused_dbg_regs = &{1'b0, dbg_arch_regs};
 `endif
 
-	wire _unused_ok = &{1'b0, upc_cur, eu_movem_idx_unused, eu_movem_nz_unused,
+	wire _unused_ok = &{1'b0, upc_cur, dec_entry, eu_res_hi, cir_resp_q[13],
+		eu_movem_idx_unused, eu_movem_nz_unused,
 		a_is_areg, d_is_a7, pmmu_tc_enable,
 		fault_ssw_out[15:9], wpb_save_state, uword.priv_req};
 

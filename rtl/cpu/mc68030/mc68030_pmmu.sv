@@ -188,9 +188,9 @@ module mc68030_pmmu
 						default: cfg_err_comb = 1'b0;
 					endcase
 				end
-				// MC68030UM Section 9.7.5.1: valid writes to TC/SRP/CRP/TT0/TT1 flush ATC
+				// MC68030UM Section 9.7.5.1: valid writes to TC/SRP/CRP/TT0/TT1 flush ATC unless FD=1
 				flush_all_op = (pmmu_op == PMMU_PFLUSHA) ||
-				               ((pmmu_op == PMMU_REG_WR) && !cfg_err_comb && (pmmu_reg_sel <= 3'd4));
+				               ((pmmu_op == PMMU_REG_WR) && !cfg_err_comb && pmmu_ptest_rw && (pmmu_reg_sel <= 3'd4));
 			end
 
 			// 22-entry fully-associative CAM tag array + pseudo-LRU history

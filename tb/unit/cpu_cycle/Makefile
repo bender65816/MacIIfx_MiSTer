@@ -46,7 +46,7 @@ all: build
 
 build: obj_dir/Vtb_cpu_cycle
 
-obj_dir/Vtb_cpu_cycle: $(RTL_SRCS) tb_cpu_cycle.cpp Makefile
+obj_dir/Vtb_cpu_cycle: $(RTL_SRCS) $(wildcard $(ROOT)/rtl/cpu/mc68030/rom/*.memh) tb_cpu_cycle.cpp Makefile
 	$(VERILATOR) $(VFLAGS) $(RTL_SRCS) tb_cpu_cycle.cpp
 
 run: obj_dir/Vtb_cpu_cycle

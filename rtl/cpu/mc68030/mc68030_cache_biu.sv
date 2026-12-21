@@ -652,6 +652,7 @@ module mc68030_cache_biu
 	logic  [2:0] t_total;
 	logic  [3:0] t_have;
 	logic [31:0] t_ebuf;
+	logic [31:0] t_wdata_q;
 
 	// Cycle termination & burst registers
 	logic  [1:0] term_port;
@@ -798,30 +799,37 @@ module mc68030_cache_biu
 	wire wpb_p1_hazard = wpb_valid && (wpb_ci || (wpb_two && !wpb_stage) || (wpb_pa[31:2] == d_eff_pa[31:2]));
 	wire wpb_p2_hazard = wpb_valid && (wpb_ci || (wpb_two && !wpb_stage) || (wpb_pa[31:2] == du_pa[31:2]));
 
-	// Single shared write byte-lane crossbar & unified 32-bit wpb_wdata buffer (writes never enter while wpb_valid)
+	// Dedicated internal D-cache write lane crossbar & external pin write lane driver
 	wire [31:0] dc_wr_src_wdata  = (du_state == DU_WR_PART2) ? wpb_wdata    : dmem_wdata;
 	wire  [2:0] dc_wr_src_rem    = (du_state == DU_WR_PART2) ? du_total_cur : d_op_bytes;
 	wire  [1:0] dc_wr_src_off    = (du_state == DU_WR_PART2) ? 2'b00        : dmem_la[1:0];
 	wire  [2:0] dc_wr_src_n      = (du_state == DU_WR_PART2) ? du_n_cur     : d_p1_bytes;
-	wire [31:0] t_active_wdata   = wpb_wdata;
-	wire        use_biu_wr_lanes = t_valid && !t_rw;
-	wire [31:0] shared_wr_lanes  = table7_5_lanes(
-		use_biu_wr_lanes ? t_active_wdata : dc_wr_src_wdata,
-		use_biu_wr_lanes ? t_total        : dc_wr_src_rem,
-		use_biu_wr_lanes ? t_cur_off      : dc_wr_src_off
-	);
+	wire [31:0] t_active_wdata   = t_wdata_q;
+	wire [31:0] dc_wr_lanes      = table7_5_lanes(dc_wr_src_wdata, dc_wr_src_rem, dc_wr_src_off);
+	wire [31:0] biu_pin_wr_lanes = table7_5_lanes(t_active_wdata, t_total, t_cur_off);
+
+	wire        end_eff_retry;
+	wire        end_eff_err;
+	wire        end_part_done;
+	wire        s3_wpb_done    = (bst == BIU_S3_END) && !end_eff_retry && !end_eff_err && !term_avec &&
+	                             end_part_done && !t_op_reported && (biu_owner == OWN_WPB) && !(wpb_two && !wpb_stage);
+	wire        wpb_can_post   = !wpb_valid || s3_wpb_done;
+	wire        wpb_repost_now = ce && !late_fault_valid && (du_state == DU_IDLE) &&
+	                             dmem_req && (dmem_op != MEM_NOP) && !d_is_rmw_rel &&
+	                             (!d_need_mmu || dmem_mmu_ok) && !dburst_busy &&
+	                             d_is_postable_wr && s3_wpb_done;
 
 	always_comb begin
 		dc_cpu_wr_req  = 1'b0;
 		dc_cpu_wr_pa   = (du_state == DU_WR_PART2) ? du_pa[31:2] : d_eff_pa[31:2];
 		dc_cpu_wr_fc   = (du_state == DU_WR_PART2) ? du_fc       : d_eff_fc;
 		dc_cpu_wr_be   = portion_be(dc_wr_src_off, dc_wr_src_n);
-		dc_cpu_wr_data = shared_wr_lanes;
+		dc_cpu_wr_data = dc_wr_lanes;
 		dc_cpu_inv_req = 1'b0;
 
 		if (!reset && ph_negedge40 && ce && !late_fault_valid && !dburst_busy) begin
 			if ((du_state == DU_IDLE) && dmem_req && (dmem_op != MEM_NOP) && (!d_need_mmu || dmem_mmu_ok) &&
-			    d_is_wr && !wpb_valid) begin
+			    d_is_wr && (d_is_postable_wr ? wpb_can_post : !wpb_valid)) begin
 				if (d_is_pmmu_wr) begin
 					dc_cpu_inv_req = 1'b1;
 				end else if (dc_en && !d_eff_ci && (d_eff_fc != 3'd7)) begin
@@ -871,9 +879,9 @@ module mc68030_cache_biu
 		end
 	end
 
-	// External write data lane driver (shares single table7_5_lanes instance)
+	// External write data lane driver (driven strictly by Pin BIU registers)
 	wire [31:8] t_owner_la_hi = (biu_owner == OWN_WPB) ? wpb_la_hi : du_la_hi;
-	assign d_o        = shared_wr_lanes;
+	assign d_o        = biu_pin_wr_lanes;
 	assign rmc_n      = ~rmc_pin_q;
 	assign bus_oe     = ~tristate_q;
 	assign ipend_n    = ~ipend_q;
@@ -883,15 +891,15 @@ module mc68030_cache_biu
 	// -----------------------------------------------------------------------
 	// Pin BIU Cycle-End Evaluation Helpers (Evaluated in BIU_S3_END)
 	// -----------------------------------------------------------------------
-	wire        end_eff_retry = term_retry || (!berr_n && !halt_n);
-	wire        end_eff_err   = (term_err || !berr_n) && !end_eff_retry;
+	assign      end_eff_retry = term_retry || (!berr_n && !halt_n);
+	assign      end_eff_err   = (term_err || !berr_n) && !end_eff_retry;
 	wire [31:0] end_ebuf_next = t_rw ? merge_port_read(t_ebuf, term_port, t_cur_off, d_i) : t_ebuf;
 	wire  [3:0] end_have_next = t_rw ? (t_have | port_supplied_be(term_port, t_cur_off)) : t_have;
 	wire  [4:0] end_miss_cur  = first_missing_span(t_have);
 	wire  [2:0] end_want      = t_fill_only ? end_miss_cur[4:2] : t_rem;
 	wire  [2:0] end_mv        = port_moved_bytes(term_port, t_cur_off, end_want);
 	wire  [4:0] end_miss_next = first_missing_span(end_have_next);
-	wire        end_part_done = !t_fill_only && (t_rem == end_mv);
+	assign      end_part_done = !t_fill_only && (t_rem == end_mv);
 	wire        end_want_fill = end_part_done && !term_burst && t_rw && t_cache_fill &&
 	                            !t_nocache && !term_ciin && (end_have_next != 4'b1111);
 
@@ -1122,6 +1130,7 @@ module mc68030_cache_biu
 		t_total             = 3'd0;
 		t_have              = 4'd0;
 		t_ebuf              = 32'd0;
+		t_wdata_q           = 32'd0;
 
 		term_port           = PORT_32;
 		term_err            = 1'b0;
@@ -1306,8 +1315,10 @@ module mc68030_cache_biu
 			if (reset) begin
 				tristate_q <= 1'b1;
 			end
+		end
 
-			// MC68030UM Section 8.1.9 interrupt level & NMI falling-edge recognizer
+		// MC68030UM Section 8.1.9 interrupt level & NMI falling-edge recognizer (ph_posedge40 -> full 25ns clk_40 window)
+		if (ph_posedge40) begin
 			if (reset) begin
 				ipl_level <= 3'd0;
 				nmi_pend  <= 1'b0;
@@ -1456,7 +1467,7 @@ module mc68030_cache_biu
 							du_state          <= DU_WAIT_CE_CLR;
 						end else if ((!d_need_mmu || dmem_mmu_ok) && !dburst_busy) begin
 							if (d_is_postable_wr) begin
-								if (!wpb_valid) begin
+								if (wpb_can_post) begin
 									wpb_two            <= d_two_part;
 									wpb_stage          <= 1'b0;
 									wpb_la_hi          <= dmem_la[31:8];
@@ -1784,6 +1795,7 @@ module mc68030_cache_biu
 								t_total       <= launch_tot_b;
 								t_have        <= 4'd0;
 								t_ebuf        <= 32'd0;
+								t_wdata_q     <= wpb_wdata;
 
 								a       <= launch_pa;
 								fc      <= launch_fc;
@@ -2035,7 +2047,7 @@ module mc68030_cache_biu
 										wpb_pa        <= {pa_inc_out, 2'b00};
 										wpb_n_cur     <= wpb_n1;
 										wpb_total_cur <= wpb_n1;
-									end else begin
+									end else if (!(wpb_repost_now && !d_two_part)) begin
 										wpb_valid <= 1'b0;
 									end
 								end else if (biu_owner == OWN_DU) begin

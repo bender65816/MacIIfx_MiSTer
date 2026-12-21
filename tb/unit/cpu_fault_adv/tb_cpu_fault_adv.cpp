@@ -670,6 +670,54 @@ bool run_part2_pmmu_demand_paging(FaultHarness &h) {
 	cb.trap(0);                                    // Back to Supervisor
 	cb.assert_dn_eq_u32(0, 0xAAAA1111u, 0x1014u); // User read PA $24000 via CRP!
 
+	// 2e) PMOVE TT0/TT1 FD=1 ($0900/$0D00) preserves ATC vs FD=0 ($0800/$0C00) flushes ATC
+	cb.move_l_imm_absl(0x500F0107u, MMU_SCRATCH + 0x50u); // TT0 disabled (E=0)
+	cb.pmove_absl_to_reg(MMU_SCRATCH + 0x50u, 0x0900u);   // PMOVE.L ($..50), TT0, FD (FD=1: keep ATC!)
+	// Level-0 PTESTR #5, ($13000).L, #0 (no A-reg bit when lvl=0): ATC entry from 2c must still hit (M=1 -> $0200)!
+	cb.w16(0xF039u); cb.w16(0x8215u); cb.w32(0x00013000u);
+	cb.pmove_mmusr_to_absl(MMU_SCRATCH + 0x54u);
+	cb.w16(0x3039u); cb.w32(MMU_SCRATCH + 0x54u);
+	cb.w16(0x0280u); cb.w32(0xFFFFu);
+	cb.assert_dn_eq_u32(0, 0x00000200u, 0x1015u);
+	// Now PMOVE.L ($..50), TT0 with FD=0 ($0800) -> MUST flush ATC (Level-0 PTEST sees I=1 -> $0400)!
+	cb.pmove_absl_to_reg(MMU_SCRATCH + 0x50u, 0x0800u);
+	cb.w16(0xF039u); cb.w16(0x8215u); cb.w32(0x00013000u);
+	cb.pmove_mmusr_to_absl(MMU_SCRATCH + 0x58u);
+	cb.w16(0x3039u); cb.w32(MMU_SCRATCH + 0x58u);
+	cb.w16(0x0280u); cb.w32(0xFFFFu);
+	cb.assert_dn_eq_u32(0, 0x00000400u, 0x1016u);
+	// Read back TT0 ($0A00) -> verify masked value ($500F_0107)
+	cb.w16(0xF039u); cb.w16(0x0A00u); cb.w32(MMU_SCRATCH + 0x5Cu);
+	cb.assert_mem_eq_u32(MMU_SCRATCH + 0x5Cu, 0x500F0107u, 0, 0x1017u);
+
+	// 2f) 8-byte Long-Format (DT=3) root table with 256 KB early-termination & remapped LA->PA (stitched SIMM model)
+	// Build 64-entry x 8-byte root table at $0003_8000 (TC=$82C8_6600: PS=12, IS=8, TIA=6, TIB=6 -> sum=32, 256 KB TIA segments):
+	//   seg 0 ($0000_0000..$0003_FFFF) -> PA $0000_0000 (identity-maps all 256 KB physical RAM)
+	//   seg 1 ($0004_0000..$0007_FFFF) -> PA $0000_0000 (remapped: LA $0006_4000 -> PA $0002_4000 = $AAAA_1111!)
+	//   seg 0x3F ($00FC_0000..$00FF_FFFF) -> PA $00FC_0000 (DONE_MAILBOX $00FF_FFF0, CI=1)
+	for (uint32_t s = 0; s < 64u; s++) {
+		uint32_t ctrl = 0x7FFF0001u; // LU=0, LIMIT=$7FFF, DT=01 (early-termination page descriptor), U=0, M=0
+		uint32_t addr = (s << 18);
+		if (s == 1u)    addr = 0x00000FF0u; // non-zero page-offset bits [11:4] masked by PS=12 page_mask_24
+		if (s == 0x3Fu) ctrl = 0x7FFF0041u; // CI=1 for mailbox
+		h.wr32(0x00038000u + s * 8u + 0u, ctrl);
+		h.wr32(0x00038000u + s * 8u + 4u, addr);
+	}
+	cb.move_l_imm_absl(0x7FFF0003u, MMU_SCRATCH + 0x60u); // SRP hi: DT=3 (8-byte long descriptors!)
+	cb.move_l_imm_absl(0x00038000u, MMU_SCRATCH + 0x64u); // SRP lo: $0003_8000
+	cb.move_l_imm_absl(0x82C86600u, MMU_SCRATCH + 0x68u); // TC: E=1, SRE=1, PS=12, IS=8, TIA=6, TIB=6 (sum=32)
+	cb.pmove_absl_to_reg(MMU_SCRATCH + 0x60u, 0x4800u);   // PMOVE.D ($..60), SRP
+	cb.pmove_absl_to_reg(MMU_SCRATCH + 0x68u, 0x4000u);   // PMOVE.L ($..68), TC
+	// Read remapped LA $0006_4000 -> must translate to PA $0002_4000 ($AAAA_1111) and set U=1 at word 0 ($38008)!
+	cb.move_l_absl_dn(0x00064000u, 0);
+	cb.assert_dn_eq_u32(0, 0xAAAA1111u, 0x1018u);
+	// PTESTR #5, ($00064000).L, #7, A1 + PLOADW #5, ($00064000).L through long descriptor walk
+	cb.ptest_absl(true, 0x15u, 0x00064000u, 7, 1);
+	cb.w16(0x2009u); // MOVE.L A1, D0 -> descriptor physical address $0003_8008
+	cb.assert_dn_eq_u32(0, 0x00038008u, 0x1019u);
+	cb.w16(0xF039u); cb.w16(0x2015u); cb.w32(0x00064000u); // PLOADW #5, ($00064000).L -> sets U=1, M=1!
+	cb.assert_mem_eq_u32(0x00038008u, 0x7FFF0019u, 1, 0x101Au);
+
 	cb.finish_ok();
 	h.load_code(cb);
 	h.reset_cpu(CODE_BASE);

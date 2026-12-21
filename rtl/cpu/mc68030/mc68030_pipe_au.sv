@@ -114,9 +114,8 @@ module mc68030_pipe_au
 	wire ext_flt_comb = (consume_ext16_req && c_valid_q && flt_c_q) ||
 	                    (consume_ext32_req && ((c_valid_q && flt_c_q) || (b_valid_q && flt_b_q)));
 
-	// Prefetch request & outputs
-	wire room_for_fetch = !b_valid_q || (h_cnt_q == 2'd0) ||
-	                      (fetch_ptr_q[1] && (h_cnt_q == 2'd1));
+	// Prefetch request & outputs (3-stage D/C/B pipe: fetch only when Stage B & holding latch empty)
+	wire room_for_fetch = !b_valid_q && (h_cnt_q == 2'd0);
 
 	assign ifetch_fc  = {sr_s, 2'b10};
 	assign ifetch_la  = {fetch_ptr_q[31:2], 2'b00};
@@ -128,9 +127,9 @@ module mc68030_pipe_au
 
 	// Shared sequential PC increments (collapses pipe_restore_en +/-2 into existing +4 adders)
 	wire [31:0] rest_b_even     = {pipe_restore_b_addr[31:1], 1'b0};
-	wire [31:0] d_or_fetch_base = d_valid_q ? d_pc_q : fetch_ptr_q;
-	wire [31:0] c_plus_2        = (c_valid_q ? c_pc_q : d_pc_q) + 32'd2;
-	wire [31:0] base_plus_4     = (pipe_restore_en ? rest_b_even : d_or_fetch_base) +
+	wire [31:0] next_pc_comb    = c_valid_q ? c_pc_q : fetch_ptr_q;
+	wire [31:0] c_plus_2        = next_pc_comb + 32'd2;
+	wire [31:0] base_plus_4     = (pipe_restore_en ? rest_b_even : next_pc_comb) +
 	                              (pipe_restore_en ? 32'd2 : 32'd4);
 	wire [31:0] c_step4_rest_m2 = (pipe_restore_en ? rest_b_even : c_pc_q) +
 	                              (pipe_restore_en ? 32'hFFFF_FFFE : 32'd4);
@@ -151,8 +150,8 @@ module mc68030_pipe_au
 
 	assign pipe_stage_c      = c_valid_q ? c_word_q : 16'd0;
 	assign pipe_stage_b      = b_valid_q ? b_word_q : 16'd0;
-	assign pipe_stage_b_addr  = c_valid_q ? c_plus_2 : base_plus_4;
-	assign pipe_next_pc         = c_valid_q ? c_pc_q : (d_valid_q ? c_plus_2 : fetch_ptr_q);
+	assign pipe_stage_b_addr  = d_valid_q ? c_plus_2 : base_plus_4;
+	assign pipe_next_pc         = next_pc_comb;
 	assign pipe_stage_c_fault   = c_valid_q && flt_c_q;
 	assign pipe_stage_b_fault   = b_valid_q && flt_b_q;
 	assign pipe_ext_flt_latched = ext_flt_latched_q;

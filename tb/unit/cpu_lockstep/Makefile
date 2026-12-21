@@ -45,7 +45,7 @@ all: build
 
 build: obj_dir/Vtb_cpu_lockstep
 
-obj_dir/Vtb_cpu_lockstep: $(RTL_SRCS) tb_cpu_lockstep.cpp Makefile
+obj_dir/Vtb_cpu_lockstep: $(RTL_SRCS) $(wildcard $(ROOT)/rtl/cpu/mc68030/rom/*.memh) tb_cpu_lockstep.cpp Makefile
 	$(VERILATOR) $(VFLAGS) $(RTL_SRCS) tb_cpu_lockstep.cpp
 
 run: obj_dir/Vtb_cpu_lockstep

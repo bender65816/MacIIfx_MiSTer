@@ -29,7 +29,9 @@ set_false_path -to [get_keepers {*_meta*}]
 set_false_path -from [get_ports {SDRAM_DQ[*]}] -to *
 set_false_path -from * -to [get_ports {SDRAM_A[*] SDRAM_BA[*] SDRAM_DQ[*] SDRAM_DQML SDRAM_DQMH SDRAM_nCS SDRAM_nRAS SDRAM_nCAS SDRAM_nWE SDRAM_CKE}]
 
-# Tighten pll_hdmi setup target during Fitter placement/routing so 148.5 MHz ascal closes across all 4 corners
+# Tighten Fitter setup targets so 148.5 MHz ascal and 40/80 MHz core clocks cover -40C temperature inversion across all 4 corners
 if {[info exists ::TimeQuestInfo(nameofexecutable)] && $::TimeQuestInfo(nameofexecutable) eq "quartus_fit"} {
 	set_clock_uncertainty -add -setup 0.950 -from [get_clocks {pll_hdmi|pll_hdmi_inst|altera_pll_i|*[0].*|divclk}] -to [get_clocks {pll_hdmi|pll_hdmi_inst|altera_pll_i|*[0].*|divclk}]
+	set_clock_uncertainty -add -setup 0.350 -from [get_clocks {emu|pll|altera_pll_i|general[0].*|divclk}] -to [get_clocks {emu|pll|altera_pll_i|general[0].*|divclk}]
+	set_clock_uncertainty -add -setup 0.200 -from [get_clocks {emu|pll|altera_pll_i|general[0].*|divclk emu|pll|altera_pll_i|general[1].*|divclk}] -to [get_clocks {emu|pll|altera_pll_i|general[1].*|divclk}]
 }
