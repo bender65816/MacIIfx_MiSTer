@@ -490,12 +490,14 @@ void test_two_level_call_ret_and_rte_restore(Vtb_cpu_seq &dut) {
 void test_pmmu_walk_interrupt_and_retry(Vtb_cpu_seq &dut) {
 	reset_all(dut);
 	dut.ir_valid = 1;
-	// MOVE.L (A0),D0 ($2010): dispatches to ea_val_ind which immediately issues MEM_RD_DATA
+	// MOVE.L (A0),D0 ($2010): ea_val_ind loads MAR on step 0, then issues MEM_RD_DATA on step 1
 	dut.ir_in = 0x2010;
 	tick(dut);
 	dut.dispatch_next_ir = 1;
 	tick(dut);
 	dut.dispatch_next_ir = 0;
+	check(unpack_uword(dut.uword_raw).au_op == AU_LOAD_MAR_A, "pmmu walk: ea_val_ind loads MAR before MEM_RD_DATA");
+	tick(dut);
 
 	const uint16_t mem_inst_upc = dut.upc_cur;
 	auto uw_mem = unpack_uword(dut.uword_raw);

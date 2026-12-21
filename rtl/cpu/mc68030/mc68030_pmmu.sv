@@ -5,6 +5,7 @@
 //   - Hardware descriptor-index & limit checker assisting microcode table searches
 // Reference: MC68030UM/AD Section 9.
 
+(* altera_attribute = "-name OPTIMIZATION_TECHNIQUE BALANCED" *)
 module mc68030_pmmu
 	import mc68030_pkg::*;
 #(
@@ -33,6 +34,7 @@ module mc68030_pmmu
 	input  wire         [2:0] pmmu_reg_sel,
 	input  wire        [31:0] pmmu_din_lo,
 	input  wire        [31:0] pmmu_din_hi,
+	input  wire        [31:0] pmmu_walk_lo,
 	input  wire         [2:0] pmmu_fc_arg,
 	input  wire         [2:0] pmmu_mask_arg,
 	input  wire         [2:0] pmmu_ptest_level,
@@ -75,15 +77,15 @@ module mc68030_pmmu
 				return tt_e && addr_ok && fc_ok && rw_ok;
 			endfunction
 
-			// Extract w-bit index field from LA[31:8] with MSB at LA[bitpos]
+			// Extract w-bit index field from LA[31:8] using precomputed next_bitpos = bitpos - w
 			function automatic logic [14:0] extract_field(
 				input logic [23:0] la_hi,
-				input logic  [4:0] bitpos,
+				input logic  [4:0] next_bp,
 				input logic  [3:0] w
 			);
 				logic  [4:0] shift_r;
 				logic [14:0] mask;
-				shift_r = bitpos - {1'b0, w} - 5'd7;
+				shift_r = next_bp - 5'd7;
 				case (w)
 					4'd0:    mask = 15'h0000;
 					4'd1:    mask = 15'h0001;
@@ -197,7 +199,6 @@ module mc68030_pmmu
 			logic [2:0]             tag_fc_q  [0:ATC_ENTRIES-1];
 			logic [23:0]            tag_vpn_q [0:ATC_ENTRIES-1];
 			logic [ATC_ENTRIES-1:0] hist_q;
-			logic [4:0]             rr_ptr_q;
 
 			// 32x28b async-read MLAB payload RAM: {PA[31:8], B, CI, WP, M}
 			(* ramstyle = "MLAB, no_rw_check" *) logic [27:0] atc_payload [0:31];
@@ -224,7 +225,6 @@ module mc68030_pmmu
 			logic  [1:0] walk_fld_q;
 			logic        walk_fld_done_q;
 			logic        walk_indirect_q;
-			logic [23:0] walk_pa_q;
 			logic [29:0] walk_cur_desc_pa_q;
 			logic [29:0] walk_last_desc_pa_q;
 
@@ -395,27 +395,14 @@ module mc68030_pmmu
 				end
 			end
 
-			// Pseudo-LRU victim selection: single 22->5 priority encoder
-			logic [ATC_ENTRIES-1:0] ge_ptr_mask, cand_inv, cand_hi, cand_lo, cand_vec;
+			// Hardware-authentic fixed-priority pseudo-LRU H-bit victim selection (MC68030UM Section 9.4.3)
+			logic [ATC_ENTRIES-1:0] cand_vec;
 			logic [4:0]             victim_idx, atc_load_idx;
 			logic [ATC_ENTRIES-1:0] atc_load_onehot;
 			logic                   do_atc_load, do_pflush_sel;
 
 			always_comb begin
-				for (int k = 0; k < ATC_ENTRIES; k++)
-					ge_ptr_mask[k] = (5'(k) >= rr_ptr_q);
-				cand_inv = ~tag_valid_q;
-				cand_hi  = ~hist_q & ge_ptr_mask;
-				cand_lo  = ~hist_q;
-				if (|cand_inv)
-					cand_vec = cand_inv;
-				else if (|cand_hi)
-					cand_vec = cand_hi;
-				else if (|cand_lo)
-					cand_vec = cand_lo;
-				else
-					cand_vec = {{(ATC_ENTRIES-1){1'b0}}, 1'b1} << rr_ptr_q;
-
+				cand_vec   = (tag_valid_q != {ATC_ENTRIES{1'b1}}) ? ~tag_valid_q : ~hist_q;
 				victim_idx = 5'd0;
 				for (int k = ATC_ENTRIES - 1; k >= 0; k--) begin
 					if (cand_vec[k])
@@ -465,9 +452,9 @@ module mc68030_pmmu
 			end
 			wire fld_avail = !walk_fld_done_q && (cur_fld_w != 4'd0);
 
-			// Descriptor decode for PMMU_WALK_STEP
-			wire [31:0] desc_ctrl  = walk_long_desc_q ? pmmu_din_hi : pmmu_din_lo;
-			wire [31:0] desc_addr  = pmmu_din_lo;
+			// Descriptor decode for PMMU_WALK_STEP (isolated from ATC CAM / wr_tc_sum pmmu_din_lo port)
+			wire [31:0] desc_ctrl  = walk_long_desc_q ? pmmu_din_hi : pmmu_walk_lo;
+			wire [31:0] desc_addr  = pmmu_walk_lo;
 			wire  [1:0] d_dt       = desc_ctrl[1:0];
 			wire        d_wp       = desc_ctrl[2];
 			wire        d_u        = desc_ctrl[3];
@@ -487,7 +474,8 @@ module mc68030_pmmu
 			wire [23:0] ef_la_hi       = is_walk_init ? init_la_hi : walk_la_hi_q;
 			wire  [4:0] ef_bitpos      = is_walk_init ? init_bitpos : walk_bitpos_q;
 			wire  [3:0] ef_w           = is_walk_init ? tc_tia : cur_fld_w;
-			wire [14:0] ef_idx         = extract_field(ef_la_hi, ef_bitpos, ef_w);
+			wire  [4:0] ef_next_bitpos = ef_bitpos - {1'b0, ef_w};
+			wire [14:0] ef_idx         = extract_field(ef_la_hi, ef_next_bitpos, ef_w);
 
 			wire        lim_lu_in      = is_walk_init ? root_lu  : d_lu;
 			wire [14:0] lim_val_in     = is_walk_init ? root_lim : d_lim;
@@ -507,7 +495,6 @@ module mc68030_pmmu
 			                             ? {ef_la_hi & pa_off_mask_24, 6'd0}
 			                             : (tbl_is_long ? {14'd0, tbl_idx_in, 1'd0} : {15'd0, tbl_idx_in});
 			wire [29:0] walk_add_sum   = walk_add_a + walk_add_b;
-			wire [23:0] pa_sum_24      = walk_add_sum[29:6];
 			wire [29:0] next_tbl_pa_w  = walk_add_sum;
 
 			// Pre-decoded walk step update helpers to keep sequential muxes small
@@ -560,7 +547,6 @@ module mc68030_pmmu
 						cfg_err_q           <= 1'b0;
 						tag_valid_q         <= '0;
 						hist_q              <= '0;
-						rr_ptr_q            <= 5'd0;
 						wb_pend_valid_q     <= 1'b0;
 						walk_n_q            <= 3'd0;
 						walk_b_q            <= 1'b0;
@@ -581,11 +567,10 @@ module mc68030_pmmu
 						wb_pend_valid_q <= 1'b0;
 						cfg_err_q       <= 1'b0;
 
-						// Consolidated ATC valid / history / rr_ptr updates
+						// Consolidated ATC valid / history updates
 						if (flush_all_op) begin
 							tag_valid_q <= '0;
 							hist_q      <= '0;
-							rr_ptr_q    <= 5'd0;
 						end else if (do_pflush_sel) begin
 							tag_valid_q <= tag_valid_q & ~cam_match_vec;
 							hist_q      <= hist_q      & ~cam_match_vec;
@@ -594,15 +579,11 @@ module mc68030_pmmu
 								hist_q <= hist_after_set;
 							if (do_atc_load) begin
 								tag_valid_q[atc_load_idx] <= 1'b1;
-								tag_fc_q[atc_load_idx]    <= walk_fc_q;
-								tag_vpn_q[atc_load_idx]   <= walk_la_hi_q & page_mask_24;
 								wb_pend_valid_q           <= 1'b1;
 								wb_pend_idx_q             <= atc_load_idx;
-								wb_pend_data_q            <= {walk_pa_q,
+								wb_pend_data_q            <= {walk_cur_desc_pa_q[29:6],
 								                              (walk_b_q | walk_i_q | walk_s_q | pmmu_walk_berr),
 								                              walk_ci_q, walk_wp_q, walk_m_q};
-								if (!cam_hit)
-									rr_ptr_q <= (atc_load_idx == 5'(ATC_ENTRIES - 1)) ? 5'd0 : (atc_load_idx + 5'd1);
 							end
 						end
 
@@ -667,9 +648,9 @@ module mc68030_pmmu
 									walk_i_q     <= 1'b1;
 									walk_fault_q <= 1'b1;
 								end else begin
-									walk_pa_q    <= pa_sum_24;
-									walk_m_q     <= init_write && !init_ptest;
-									walk_fault_q <= 1'b0;
+									walk_cur_desc_pa_q <= next_tbl_pa_w;
+									walk_m_q           <= init_write && !init_ptest;
+									walk_fault_q       <= 1'b0;
 								end
 							end else if (tc_fcl) begin
 								// Function code lookup table first (no root limit check)
@@ -697,7 +678,7 @@ module mc68030_pmmu
 								walk_done_q        <= 1'b0;
 								walk_fault_q       <= 1'b0;
 								walk_fld_q         <= 2'd1;
-								walk_bitpos_q      <= init_bitpos - {1'b0, tc_tia};
+								walk_bitpos_q      <= ef_next_bitpos;
 								walk_fld_done_q    <= (tc_tib == 4'd0);
 							end
 						end else if (pmmu_op == PMMU_WALK_STEP) begin
@@ -732,11 +713,11 @@ module mc68030_pmmu
 									logic et_lim_err;
 									et_lim_err = walk_long_desc_q && !walk_indirect_q && fld_avail && lim_err;
 
-									walk_s_q     <= d_sv_next;
-									walk_wp_q    <= d_wp_next;
-									walk_ci_q    <= d_ci;
-									walk_pa_q    <= pa_sum_24;
-									walk_m_q     <= step_page_need_um ? (d_m | step_page_set_m) : d_m;
+									walk_s_q           <= d_sv_next;
+									walk_wp_q          <= d_wp_next;
+									walk_ci_q          <= d_ci;
+									walk_cur_desc_pa_q <= next_tbl_pa_w;
+									walk_m_q           <= step_page_need_um ? (d_m | step_page_set_m) : d_m;
 									walk_done_q  <= 1'b1;
 									walk_fault_q <= et_lim_err || d_sv_next;
 
@@ -771,7 +752,7 @@ module mc68030_pmmu
 										end else begin
 											walk_cur_desc_pa_q <= next_tbl_pa_w;
 											walk_long_desc_q   <= (d_dt == 2'b11);
-											walk_bitpos_q      <= walk_bitpos_q - {1'b0, cur_fld_w};
+											walk_bitpos_q      <= ef_next_bitpos;
 											walk_fld_q         <= walk_fld_q + 2'd1;
 											walk_fld_done_q    <= (walk_fld_q == 2'd3) || (next_fld_w == 4'd0);
 											walk_done_q        <= 1'b0;
@@ -780,6 +761,18 @@ module mc68030_pmmu
 									end
 								end
 							end
+						end
+					end
+				end
+			end
+
+			// Reset-free ATC CAM tag payload writes (minimal 1-gate clock enable per entry)
+			always @(posedge clk) begin
+				if (ce && !reset && do_atc_load) begin
+					for (int k = 0; k < ATC_ENTRIES; k++) begin
+						if (atc_load_onehot[k]) begin
+							tag_fc_q[k]  <= walk_fc_q;
+							tag_vpn_q[k] <= walk_la_hi_q & page_mask_24;
 						end
 					end
 				end
@@ -798,7 +791,6 @@ module mc68030_pmmu
 				cfg_err_q           = 1'b0;
 				tag_valid_q         = '0;
 				hist_q              = '0;
-				rr_ptr_q            = 5'd0;
 				wb_pend_valid_q     = 1'b0;
 				wb_pend_idx_q       = 5'd0;
 				wb_pend_data_q      = 28'd0;
@@ -819,7 +811,6 @@ module mc68030_pmmu
 				walk_fld_q          = 2'd0;
 				walk_fld_done_q     = 1'b0;
 				walk_indirect_q     = 1'b0;
-				walk_pa_q           = 24'd0;
 				walk_cur_desc_pa_q  = 30'd0;
 				walk_last_desc_pa_q = 30'd0;
 				walk_um_word_q      = 32'd0;
@@ -878,7 +869,7 @@ module mc68030_pmmu
 			end
 
 			wire _unused_ok = &{1'b0, clk, ce, reset, mmudis_n, lu_req, lu_rw, lu_rmw,
-				pmmu_op, pmmu_reg_sel, pmmu_din_lo, pmmu_din_hi, pmmu_fc_arg, pmmu_mask_arg,
+				pmmu_op, pmmu_reg_sel, pmmu_din_lo, pmmu_din_hi, pmmu_walk_lo, pmmu_fc_arg, pmmu_mask_arg,
 				pmmu_ptest_level, pmmu_ptest_rw, pmmu_walk_berr};
 
 		end

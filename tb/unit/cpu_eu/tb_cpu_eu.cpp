@@ -594,10 +594,19 @@ void test_bitfields(Vtb_cpu_eu* tb, std::mt19937& rng) {
 		check_eq("BFEXTS_res", tb->eu_res_lo, fld_s);
 		check_eq("BFEXTS_ccr", tb->eu_ccr_out, exp_ccr_rd);
 
-		// BFFFO
+		// BFFFO (3-step sequence: EU_BFEXTU extracts field & sets CC_BF, EU_BFFFO returns 6b lz, EU_ADD adds offset)
+		tb->eu_op = EU_BFEXTU; tb->eval();
+		uint32_t bfffo_fld = tb->eu_res_lo;
+		uint8_t  bfffo_ccr = tb->eu_ccr_out;
+		tb->eu_op_a = bfffo_fld;
 		tb->eu_op = EU_BFFFO; tb->eval();
+		check_eq("BFFFO_lz", tb->eu_res_lo, (uint32_t)lz);
+		tb->eu_op_a = tb->eu_res_lo;
+		tb->eu_op = EU_ADD; tb->eu_op_size = SZ_LONG; tb->eval();
 		check_eq("BFFFO_res", tb->eu_res_lo, op_b + (uint32_t)lz);
-		check_eq("BFFFO_ccr", tb->eu_ccr_out, exp_ccr_rd);
+		check_eq("BFFFO_ccr", bfffo_ccr, exp_ccr_rd);
+		tb->eu_op_size = is_reg ? SZ_LONG : SZ_BYTE;
+		tb->eu_op_a = op_a;
 
 		// BFCHG / BFCLR / BFSET / BFINS + EU_RES_HI verification
 		const struct { EuOp op; uint32_t mod_msb; uint8_t exp_ccr; const char* name; } mops[] = {

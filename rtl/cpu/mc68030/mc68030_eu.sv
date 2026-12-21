@@ -4,6 +4,7 @@
 //   - Iterative Radix-4 Booth Multiplier (28/44 BCLK) & Non-Restoring 64/32 Divider (0 DSPs)
 // Reference: M68000PM/AD Sections 3-6 and MC68030UM/AD Section 11.
 
+(* altera_attribute = "-name OPTIMIZATION_TECHNIQUE BALANCED" *)
 module mc68030_eu
 	import mc68030_pkg::*;
 (
@@ -20,6 +21,7 @@ module mc68030_eu
 	input  wire        [31:0] op_a,
 	input  wire        [31:0] op_b,
 	input  wire        [31:0] op_hi,
+	input  wire         [5:0] shift_cnt_in,
 	input  wire         [4:0] bf_offset,
 	input  wire         [4:0] bf_width,
 	input  wire               muldiv_signed,
@@ -40,7 +42,10 @@ module mc68030_eu
 	output logic              eu_div_zero,
 	output logic              eu_div_ovf,
 	output logic              eu_chk_trap,
-	output logic              ir_cc_true
+	output logic              ir_cc_true,
+	output logic        [3:0] raw_nzvc_out,
+	output wire         [7:0] div_quot8_out,
+	output wire               div_u16_ovf_out
 );
 
 	// -------------------------------------------------------------------------
@@ -66,14 +71,9 @@ module mc68030_eu
 		endcase
 	endfunction
 
-	function automatic logic [31:0] rev_sz(input logic [31:0] v, input op_size_t sz);
+	function automatic logic [31:0] rev32(input logic [31:0] v);
 		logic [31:0] r;
-		r = 32'd0;
-		case (sz)
-			SZ_BYTE: for (int i = 0; i < 8;  i++) r[i] = v[7 - i];
-			SZ_WORD: for (int i = 0; i < 16; i++) r[i] = v[15 - i];
-			default: for (int i = 0; i < 32; i++) r[i] = v[31 - i];
-		endcase
+		for (int i = 0; i < 32; i++) r[i] = v[31 - i];
 		return r;
 	endfunction
 
@@ -198,13 +198,30 @@ module mc68030_eu
 		return (x >= 6'd33) ? (x - 6'd33) : x;
 	endfunction
 
+	function automatic logic [4:0] roxl_amt_6b(input logic [5:0] x, input op_size_t sz);
+		logic [3:0] m9;
+		logic [4:0] m17;
+		begin
+			if (sz == SZ_BYTE) begin
+				m9 = mod9_6b(x);
+				return (m9 == 4'd0) ? 5'd0 : {1'b0, 4'd9 - m9};
+			end else if (sz == SZ_WORD) begin
+				m17 = mod17_6b(x);
+				return (m17 == 5'd0) ? 5'd0 : (5'd17 - m17);
+			end else begin
+				return ((x == 6'd0) || (x == 6'd33)) ? 5'd0 :
+				       ((x < 6'd33) ? 5'(6'd33 - x) : 5'(7'd66 - {1'b0, x}));
+			end
+		end
+	endfunction
+
 	// -------------------------------------------------------------------------
 	// Single Shared 3-Stage 4:1 Pruned Right Barrel Shifter (64->33b) + BF* + SWAP
 	// ASL/LSL bit-reverse onto the unified right-shift path, sharing low_mask for
 	// ASL overflow detection while keeping rotate/BF input fan-in minimal.
 	// -------------------------------------------------------------------------
 	logic  [5:0] sh_cnt, cnt_mod, cnt_x, bf_w, bf_end, mask_n;
-	logic  [4:0] bit_idx, bit_sel_idx;
+	logic  [4:0] bit_idx, rol_neg5;
 	logic  [1:0] sh_hi_sel, sh_lo_sel;
 	logic [31:0] sh_rev_a, sh_lin_src, sh_lo_bf, sh_lo_rot, sh_hi, sh_lo;
 	logic [63:0] sh_in;
@@ -216,14 +233,15 @@ module mc68030_eu
 	logic        is_bf_ext, is_bf_op, is_shift_left, is_roxl_roxr;
 	logic [31:0] sh_bf_res, sh_res, sh_lin_res, low_mask, bf_raw, bf_n_src;
 	logic [31:0] bf_ge_off, bf_lt_end5, bf_wmask_lo, bf_lo_mask;
-	logic [31:0] bit_mask, bit_sel_src;
+	logic [31:0] bit_mask;
 	logic  [7:0] bf_res_hi_byte;
 	logic  [5:0] bf_lz;
-	logic        sh_x, sh_v, sh_c, bf_n, bf_z, bf_is_reg, bit_sel_val, bit_tested;
-	logic [31:0] asl_diff;
+	logic        sh_x, sh_v, sh_c, bf_n, bf_z, bf_is_reg, bit_tested;
+	logic [31:0] asl_src_al, asl_diff;
 
 	always_comb begin
-		sh_cnt        = op_b[5:0];
+		sh_cnt        = shift_cnt_in;
+		rol_neg5      = 5'd0 - sh_cnt[4:0];
 		bf_w          = (bf_width == 5'd0) ? 6'd32 : {1'b0, bf_width};
 		bf_end        = {1'b0, bf_offset} + bf_w;
 		bf_is_reg     = (eff_sz == SZ_LONG) && (eu_op != EU_PMMU_FIELD);
@@ -235,7 +253,7 @@ module mc68030_eu
 
 		sh_a_msb      = msb_of(a_m[31], a_m[15], a_m[7], eff_sz);
 		sh_signfill   = (eu_op == EU_ASR) && sh_a_msb;
-		sh_rev_a      = rev_sz(a_m, eff_sz);
+		sh_rev_a      = rev32(a_m);
 		sh_lin_src    = is_shift_left ? sh_rev_a : (sh_signfill ? (a_m | ~szmask) : a_m);
 
 		case (eff_sz)
@@ -272,13 +290,13 @@ module mc68030_eu
 				sh_hi_sel = 2'd0;
 				sh_lo_sel = (eff_sz == SZ_LONG) ? 2'd0 : 2'd2;
 				sh_amt5   = (eu_op == EU_ROR) ? cnt_mod[4:0] :
-				            ((cnt_mod == 6'd0) ? 5'd0 : (nbits[4:0] - cnt_mod[4:0]));
+				            ((eff_sz == SZ_BYTE) ? {2'b00, rol_neg5[2:0]} :
+				             (eff_sz == SZ_WORD) ? {1'b0,  rol_neg5[3:0]} : rol_neg5);
 			end
 			EU_ROXL, EU_ROXR: begin
 				sh_hi_sel = 2'd2;
 				sh_lo_sel = (eff_sz == SZ_LONG) ? 2'd0 : 2'd2;
-				sh_amt5   = (eu_op == EU_ROXR) ? cnt_x[4:0] :
-				            ((cnt_x == 6'd0) ? 5'd0 : (nbits[4:0] + 5'd1 - cnt_x[4:0]));
+				sh_amt5   = (eu_op == EU_ROXR) ? cnt_x[4:0] : roxl_amt_6b(sh_cnt, eff_sz);
 			end
 			EU_BFINS: begin
 				sh_hi_sel = 2'd3;
@@ -337,7 +355,9 @@ module mc68030_eu
 			low_mask[i] = (6'(i) < mask_n);
 		end
 
-		asl_diff   = (sh_rev_a ^ {32{sh_a_msb}}) & low_mask;
+		asl_src_al = (eff_sz == SZ_BYTE) ? {24'd0, sh_rev_a[31:24]} :
+		             (eff_sz == SZ_WORD) ? {16'd0, sh_rev_a[31:16]} : sh_rev_a;
+		asl_diff   = (asl_src_al ^ {32{sh_a_msb}}) & low_mask;
 		sh_lin_res = (sh_cnt >= 6'd32) ? {32{sh_signfill}} : sh_out[32:1];
 
 		sh_res = (eu_op == EU_SWAP) ? sh_out[31:0] : (sh_out[31:0] & szmask);
@@ -347,8 +367,18 @@ module mc68030_eu
 
 		case (eu_op)
 			EU_ASL, EU_LSL, EU_ASR, EU_LSR: begin
-				sh_res = (is_shift_left ? rev_sz(sh_lin_res, eff_sz) : sh_lin_res) & szmask;
-				sh_c   = (sh_cnt >= 6'd32) ? ((sh_cnt == 6'd32) ? sh_lin_src[31] : sh_signfill) : sh_out[0];
+				sh_res = (is_shift_left ? rev32(sh_lin_res) : sh_lin_res) & szmask;
+				if (is_shift_left) begin
+					if (sh_cnt > nbits)
+						sh_c = 1'b0;
+					else if (sh_cnt == 6'd32)
+						sh_c = sh_rev_a[31];
+					else
+						sh_c = (eff_sz == SZ_BYTE) ? sh_out[24] :
+						       (eff_sz == SZ_WORD) ? sh_out[16] : sh_out[0];
+				end else begin
+					sh_c = (sh_cnt >= 6'd32) ? ((sh_cnt == 6'd32) ? sh_lin_src[31] : sh_signfill) : sh_out[0];
+				end
 				sh_x   = (sh_cnt == 6'd0) ? ccr_x : sh_c;
 				if (eu_op == EU_ASL) begin
 					if (sh_cnt == 6'd0)
@@ -388,7 +418,9 @@ module mc68030_eu
 			                      (bf_is_reg && bf_wmask_lo[31 - i]);
 		end
 
-		if (eu_op == EU_MASK_CLR_BIT) begin
+		if (is_bf_op && (eu_op != EU_BFINS)) begin
+			bit_idx = ~bf_offset;
+		end else if (eu_op == EU_MASK_CLR_BIT) begin
 			bit_idx = {1'b0, movem_lsb_idx};
 		end else if (eu_op == EU_TAS) begin
 			bit_idx = 5'd7;
@@ -401,16 +433,33 @@ module mc68030_eu
 		end
 		bit_mask = 32'd1 << bit_idx;
 
-		// Shared 32:1 bit selector for both BF* N-flag and single-bit Z-flag
-		bf_n_src    = (eu_op == EU_BFINS) ? op_b : sh_out[31:0];
-		bit_sel_idx = is_bf_op ? (bf_width - 5'd1) : bit_idx;
-		bit_sel_src = is_bf_op ? bf_n_src : op_a;
-		bit_sel_val = bit_sel_src[bit_sel_idx];
+		// Read BF* N-flag directly from unshifted op_a[~bf_offset] (or op_b[bf_width-1] on BFINS),
+		// sharing the single op_a[bit_idx] mux while completely bypassing the 64-bit barrel shifter.
+		bf_n_src   = (eu_op == EU_BFINS) ? op_b : sh_out[31:0];
+		bf_raw     = bf_n_src & low_mask;
+		bit_tested = op_a[bit_idx];
+		bf_n       = (eu_op == EU_BFINS) ? op_b[bf_width - 5'd1] : bit_tested;
+		bf_z       = (bf_raw == 32'd0);
 
-		bf_raw      = bf_n_src & low_mask;
-		bf_n        = bit_sel_val;
-		bit_tested  = bit_sel_val;
-		bf_z        = (bf_raw == 32'd0);
+		// Balanced 32-bit CLZ tree on extracted bitfield op_a (2-step EU_BFEXTU -> EU_BFFFO)
+		begin
+			logic [14:0] f15;
+			logic  [6:0] f7;
+			logic  [2:0] f3;
+			logic        hi16, hi8, hi4, hi2, f2_1;
+			logic  [4:0] clz5;
+
+			hi16  = |op_a[31:16];
+			f15   = hi16 ? op_a[31:17] : op_a[15:1];
+			hi8   = |f15[14:7];
+			f7    = hi8  ? f15[14:8] : f15[6:0];
+			hi4   = |f7[6:3];
+			f3    = hi4  ? f7[6:4]   : f7[2:0];
+			hi2   = |f3[2:1];
+			f2_1  = hi2  ? f3[2]     : f3[0];
+			clz5  = {~hi16, ~hi8, ~hi4, ~hi2, ~f2_1};
+			bf_lz = (op_a == 32'd0) ? bf_w : (bf_w + {1'b0, clz5} - 6'd32);
+		end
 
 		if (is_bf_ext) begin
 			if (eu_op == EU_PMMU_FIELD && (bf_width == 5'd0))
@@ -419,27 +468,10 @@ module mc68030_eu
 				sh_bf_res = bf_raw | ~low_mask;
 			else
 				sh_bf_res = bf_raw;
+		end else if (eu_op == EU_BFFFO) begin
+			sh_bf_res = {26'd0, bf_lz};
 		end else begin
 			sh_bf_res = sh_res;
-		end
-
-		// Latch-free balanced 32-bit CLZ tree on right-aligned bf_raw for BFFFO
-		begin
-			logic [14:0] f15;
-			logic  [6:0] f7;
-			logic  [2:0] f3;
-			logic        hi16, hi8, hi4, hi2, f2_1;
-			logic  [4:0] clz5;
-			hi16  = |bf_raw[31:16];
-			f15   = hi16 ? bf_raw[31:17] : bf_raw[15:1];
-			hi8   = |f15[14:7];
-			f7    = hi8  ? f15[14:8] : f15[6:0];
-			hi4   = |f7[6:3];
-			f3    = hi4  ? f7[6:4]   : f7[2:0];
-			hi2   = |f3[2:1];
-			f2_1  = hi2  ? f3[2]     : f3[0];
-			clz5  = {~hi16, ~hi8, ~hi4, ~hi2, ~f2_1};
-			bf_lz = (bf_raw == 32'd0) ? bf_w : (bf_w + {1'b0, clz5} - 6'd32);
 		end
 
 		case (eu_op)
@@ -481,7 +513,6 @@ module mc68030_eu
 			EU_CHK2_LO, EU_CHK2_HI: begin add_sz = SZ_LONG; add_lhs_sel = 3'd3; add_rhs_sel = 2'd2; add_is_sub = 1'b1; end
 			EU_PACK:                begin add_sz = SZ_LONG; add_lhs_sel = 3'd0; add_rhs_sel = 2'd3; end
 			EU_UNPK:                begin add_sz = SZ_LONG; add_lhs_sel = 3'd4; add_rhs_sel = 2'd3; end
-			EU_BFFFO:               begin add_sz = SZ_LONG; add_lhs_sel = 3'd5; add_rhs_sel = 2'd3; end
 			default: ;
 		endcase
 
@@ -496,7 +527,6 @@ module mc68030_eu
 			3'd2:    add_lhs = 32'd0;
 			3'd3:    add_lhs = b_sx;
 			3'd4:    add_lhs = {20'd0, op_a[7:4], 4'd0, op_a[3:0]};
-			3'd5:    add_lhs = {26'd0, bf_lz};
 			default: add_lhs = (add_sz == SZ_LONG) ? op_a : a_m;
 		endcase
 
@@ -734,7 +764,7 @@ module mc68030_eu
 	logic  [5:0] md_cnt;
 	logic        md_signed_q, md_64_q, md_word_q, md_is_mul_q;
 	logic        md_neg_q, md_neg_r;
-	logic        md_ovf_q, md_div_zero_q;
+	logic        md_ovf_q, md_div_zero_q, md_u16_ovf_q;
 
 	logic        div_is_zero, div_neg_d, div_neg_b;
 	logic [63:0] div_dvd64;
@@ -887,6 +917,7 @@ module mc68030_eu
 		md_neg_r           = 1'b0;
 		md_ovf_q           = 1'b0;
 		md_div_zero_q      = 1'b0;
+		md_u16_ovf_q       = 1'b0;
 	end
 
 	logic        acc_hi_we, acc_lo_we, mcand_we;
@@ -968,6 +999,7 @@ module mc68030_eu
 			md_neg_r           <= 1'b0;
 			md_ovf_q           <= 1'b0;
 			md_div_zero_q      <= 1'b0;
+			md_u16_ovf_q       <= 1'b0;
 		end else if (ce) begin
 			if (eu_op == EU_CHK2_LO) begin
 				chk2_lo_eq_q       <= add_z;
@@ -1055,8 +1087,9 @@ module mc68030_eu
 				end
 
 				MD_DIV_FIN0: begin
-					md_ovf_q <= div_fin_ovf;
-					md_state <= MD_DIV_FIN1;
+					md_ovf_q     <= div_fin_ovf;
+					md_u16_ovf_q <= (md_acc_lo[31:16] != 16'd0);
+					md_state     <= MD_DIV_FIN1;
 				end
 
 				MD_DIV_FIN1: begin
@@ -1081,8 +1114,9 @@ module mc68030_eu
 	// -------------------------------------------------------------------------
 	// Compact 4:1 Result Multiplexer & CCR Output Generation
 	// -------------------------------------------------------------------------
-	logic [31:0] ext_res, byte_misc_res, md_misc_res;
-	logic  [1:0] misc_sel, res_sel;
+	logic [31:0] ext_res, byte_misc_res, md_misc_res, non_add_res;
+	logic  [1:0] misc_sel, non_add_sel;
+	logic        is_add_sub_res;
 	logic        ext_sign, is_bf_mod;
 	logic        logic_n, logic_z;
 	logic        mul_n, mul_z, mul_v;
@@ -1117,27 +1151,30 @@ module mc68030_eu
 			default: md_misc_res = md_acc_lo[31:0];
 		endcase
 
-		res_sel = 2'd0;
+		is_add_sub_res = (eu_op == EU_ADD) || (eu_op == EU_ADDX) ||
+		                 (eu_op == EU_SUB) || (eu_op == EU_SUB_REV) || (eu_op == EU_SUBX) ||
+		                 (eu_op == EU_NEG) || (eu_op == EU_NEGX);
+
+		non_add_sel = 2'd0;
 		case (eu_op)
-			EU_ADD, EU_ADDX, EU_SUB, EU_SUB_REV, EU_SUBX, EU_NEG, EU_NEGX, EU_BFFFO:
-				res_sel = 2'd1;
 			EU_ASL, EU_ASR, EU_LSL, EU_LSR, EU_ROL, EU_ROR, EU_ROXL, EU_ROXR,
-			EU_SWAP, EU_BFEXTU, EU_BFEXTS, EU_PMMU_FIELD:
-				res_sel = 2'd2;
+			EU_SWAP, EU_BFEXTU, EU_BFEXTS, EU_BFFFO, EU_PMMU_FIELD:
+				non_add_sel = 2'd1;
 			EU_EXT_W, EU_EXT_L, EU_EXTB_L,
 			EU_ABCD, EU_SBCD, EU_NBCD, EU_PACK, EU_UNPK,
 			EU_MUL_START, EU_MUL_DONE, EU_DIV_START, EU_DIV_DONE, EU_RES_HI:
-				res_sel = 2'd3;
+				non_add_sel = 2'd2;
 			default:
-				res_sel = 2'd0;
+				non_add_sel = 2'd0;
 		endcase
 
-		case (res_sel)
-			2'd1:    res_lo = add_res;
-			2'd2:    res_lo = sh_bf_res;
-			2'd3:    res_lo = md_misc_res;
-			default: res_lo = logic_res;
+		case (non_add_sel)
+			2'd1:    non_add_res = sh_bf_res;
+			2'd2:    non_add_res = md_misc_res;
+			default: non_add_res = logic_res;
 		endcase
+
+		res_lo = is_add_sub_res ? add_res : non_add_res;
 
 		is_bf_mod = (eu_op == EU_BFCHG) || (eu_op == EU_BFCLR) ||
 		            (eu_op == EU_BFSET) || (eu_op == EU_BFINS);
@@ -1189,7 +1226,14 @@ module mc68030_eu
 			CC_CHK2:  ccr_out = {ccr_x, chk2_n, chk2_z, chk2_v, chk2_c};
 			default:  ccr_out = ccr_in;
 		endcase
+
+		raw_nzvc_out = ((eu_op == EU_ADD) || (eu_op == EU_SUB) || (eu_op == EU_CMP))
+		             ? {add_res_msb, add_z, add_v, add_c}
+		             : {logic_n, logic_z, 1'b0, 1'b0};
 	end
+
+	assign div_quot8_out   = md_acc_lo[7:0];
+	assign div_u16_ovf_out = md_u16_ovf_q;
 
 	wire _unused_ok = &{1'b0, add_sum33[32], bcd_raw10[8:0], bcd_cor10[8],
 		md_step_sum[34:32], cnt_mod[5], cnt_x[5], nbits[5]};

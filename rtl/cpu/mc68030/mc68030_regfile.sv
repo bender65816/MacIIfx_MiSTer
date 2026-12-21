@@ -4,6 +4,7 @@
 // Uses 1-cycle deferred MLAB writes with combinational bypass to avoid Cyclone V
 // async-read MLAB read-during-write hazards.
 
+(* altera_attribute = "-name OPTIMIZATION_TECHNIQUE BALANCED" *)
 module mc68030_regfile
 	import mc68030_pkg::*;
 (
@@ -33,6 +34,12 @@ module mc68030_regfile
 	input  wire               d_is_areg,
 	input  wire        [31:0] d_wdata,
 
+	// Fast registered D0..D7[5:0] shift-count & PMMU FC[2:0] read ports
+	input  wire         [2:0] sh_dn_idx,
+	output wire         [5:0] sh_dn_lo6,
+	input  wire         [2:0] fc_dn_idx,
+	output wire         [2:0] fc_dn_lo3,
+
 	// Simulation-only architectural snapshot {MSP, ISP, USP, A6..A0, D7..D0}
 	output logic [18*32-1:0]  dbg_arch_regs
 );
@@ -42,19 +49,31 @@ module mc68030_regfile
 	(* ramstyle = "MLAB, no_rw_check" *) logic  [7:0] bank_a_b1 [0:31];
 	(* ramstyle = "MLAB, no_rw_check" *) logic [15:0] bank_a_hi [0:31];
 
-	(* ramstyle = "MLAB, no_rw_check" *) logic  [7:0] bank_b_b0 [0:31];
-	(* ramstyle = "MLAB, no_rw_check" *) logic  [7:0] bank_b_b1 [0:31];
-	(* ramstyle = "MLAB, no_rw_check" *) logic [15:0] bank_b_hi [0:31];
+	(* ramstyle = "MLAB, no_rw_check" *) logic  [7:0] bank_b_b0  [0:31];
+	(* ramstyle = "MLAB, no_rw_check" *) logic  [7:0] bank_b_b1  [0:31];
+	(* ramstyle = "MLAB, no_rw_check" *) logic [15:0] bank_b_hi  [0:31];
+	(* ramstyle = "MLAB, no_rw_check" *) logic  [5:0] bank_dn_lo6[0:7];
 
 	// 1-cycle deferred write buffer for MLAB read-during-write hazard bypass.
 	logic  [2:0] wb_pend_be;
 	logic  [4:0] wb_pend_idx;
 	logic [31:0] wb_pend_data;
+	logic  [2:0] fc_dn_lo3_q [0:7];
+`ifdef VERILATOR
+	logic [31:0] valid_b0_q, valid_b1_q, valid_hi_q;
+`endif
 
 	initial begin
 		wb_pend_be   = 3'b000;
 		wb_pend_idx  = 5'd0;
 		wb_pend_data = 32'd0;
+		for (int i = 0; i < 8; i++)
+			fc_dn_lo3_q[i] = 3'd0;
+`ifdef VERILATOR
+		valid_b0_q   = 32'd0;
+		valid_b1_q   = 32'd0;
+		valid_hi_q   = 32'd0;
+`endif
 `ifndef SYNTHESIS
 `ifndef ALTERA_RESERVED_QIS
 		for (int i = 0; i < 32; i++) begin
@@ -64,6 +83,9 @@ module mc68030_regfile
 			bank_b_b0[i] = 8'd0;
 			bank_b_b1[i] = 8'd0;
 			bank_b_hi[i] = 16'd0;
+		end
+		for (int i = 0; i < 8; i++) begin
+			bank_dn_lo6[i] = 6'd0;
 		end
 `endif
 `endif
@@ -108,6 +130,15 @@ module mc68030_regfile
 		end
 
 		// Async MLAB reads with combinational bypass from the 1-cycle deferred write buffer.
+`ifdef VERILATOR
+		a_rdata[7:0]   = (wb_pend_be[0] && (a_idx == wb_pend_idx)) ? wb_pend_data[7:0]   : (valid_b0_q[a_idx] ? bank_a_b0[a_idx] : 8'd0);
+		a_rdata[15:8]  = (wb_pend_be[1] && (a_idx == wb_pend_idx)) ? wb_pend_data[15:8]  : (valid_b1_q[a_idx] ? bank_a_b1[a_idx] : 8'd0);
+		a_rdata[31:16] = (wb_pend_be[2] && (a_idx == wb_pend_idx)) ? wb_pend_data[31:16] : (valid_hi_q[a_idx] ? bank_a_hi[a_idx] : 16'd0);
+
+		b_rdata[7:0]   = (wb_pend_be[0] && (b_idx == wb_pend_idx)) ? wb_pend_data[7:0]   : (valid_b0_q[b_idx] ? bank_b_b0[b_idx] : 8'd0);
+		b_rdata[15:8]  = (wb_pend_be[1] && (b_idx == wb_pend_idx)) ? wb_pend_data[15:8]  : (valid_b1_q[b_idx] ? bank_b_b1[b_idx] : 8'd0);
+		b_rdata[31:16] = (wb_pend_be[2] && (b_idx == wb_pend_idx)) ? wb_pend_data[31:16] : (valid_hi_q[b_idx] ? bank_b_hi[b_idx] : 16'd0);
+`else
 		a_rdata[7:0]   = (wb_pend_be[0] && (a_idx == wb_pend_idx)) ? wb_pend_data[7:0]   : bank_a_b0[a_idx];
 		a_rdata[15:8]  = (wb_pend_be[1] && (a_idx == wb_pend_idx)) ? wb_pend_data[15:8]  : bank_a_b1[a_idx];
 		a_rdata[31:16] = (wb_pend_be[2] && (a_idx == wb_pend_idx)) ? wb_pend_data[31:16] : bank_a_hi[a_idx];
@@ -115,6 +146,7 @@ module mc68030_regfile
 		b_rdata[7:0]   = (wb_pend_be[0] && (b_idx == wb_pend_idx)) ? wb_pend_data[7:0]   : bank_b_b0[b_idx];
 		b_rdata[15:8]  = (wb_pend_be[1] && (b_idx == wb_pend_idx)) ? wb_pend_data[15:8]  : bank_b_b1[b_idx];
 		b_rdata[31:16] = (wb_pend_be[2] && (b_idx == wb_pend_idx)) ? wb_pend_data[31:16] : bank_b_hi[b_idx];
+`endif
 	end
 
 	// Reset-free MLAB write block so Quartus preserves MLAB inference.
@@ -123,6 +155,10 @@ module mc68030_regfile
 			if (wb_pend_be[0]) begin
 				bank_a_b0[wb_pend_idx] <= wb_pend_data[7:0];
 				bank_b_b0[wb_pend_idx] <= wb_pend_data[7:0];
+				if (wb_pend_idx[4:3] == 2'b00) begin
+					bank_dn_lo6[wb_pend_idx[2:0]] <= wb_pend_data[5:0];
+					fc_dn_lo3_q[wb_pend_idx[2:0]] <= wb_pend_data[2:0];
+				end
 			end
 			if (wb_pend_be[1]) begin
 				bank_a_b1[wb_pend_idx] <= wb_pend_data[15:8];
@@ -135,12 +171,33 @@ module mc68030_regfile
 		end
 	end
 
+	assign fc_dn_lo3 = (wb_pend_be[0] && (wb_pend_idx == {2'b00, fc_dn_idx}))
+	                 ? wb_pend_data[2:0] : fc_dn_lo3_q[fc_dn_idx];
+
+`ifdef VERILATOR
+	assign sh_dn_lo6 = (wb_pend_be[0] && (wb_pend_idx == {2'b00, sh_dn_idx}))
+	                 ? wb_pend_data[5:0] : (valid_b0_q[{2'b00, sh_dn_idx}] ? bank_dn_lo6[sh_dn_idx] : 6'd0);
+`else
+	assign sh_dn_lo6 = (wb_pend_be[0] && (wb_pend_idx == {2'b00, sh_dn_idx}))
+	                 ? wb_pend_data[5:0] : bank_dn_lo6[sh_dn_idx];
+`endif
+
 	always @(posedge clk) begin
 		if (reset) begin
 			wb_pend_be   <= 3'b000;
 			wb_pend_idx  <= 5'd0;
 			wb_pend_data <= 32'd0;
+`ifdef VERILATOR
+			valid_b0_q   <= 32'd0;
+			valid_b1_q   <= 32'd0;
+			valid_hi_q   <= 32'd0;
+`endif
 		end else if (ce) begin
+`ifdef VERILATOR
+			if (wb_pend_be[0]) valid_b0_q[wb_pend_idx] <= 1'b1;
+			if (wb_pend_be[1]) valid_b1_q[wb_pend_idx] <= 1'b1;
+			if (wb_pend_be[2]) valid_hi_q[wb_pend_idx] <= 1'b1;
+`endif
 			if (d_we) begin
 				wb_pend_be   <= d_lane_be;
 				wb_pend_idx  <= d_idx;
@@ -151,21 +208,17 @@ module mc68030_regfile
 		end
 	end
 
-`ifdef SYNTHESIS
+`ifdef VERILATOR
 	always_comb begin
-		dbg_arch_regs = '0;
-	end
-`elsif ALTERA_RESERVED_QIS
-	always_comb begin
-		dbg_arch_regs = '0;
+		for (int i = 0; i < 18; i++) begin
+			dbg_arch_regs[i*32 +: 8]      = (wb_pend_be[0] && (wb_pend_idx == 5'(i))) ? wb_pend_data[7:0]   : (valid_b0_q[i] ? bank_a_b0[i] : 8'd0);
+			dbg_arch_regs[i*32 + 8 +: 8]  = (wb_pend_be[1] && (wb_pend_idx == 5'(i))) ? wb_pend_data[15:8]  : (valid_b1_q[i] ? bank_a_b1[i] : 8'd0);
+			dbg_arch_regs[i*32 + 16 +: 16]= (wb_pend_be[2] && (wb_pend_idx == 5'(i))) ? wb_pend_data[31:16] : (valid_hi_q[i] ? bank_a_hi[i] : 16'd0);
+		end
 	end
 `else
 	always_comb begin
-		for (int i = 0; i < 18; i++) begin
-			dbg_arch_regs[i*32 +: 8]      = (wb_pend_be[0] && (wb_pend_idx == 5'(i))) ? wb_pend_data[7:0]   : bank_a_b0[i];
-			dbg_arch_regs[i*32 + 8 +: 8]  = (wb_pend_be[1] && (wb_pend_idx == 5'(i))) ? wb_pend_data[15:8]  : bank_a_b1[i];
-			dbg_arch_regs[i*32 + 16 +: 16]= (wb_pend_be[2] && (wb_pend_idx == 5'(i))) ? wb_pend_data[31:16] : bank_a_hi[i];
-		end
+		dbg_arch_regs = '0;
 	end
 `endif
 

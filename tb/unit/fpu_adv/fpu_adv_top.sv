@@ -105,6 +105,7 @@ module fpu_adv_top (
 	wire        dsack1_n = fpu_cs ? fpu_dsack1_n : (ram_sel ? 1'b0 : 1'b1);
 	wire        berr_n   = cpu_space_unmapped ? 1'b0 : 1'b1;
 
+`ifdef USE_ORACLE_CPU
 	ap030_top #(
 		.PCREL_PROGRAM_SPACE(1),
 		.FAST_PORT(0),
@@ -185,6 +186,65 @@ module fpu_adv_top (
 		.fetch_scan_v (1'b0),
 		.fetch_scan_to(32'h0)
 	);
+`else
+	assign dbg_state = 8'd0;
+
+	mc68030_top #(
+		.CPU_MODEL           (2),
+		.ENABLE_PMMU         (1'b1),
+		.ENABLE_DCACHE       (1'b1),
+		.PCREL_PROGRAM_SPACE (1'b1)
+	) u_cpu (
+		.clk_80       (clk_80),
+		.clk_40       (clk_40),
+		.ce           (1'b1),
+		.reset_n_i    (~reset),
+		.reset_n_oe   (),
+		.a            (a),
+		.fc           (fc),
+		.siz          (siz),
+		.rw           (rw),
+		.rmc_n        (),
+		.as_n         (as_n),
+		.ds_n         (ds_n),
+		.dben_n       (),
+		.ecs_n        (),
+		.ocs_n        (),
+		.ciout_n      (),
+		.cbreq_n      (),
+		.bus_oe       (),
+		.d_o          (d_o),
+		.d_oe         (d_oe),
+		.d_i          (d_i),
+		.dsack0_n     (dsack0_n),
+		.dsack1_n     (dsack1_n),
+		.sterm_n      (1'b1),
+		.berr_n       (berr_n),
+		.halt_n       (1'b1),
+		.avec_n       (1'b1),
+		.ciin_n       (1'b1),
+		.cback_n      (1'b1),
+		.br_n         (1'b1),
+		.bg_n         (),
+		.bgack_n      (1'b1),
+		.ipl_n        (3'b111),
+		.ipend_n      (),
+		.cdis_n       (1'b1),
+		.mmudis_n     (1'b1),
+		.refill_n     (),
+		.status_n     (),
+		.snoop_we     (1'b0),
+		.snoop_addr   (32'h0),
+		.dbg_pc       (dbg_pc),
+		.dbg_sr       (dbg_sr),
+		.dbg_halted   (),
+		.retire_valid (dbg_inst),
+		.retire_pc    (),
+		.retire_ir    (),
+		.retire_sr    (),
+		.retire_regs  ()
+	);
+`endif
 
 	mc68882_top u_fpu (
 		.clk_80       (clk_80),

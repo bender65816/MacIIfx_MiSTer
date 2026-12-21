@@ -154,6 +154,7 @@ module tb_cpu_biu_fmc_wrap
 		.cpu_halted        (1'b0),
 		.reset_pin_drive   (1'b0),
 		.ipend_assert      (1'b0),
+		.dmem_seq_next     (1'b0),
 		.dmem_ready        (dmem_ready),
 		.dmem_rdata        (dmem_rdata),
 		.dmem_berr         (dmem_berr),

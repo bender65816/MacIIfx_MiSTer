@@ -1789,15 +1789,7 @@ def decode_ir_exact(ir: int, cpu_model: int, L: Dict[str, int]) -> DecEntry:
         if cp_type == 0:  # cpGEN
             if ea_bad:
                 return DecEntry(exec_uaddr=L["u_cpgen_badea"])
-            if ea_dn or ea_an:
-                return DecEntry(exec_uaddr=L["u_cpgen"])
-            return DecEntry(
-                ea_uaddr=ea_val_sub(OP_SIZE["SZ_LONG"]),
-                exec_uaddr=L["u_cpgen"],
-                op_size=OP_SIZE["SZ_LONG"],
-                use_ea_sub=1,
-                ea_read_val=1,
-            )
+            return DecEntry(exec_uaddr=L["u_cpgen"])
         if cp_type == 1:  # cpDBcc / cpTRAPcc / cpScc
             if ea_an:
                 return DecEntry(

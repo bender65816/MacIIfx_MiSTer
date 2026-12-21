@@ -73,6 +73,8 @@ module tb_cpu_eu
 	output wire               ref_md_ovf
 );
 
+	wire [5:0] u_sh_dn_lo6;
+	wire [2:0] u_fc_dn_lo3;
 	mc68030_regfile u_dut_rf (
 		.clk           (clk),
 		.ce            (ce),
@@ -91,8 +93,16 @@ module tb_cpu_eu
 		.d_size        (op_size_t'(rf_d_size)),
 		.d_is_areg     (rf_d_is_areg),
 		.d_wdata       (rf_d_wdata),
+		.sh_dn_idx     (3'd0),
+		.sh_dn_lo6     (u_sh_dn_lo6),
+		.fc_dn_idx     (3'd0),
+		.fc_dn_lo3     (u_fc_dn_lo3),
 		.dbg_arch_regs (rf_dbg_arch_regs)
 	);
+
+	wire [3:0] u_raw_nzvc;
+	wire [7:0] u_div_quot8;
+	wire       u_div_u16_ovf;
 
 	mc68030_eu u_dut_eu (
 		.clk              (clk),
@@ -104,6 +114,7 @@ module tb_cpu_eu
 		.op_a             (eu_op_a),
 		.op_b             (eu_op_b),
 		.op_hi            (eu_op_hi),
+		.shift_cnt_in     (eu_op_b[5:0]),
 		.bf_offset        (eu_bf_offset),
 		.bf_width         (eu_bf_width),
 		.muldiv_signed    (eu_muldiv_signed),
@@ -120,8 +131,12 @@ module tb_cpu_eu
 		.eu_div_zero      (eu_div_zero),
 		.eu_div_ovf       (eu_div_ovf),
 		.eu_chk_trap      (eu_chk_trap),
-		.ir_cc_true       (eu_ir_cc_true)
+		.ir_cc_true       (eu_ir_cc_true),
+		.raw_nzvc_out     (u_raw_nzvc),
+		.div_quot8_out    (u_div_quot8),
+		.div_u16_ovf_out  (u_div_u16_ovf)
 	);
+	wire _unused_eu_tb = &{1'b0, u_raw_nzvc, u_div_quot8, u_div_u16_ovf, u_sh_dn_lo6, u_fc_dn_lo3};
 
 	ap030_alu u_ref_alu (
 		.clk       (clk),

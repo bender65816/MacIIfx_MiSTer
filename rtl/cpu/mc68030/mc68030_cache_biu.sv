@@ -2,6 +2,7 @@
 // Buffer, and Pure Synchronous posedge clk_80 S0..S5 Pin Bus Interface Unit (0 negedge FFs).
 // Reference: MC68030UM/AD Sections 5, 6, 7, 8.2.
 
+(* altera_attribute = "-name OPTIMIZATION_TECHNIQUE BALANCED" *)
 module mc68030_cache_biu
 	import mc68030_pkg::*;
 #(
@@ -45,6 +46,7 @@ module mc68030_cache_biu
 	input  wire               cpu_halted,
 	input  wire               reset_pin_drive,
 	input  wire               ipend_assert,
+	input  wire               dmem_seq_next,
 
 	output logic              dmem_ready,
 	output logic       [31:0] dmem_rdata,
@@ -172,6 +174,7 @@ module mc68030_cache_biu
 		case (sz)
 			SZ_BYTE: op_size_bytes = 3'd1;
 			SZ_WORD: op_size_bytes = 3'd2;
+			SZ_DEC:  op_size_bytes = 3'd3;
 			default: op_size_bytes = 3'd4;
 		endcase
 	endfunction
@@ -445,14 +448,13 @@ module mc68030_cache_biu
 
 	logic  [3:0] dc_valid [0:15];
 
-	// Shared deferred BIU fill strobes (registered on ph_negedge40, committed on ph_posedge40)
+	// Shared deferred BIU fill strobes (registered on ph_negedge40, committed on ph_posedge40;
+	// t_pa_word[31:4] and t_fc hold steady across the ph_negedge40 -> ph_posedge40 boundary)
 	logic        ic_fill_we_q;
 	logic        dc_fill_we_q;
 	logic        ic_inv_line_q;
 	logic        dc_inv_line_q;
-	logic [31:2] biu_fill_pa_q;
-	logic  [2:0] biu_fill_fc_q;
-	logic [31:0] biu_fill_data_q;
+	logic  [1:0] biu_fill_word_q;
 
 	// CPU write-through D-cache command (active on ph_negedge40)
 	logic        dc_cpu_wr_req;
@@ -462,13 +464,12 @@ module mc68030_cache_biu
 	logic [31:0] dc_cpu_wr_data;
 	logic        dc_cpu_inv_req;
 
-	// Snoop tracker for in-flight D-cache line fills
-	logic [31:4] dc_inflight_line_pa;
+	// Snoop tracker for in-flight D-cache line fills (line PA is always t_pa_word[31:4])
 	logic        dc_inflight_active;
 	logic  [3:0] dc_inflight_snooped;
 
 	// Shared single-port MLAB read wires for I-cache and D-cache tags
-	wire  [3:0] ic_tag_ridx = ph_posedge40 ? biu_fill_pa_q[7:4] : ifetch_la[7:4];
+	logic  [3:0] ic_tag_ridx;
 	wire [24:0] ic_tag_rd   = (ic_tag_wpend && (ic_tag_widx == ic_tag_ridx))
 	                        ? ic_tag_wval : ic_tag_mem[ic_tag_ridx];
 
@@ -583,7 +584,6 @@ module mc68030_cache_biu
 	logic  [2:0] du_n_cur;
 	logic  [2:0] du_n1;
 	logic  [2:0] du_total_cur;
-	logic [31:0] du_wdata;
 	logic [23:0] du_part1_data;
 
 	// Data Unit output handshake registers
@@ -591,16 +591,17 @@ module mc68030_cache_biu
 	logic  [1:0] du_hit_off_q;
 	logic  [2:0] du_hit_nbytes_q;
 	logic        du_hit_is_part2_q;
+	logic        du_p1_from_bus_q;
 	logic        du_done_ready_q;
 	logic [31:0] du_bus_rdata_q;
 	logic        du_berr_q;
 	logic        du_avec_q;
 
 	// I-Fetch Unit staging & output handshake registers
-	logic [31:8] if_la_hi_q;
 	logic [31:2] if_pa_word_q;
 	logic  [2:0] if_fc_q;
 	logic        if_ci_q;
+	logic        if_aborted_q;
 	logic        if_hit_ready_q;
 	logic        if_done_ready_q;
 	logic [31:0] if_bus_rdata_q;
@@ -642,7 +643,6 @@ module mc68030_cache_biu
 	logic        t_nocache;
 	logic        t_first_cyc;
 	logic        t_op_reported;
-	logic [31:8] t_la_hi;
 	logic [31:2] t_pa_word;
 	logic  [1:0] t_start_off;
 	logic  [1:0] t_cur_off;
@@ -687,10 +687,12 @@ module mc68030_cache_biu
 	// -----------------------------------------------------------------------
 	// Combinational Decode & Zero-Adder Registered Cache Tag Lookup Mux
 	// -----------------------------------------------------------------------
-	wire du_on_part2 = (du_state == DU_P2_LOOKUP) || (du_state == DU_WR_PART2);
+	wire [31:2] biu_fill_pa = {t_pa_word[31:4], biu_fill_word_q};
+	wire        du_on_part2 = (du_state == DU_P2_LOOKUP) || (du_state == DU_WR_PART2);
+	assign ic_tag_ridx  = ph_posedge40 ? biu_fill_pa[7:4] : ifetch_la[7:4];
 	assign dc_ram_raddr = (du_state == DU_P2_LOOKUP) ? du_pa[7:2] : dmem_la[7:2];
-	assign dc_tag_ridx  = ph_posedge40 ? biu_fill_pa_q[7:4] :
-	                      du_on_part2  ? du_pa[7:4]         : dmem_la[7:4];
+	assign dc_tag_ridx  = ph_posedge40 ? biu_fill_pa[7:4] :
+	                      du_on_part2  ? du_pa[7:4]       : dmem_la[7:4];
 
 	// D-cache write-side hit evaluation (uses shared dc_tag_rd on ph_negedge40)
 	wire [3:0] dc_wr_idx     = dc_cpu_wr_pa[7:4];
@@ -704,9 +706,8 @@ module mc68030_cache_biu
 	wire       dc_wr_kill    = ENABLE_DCACHE && dc_cpu_wr_req && !dc_wr_hit && dc_wa && dc_fill_ok && !dc_wr_full_lw;
 
 	// Single D-cache tag write command mux (ph_posedge40 BIU fill vs ph_negedge40 WA alloc)
-	wire dc_fill_snoop_hit = dc_inflight_active && (biu_fill_pa_q[31:4] == dc_inflight_line_pa) &&
-	                         dc_inflight_snooped[biu_fill_pa_q[3:2]];
-	wire dc_fill_tag_match = (dc_tag_rd == {biu_fill_fc_q, biu_fill_pa_q[31:8]});
+	wire dc_fill_snoop_hit = dc_inflight_active && dc_inflight_snooped[biu_fill_word_q];
+	wire dc_fill_tag_match = (dc_tag_rd == {t_fc, biu_fill_pa[31:8]});
 
 	always_comb begin
 		dc_tag_we_req = 1'b0;
@@ -715,8 +716,8 @@ module mc68030_cache_biu
 		if (ENABLE_DCACHE && !reset) begin
 			if (ph_posedge40 && !dc_inv_line_q && dc_fill_we_q && !dc_fill_snoop_hit && !dc_fill_tag_match) begin
 				dc_tag_we_req = 1'b1;
-				dc_tag_we_idx = biu_fill_pa_q[7:4];
-				dc_tag_we_val = {biu_fill_fc_q, biu_fill_pa_q[31:8]};
+				dc_tag_we_idx = biu_fill_pa[7:4];
+				dc_tag_we_val = {t_fc, biu_fill_pa[31:8]};
 			end else if (ph_negedge40 && ce && dc_wr_alloc && !dc_wr_tag_hit && !(cacr_clear_apply && cacr[CACR_CD])) begin
 				dc_tag_we_req = 1'b1;
 				dc_tag_we_idx = dc_wr_idx;
@@ -728,13 +729,13 @@ module mc68030_cache_biu
 	// M10K write port muxing: Pin BIU fills commit on ph_posedge40; CPU write-throughs commit on ph_negedge40
 	always_comb begin
 		ic_ram_we    = ph_posedge40 && ic_fill_we_q && !reset;
-		ic_ram_waddr = biu_fill_pa_q[7:2];
-		ic_ram_wdata = biu_fill_data_q;
+		ic_ram_waddr = biu_fill_pa[7:2];
+		ic_ram_wdata = t_ebuf;
 
 		if (ph_posedge40 && dc_fill_we_q && !reset) begin
 			dc_ram_we    = 4'b1111;
-			dc_ram_waddr = biu_fill_pa_q[7:2];
-			dc_ram_wdata = biu_fill_data_q;
+			dc_ram_waddr = biu_fill_pa[7:2];
+			dc_ram_wdata = t_ebuf;
 		end else if (ph_negedge40 && dc_wr_store && !reset) begin
 			dc_ram_we    = dc_cpu_wr_be;
 			dc_ram_waddr = dc_cpu_wr_pa[7:2];
@@ -778,6 +779,16 @@ module mc68030_cache_biu
 	wire       d_two_part = !d_is_iack && (d_p1_bytes < d_op_bytes);
 	wire [2:0] d_p2_bytes = d_op_bytes - d_p1_bytes;
 
+	// Shared Single 30-bit Physical & 24-bit Logical Portion-2 Incrementers
+	wire        s3_wpb_p2_adv = (bst == BIU_S3_END) && (biu_owner == OWN_WPB) && wpb_two && !wpb_stage;
+	wire        s3_du_p2_adv  = (bst == BIU_S3_END) && (biu_owner == OWN_DU);
+	wire [31:2] pa_inc_in     = s3_wpb_p2_adv ? wpb_pa[31:2] :
+	                            ((du_state == DU_IDLE) ? d_eff_pa[31:2] : du_pa[31:2]);
+	wire [31:2] pa_inc_out    = pa_inc_in + 30'd1;
+	wire [31:8] la_hi_inc_in  = s3_wpb_p2_adv ? wpb_la_hi : (s3_du_p2_adv ? du_la_hi : dmem_la[31:8]);
+	wire        la_hi_inc_c   = s3_wpb_p2_adv ? (&wpb_pa[7:2]) : (s3_du_p2_adv ? (&du_pa[7:2]) : (&dmem_la[7:2]));
+	wire [31:8] la_hi_inc_out = la_hi_inc_in + {23'd0, la_hi_inc_c};
+
 	// Busy & conservative WPB read-hit hazard interlocks (0 30-bit adders!)
 	wire biu_cyc_active = (bst != BIU_IDLE) && (bst != BIU_RETRY) && (bst != BIU_POST);
 	wire dburst_busy    = ((biu_owner == OWN_DU) && t_valid) || dc_fill_we_q;
@@ -787,19 +798,25 @@ module mc68030_cache_biu
 	wire wpb_p1_hazard = wpb_valid && (wpb_ci || (wpb_two && !wpb_stage) || (wpb_pa[31:2] == d_eff_pa[31:2]));
 	wire wpb_p2_hazard = wpb_valid && (wpb_ci || (wpb_two && !wpb_stage) || (wpb_pa[31:2] == du_pa[31:2]));
 
-	// Single collapsed call site for CPU D-cache write-through alignment
-	wire [31:0] dc_wr_src_wdata = (du_state == DU_WR_PART2) ? du_wdata     : dmem_wdata;
-	wire  [2:0] dc_wr_src_rem   = (du_state == DU_WR_PART2) ? du_total_cur : d_op_bytes;
-	wire  [1:0] dc_wr_src_off   = (du_state == DU_WR_PART2) ? 2'b00        : dmem_la[1:0];
-	wire  [2:0] dc_wr_src_n     = (du_state == DU_WR_PART2) ? du_n_cur     : d_p1_bytes;
-	wire [31:0] dc_wr_lanes_val = table7_5_lanes(dc_wr_src_wdata, dc_wr_src_rem, dc_wr_src_off);
+	// Single shared write byte-lane crossbar & unified 32-bit wpb_wdata buffer (writes never enter while wpb_valid)
+	wire [31:0] dc_wr_src_wdata  = (du_state == DU_WR_PART2) ? wpb_wdata    : dmem_wdata;
+	wire  [2:0] dc_wr_src_rem    = (du_state == DU_WR_PART2) ? du_total_cur : d_op_bytes;
+	wire  [1:0] dc_wr_src_off    = (du_state == DU_WR_PART2) ? 2'b00        : dmem_la[1:0];
+	wire  [2:0] dc_wr_src_n      = (du_state == DU_WR_PART2) ? du_n_cur     : d_p1_bytes;
+	wire [31:0] t_active_wdata   = wpb_wdata;
+	wire        use_biu_wr_lanes = t_valid && !t_rw;
+	wire [31:0] shared_wr_lanes  = table7_5_lanes(
+		use_biu_wr_lanes ? t_active_wdata : dc_wr_src_wdata,
+		use_biu_wr_lanes ? t_total        : dc_wr_src_rem,
+		use_biu_wr_lanes ? t_cur_off      : dc_wr_src_off
+	);
 
 	always_comb begin
 		dc_cpu_wr_req  = 1'b0;
 		dc_cpu_wr_pa   = (du_state == DU_WR_PART2) ? du_pa[31:2] : d_eff_pa[31:2];
 		dc_cpu_wr_fc   = (du_state == DU_WR_PART2) ? du_fc       : d_eff_fc;
 		dc_cpu_wr_be   = portion_be(dc_wr_src_off, dc_wr_src_n);
-		dc_cpu_wr_data = dc_wr_lanes_val;
+		dc_cpu_wr_data = shared_wr_lanes;
 		dc_cpu_inv_req = 1'b0;
 
 		if (!reset && ph_negedge40 && ce && !late_fault_valid && !dburst_busy) begin
@@ -818,18 +835,22 @@ module mc68030_cache_biu
 		end
 	end
 
-	// Combinational read-hit output assembly
-	wire [31:0] dc_hit_extracted = extract_portion(dc_ram_q, du_hit_off_q, du_hit_nbytes_q);
-	wire [31:0] dc_hit_assembled = du_hit_is_part2_q
-	                             ? combine_portions(du_part1_data, dc_hit_extracted[23:0], du_hit_nbytes_q)
-	                             : dc_hit_extracted;
+	// Unified read output extraction & portion assembly (shared by D$ hit and Pin BIU reads)
+	wire        use_dc_ram_word  = du_hit_ready_q || (du_state == DU_P1_HIT_LAT);
+	wire [31:0] dc_raw_word      = use_dc_ram_word ? dc_ram_q : du_bus_rdata_q;
+	wire [31:0] dc_hit_extracted = extract_portion(dc_raw_word, du_hit_off_q, du_hit_nbytes_q);
+	wire [31:0] dc_hit_assembled = du_berr_q
+	                             ? (du_hit_is_part2_q ? {6'd0, 2'b11, du_part1_data} : 32'd0)
+	                             : (du_hit_is_part2_q
+	                                ? combine_portions(du_part1_data, dc_hit_extracted[23:0], du_hit_nbytes_q)
+	                                : dc_hit_extracted);
 
 	assign ifetch_ready = if_hit_ready_q || if_done_ready_q;
 	assign ifetch_rdata = if_hit_ready_q ? ic_ram_q : if_bus_rdata_q;
 	assign ifetch_berr  = if_berr_q;
 
 	assign dmem_ready   = du_hit_ready_q || du_done_ready_q;
-	assign dmem_rdata   = du_hit_ready_q ? dc_hit_assembled : du_bus_rdata_q;
+	assign dmem_rdata   = dc_hit_assembled;
 	assign dmem_berr    = du_berr_q;
 	assign dmem_avec    = du_avec_q;
 
@@ -850,9 +871,9 @@ module mc68030_cache_biu
 		end
 	end
 
-	// External write data lane driver (shares wpb_wdata / du_wdata without duplicate 32b t_wdata FF!)
-	wire [31:0] t_active_wdata = (biu_owner == OWN_WPB) ? wpb_wdata : du_wdata;
-	assign d_o        = table7_5_lanes(t_active_wdata, t_total, t_cur_off);
+	// External write data lane driver (shares single table7_5_lanes instance)
+	wire [31:8] t_owner_la_hi = (biu_owner == OWN_WPB) ? wpb_la_hi : du_la_hi;
+	assign d_o        = shared_wr_lanes;
 	assign rmc_n      = ~rmc_pin_q;
 	assign bus_oe     = ~tristate_q;
 	assign ipend_n    = ~ipend_q;
@@ -873,9 +894,6 @@ module mc68030_cache_biu
 	wire        end_part_done = !t_fill_only && (t_rem == end_mv);
 	wire        end_want_fill = end_part_done && !term_burst && t_rw && t_cache_fill &&
 	                            !t_nocache && !term_ciin && (end_have_next != 4'b1111);
-	wire  [7:0] end_iack_vec  = (term_port == PORT_32) ? d_i[7:0] :
-	                            (term_port == PORT_16) ? d_i[23:16] : d_i[31:24];
-	wire [31:0] end_part_val  = extract_portion(end_ebuf_next, t_start_off, t_nbytes);
 
 	// Restored WPB helper decode
 	wire [31:0] rest_pa       = wpb_restore_state[63:32];
@@ -890,6 +908,38 @@ module mc68030_cache_biu
 	wire arb_a = bgack_s;
 	wire biu_halt_gate = reset || cpu_halted || arb_t || arb_r || arb_a || tristate_q || halt_s || !halt_n;
 
+	wire du_seq_chain = ce && dmem_seq_next && (du_state == DU_WAIT_CE_CLR) &&
+	                    du_done_ready_q && !du_berr_q && !du_is_wr && !du_two &&
+	                    !du_is_iack && !du_use_rmc && !dc_en && !dburst_busy &&
+	                    !t_valid && !wpb_valid && !biu_halt_gate && !late_fault_valid &&
+	                    ((bst == BIU_IDLE) || (bst == BIU_POST));
+
+	// Shared Pin BIU cycle launch mux (shared by pin registers a/fc/siz/rw/ciout_n/ocs_n and t_* state)
+	wire        launch_from_du = !t_valid && !wpb_valid && ((du_state == DU_BUS_REQ) || du_seq_chain);
+	wire        launch_from_if = !t_valid && !wpb_valid && !launch_from_du;
+	wire [31:0] launch_du_pa   = du_seq_chain ? {pa_inc_out, 2'b00} : du_pa;
+	wire        launch_du_ocs  = du_seq_chain ? 1'b1 : du_ocs;
+	wire [31:0] launch_pa      = t_valid        ? {t_pa_word, t_cur_off} :
+	                             wpb_valid      ? wpb_pa                 :
+	                             launch_from_du ? launch_du_pa           : {if_pa_word_q, 2'b00};
+	wire  [2:0] launch_fc      = t_valid        ? t_fc   :
+	                             wpb_valid      ? wpb_fc :
+	                             launch_from_du ? du_fc  : if_fc_q;
+	wire  [2:0] launch_tot_b   = t_valid        ? (t_fill_only ? end_miss_cur[4:2] : t_total) :
+	                             wpb_valid      ? wpb_total_cur :
+	                             launch_from_du ? du_total_cur  : 3'd4;
+	wire  [1:0] launch_siz     = bytes_to_siz(launch_tot_b);
+	wire        launch_rw      = t_valid        ? t_rw      :
+	                             wpb_valid      ? 1'b0      :
+	                             launch_from_du ? !du_is_wr : 1'b1;
+	wire        launch_ciout   = t_valid        ? t_ciout                :
+	                             wpb_valid      ? wpb_ci                 :
+	                             launch_from_du ? (du_ci && !du_is_iack) : if_ci_q;
+	wire        launch_ocs     = (bst == BIU_RETRY) ? 1'b0          :
+	                             t_valid            ? t_ocs         :
+	                             wpb_valid          ? !wpb_stage    :
+	                             launch_from_du     ? launch_du_ocs : 1'b1;
+
 	// Single-decoder line update signals for ic_valid and dc_valid
 	logic       ic_upd_en;
 	logic [3:0] ic_upd_line;
@@ -901,7 +951,7 @@ module mc68030_cache_biu
 
 	always_comb begin
 		ic_upd_en   = 1'b0;
-		ic_upd_line = ph_posedge40 ? biu_fill_pa_q[7:4] : caar[7:4];
+		ic_upd_line = ph_posedge40 ? biu_fill_pa[7:4] : caar[7:4];
 		ic_upd_val  = ic_valid[ic_upd_line];
 
 		if (ph_posedge40) begin
@@ -910,10 +960,10 @@ module mc68030_cache_biu
 				ic_upd_val = 4'd0;
 			end else if (ic_fill_we_q) begin
 				ic_upd_en = 1'b1;
-				if (ic_tag_rd == {biu_fill_fc_q[2], biu_fill_pa_q[31:8]}) begin
-					ic_upd_val[biu_fill_pa_q[3:2]] = 1'b1;
+				if (ic_tag_rd == {t_fc[2], biu_fill_pa[31:8]}) begin
+					ic_upd_val[biu_fill_word_q] = 1'b1;
 				end else begin
-					ic_upd_val = (4'b0001 << biu_fill_pa_q[3:2]);
+					ic_upd_val = (4'b0001 << biu_fill_word_q);
 				end
 			end
 		end else if (ce && cacr_clear_apply && cacr[CACR_CEI] && !cacr[CACR_CI]) begin
@@ -922,7 +972,7 @@ module mc68030_cache_biu
 		end
 
 		dc_upd_en   = 1'b0;
-		dc_upd_line = ph_posedge40 ? biu_fill_pa_q[7:4] :
+		dc_upd_line = ph_posedge40 ? biu_fill_pa[7:4] :
 		              (cacr_clear_apply && cacr[CACR_CED]) ? caar[7:4] : dc_wr_idx;
 		dc_upd_val  = dc_valid[dc_upd_line];
 
@@ -934,9 +984,9 @@ module mc68030_cache_biu
 				end else if (dc_fill_we_q && !dc_fill_snoop_hit) begin
 					dc_upd_en = 1'b1;
 					if (dc_fill_tag_match) begin
-						dc_upd_val[biu_fill_pa_q[3:2]] = 1'b1;
+						dc_upd_val[biu_fill_word_q] = 1'b1;
 					end else begin
-						dc_upd_val = (4'b0001 << biu_fill_pa_q[3:2]);
+						dc_upd_val = (4'b0001 << biu_fill_word_q);
 					end
 				end
 			end else if (ce) begin
@@ -978,11 +1028,8 @@ module mc68030_cache_biu
 		dc_fill_we_q        = 1'b0;
 		ic_inv_line_q       = 1'b0;
 		dc_inv_line_q       = 1'b0;
-		biu_fill_pa_q       = 30'd0;
-		biu_fill_fc_q       = 3'd0;
-		biu_fill_data_q     = 32'd0;
+		biu_fill_word_q     = 2'd0;
 
-		dc_inflight_line_pa = 28'd0;
 		dc_inflight_active  = 1'b0;
 		dc_inflight_snooped = 4'd0;
 
@@ -1009,22 +1056,22 @@ module mc68030_cache_biu
 		du_n_cur            = 3'd0;
 		du_n1               = 3'd0;
 		du_total_cur        = 3'd0;
-		du_wdata            = 32'd0;
 		du_part1_data       = 24'd0;
 
 		du_hit_ready_q      = 1'b0;
 		du_hit_off_q        = 2'd0;
 		du_hit_nbytes_q     = 3'd0;
 		du_hit_is_part2_q   = 1'b0;
+		du_p1_from_bus_q    = 1'b0;
 		du_done_ready_q     = 1'b0;
 		du_bus_rdata_q      = 32'd0;
 		du_berr_q           = 1'b0;
 		du_avec_q           = 1'b0;
 
-		if_la_hi_q          = 24'd0;
 		if_pa_word_q        = 30'd0;
 		if_fc_q             = 3'd0;
 		if_ci_q             = 1'b0;
+		if_aborted_q        = 1'b0;
 		if_hit_ready_q      = 1'b0;
 		if_done_ready_q     = 1'b0;
 		if_bus_rdata_q      = 32'd0;
@@ -1066,7 +1113,6 @@ module mc68030_cache_biu
 		t_nocache           = 1'b0;
 		t_first_cyc         = 1'b1;
 		t_op_reported       = 1'b0;
-		t_la_hi             = 24'd0;
 		t_pa_word           = 30'd0;
 		t_start_off         = 2'd0;
 		t_cur_off           = 2'd0;
@@ -1143,10 +1189,10 @@ module mc68030_cache_biu
 			ic_tag_wpend <= 1'b0;
 
 			if (ph_posedge40 && !ic_inv_line_q && ic_fill_we_q &&
-			    (ic_tag_rd != {biu_fill_fc_q[2], biu_fill_pa_q[31:8]})) begin
+			    (ic_tag_rd != {t_fc[2], biu_fill_pa[31:8]})) begin
 				ic_tag_wpend <= 1'b1;
-				ic_tag_widx  <= biu_fill_pa_q[7:4];
-				ic_tag_wval  <= {biu_fill_fc_q[2], biu_fill_pa_q[31:8]};
+				ic_tag_widx  <= biu_fill_pa[7:4];
+				ic_tag_wval  <= {t_fc[2], biu_fill_pa[31:8]};
 			end
 
 			if (ph_negedge40 && ce && cacr_clear_apply && cacr[CACR_CI]) begin
@@ -1160,7 +1206,7 @@ module mc68030_cache_biu
 			if (ENABLE_DCACHE) begin
 				if (!dc_inflight_active) begin
 					dc_inflight_snooped <= 4'd0;
-				end else if (snoop_we && (snoop_addr[31:4] == dc_inflight_line_pa)) begin
+				end else if (snoop_we && (snoop_addr[31:4] == t_pa_word[31:4])) begin
 					dc_inflight_snooped[snoop_addr[3:2]] <= 1'b1;
 				end
 
@@ -1303,10 +1349,12 @@ module mc68030_cache_biu
 			biu_owner           <= OWN_NONE;
 
 			du_hit_ready_q      <= 1'b0;
+			du_p1_from_bus_q    <= 1'b0;
 			du_done_ready_q     <= 1'b0;
 			du_berr_q           <= 1'b0;
 			du_avec_q           <= 1'b0;
 
+			if_aborted_q        <= 1'b0;
 			if_hit_ready_q      <= 1'b0;
 			if_done_ready_q     <= 1'b0;
 			if_berr_q           <= 1'b0;
@@ -1397,12 +1445,15 @@ module mc68030_cache_biu
 				DU_IDLE: begin
 					if (ph_negedge40 && ce && !late_fault_valid && dmem_req && (dmem_op != MEM_NOP)) begin
 						if (d_is_rmw_rel) begin
-							rmw_cnt         <= 2'd0;
-							du_bus_rdata_q  <= 32'd0;
-							du_berr_q       <= 1'b0;
-							du_avec_q       <= 1'b0;
-							du_done_ready_q <= 1'b1;
-							du_state        <= DU_WAIT_CE_CLR;
+							rmw_cnt           <= 2'd0;
+							du_bus_rdata_q    <= 32'd0;
+							du_hit_off_q      <= 2'd0;
+							du_hit_nbytes_q   <= 3'd4;
+							du_hit_is_part2_q <= 1'b0;
+							du_berr_q         <= 1'b0;
+							du_avec_q         <= 1'b0;
+							du_done_ready_q   <= 1'b1;
+							du_state          <= DU_WAIT_CE_CLR;
 						end else if ((!d_need_mmu || dmem_mmu_ok) && !dburst_busy) begin
 							if (d_is_postable_wr) begin
 								if (!wpb_valid) begin
@@ -1419,21 +1470,23 @@ module mc68030_cache_biu
 									fault_snap_valid_q <= 1'b0;
 
 									if (!d_two_part) begin
-										wpb_valid       <= 1'b1;
-										du_bus_rdata_q  <= 32'd0;
-										du_berr_q       <= 1'b0;
-										du_avec_q       <= 1'b0;
-										du_done_ready_q <= 1'b1;
-										du_state        <= DU_WAIT_CE_CLR;
+										wpb_valid         <= 1'b1;
+										du_bus_rdata_q    <= 32'd0;
+										du_hit_off_q      <= 2'd0;
+										du_hit_nbytes_q   <= 3'd4;
+										du_hit_is_part2_q <= 1'b0;
+										du_berr_q         <= 1'b0;
+										du_avec_q         <= 1'b0;
+										du_done_ready_q   <= 1'b1;
+										du_state          <= DU_WAIT_CE_CLR;
 									end else begin
 										// Pre-advance DU to Portion 2 for D-cache write-through on next clock
 										du_is_wr     <= 1'b0;
-										du_pa        <= {d_eff_pa[31:2] + 30'd1, 2'b00};
+										du_pa        <= {pa_inc_out, 2'b00};
 										du_fc        <= d_eff_fc;
 										du_ci        <= d_eff_ci;
 										du_n_cur     <= d_p2_bytes;
 										du_total_cur <= d_p2_bytes;
-										du_wdata     <= dmem_wdata;
 										du_state     <= DU_WR_PART2;
 									end
 								end
@@ -1458,7 +1511,7 @@ module mc68030_cache_biu
 									du_n_cur     <= d_p1_bytes;
 									du_n1        <= d_p2_bytes;
 									du_total_cur <= d_op_bytes;
-									du_wdata     <= dmem_wdata;
+									wpb_wdata    <= dmem_wdata;
 									du_state     <= DU_BUS_REQ;
 								end
 							end else begin
@@ -1489,8 +1542,8 @@ module mc68030_cache_biu
 										du_stage        <= 1'b1;
 										du_ocs          <= 1'b1;
 										du_nocbreq      <= 1'b0;
-										du_la_hi        <= dmem_la[31:8] + {23'd0, &dmem_la[7:2]};
-										du_pa           <= {d_eff_pa[31:2] + 30'd1, 2'b00};
+										du_la_hi        <= la_hi_inc_out;
+										du_pa           <= {pa_inc_out, 2'b00};
 										du_fc           <= d_eff_fc;
 										du_ci           <= d_eff_ci;
 										du_n_cur        <= d_p2_bytes;
@@ -1522,7 +1575,6 @@ module mc68030_cache_biu
 									du_n_cur     <= d_p1_bytes;
 									du_n1        <= d_p2_bytes;
 									du_total_cur <= d_op_bytes;
-									du_wdata     <= 32'd0;
 									du_state     <= DU_BUS_REQ;
 								end
 							end
@@ -1536,12 +1588,15 @@ module mc68030_cache_biu
 							du_state <= DU_IDLE;
 						end else if (!du_is_wr) begin
 							// Commit 2-portion posted write into WPB
-							wpb_valid       <= 1'b1;
-							du_bus_rdata_q  <= 32'd0;
-							du_berr_q       <= 1'b0;
-							du_avec_q       <= 1'b0;
-							du_done_ready_q <= 1'b1;
-							du_state        <= DU_WAIT_CE_CLR;
+							wpb_valid         <= 1'b1;
+							du_bus_rdata_q    <= 32'd0;
+							du_hit_off_q      <= 2'd0;
+							du_hit_nbytes_q   <= 3'd4;
+							du_hit_is_part2_q <= 1'b0;
+							du_berr_q         <= 1'b0;
+							du_avec_q         <= 1'b0;
+							du_done_ready_q   <= 1'b1;
+							du_state          <= DU_WAIT_CE_CLR;
 						end else begin
 							// Non-posted 2-portion RMW write Portion 2 proceeds to Pin BIU
 							du_state <= DU_BUS_REQ;
@@ -1557,6 +1612,10 @@ module mc68030_cache_biu
 				end
 
 				DU_P2_LOOKUP: begin
+					if (ph_posedge40 && du_p1_from_bus_q) begin
+						du_part1_data    <= dc_hit_extracted[23:0];
+						du_p1_from_bus_q <= 1'b0;
+					end
 					if (ph_negedge40 && ce && !dburst_busy) begin
 						if (late_fault_valid) begin
 							du_state <= DU_IDLE;
@@ -1590,7 +1649,16 @@ module mc68030_cache_biu
 
 				DU_WAIT_CE_CLR: begin
 					if (ph_posedge40) begin
-						if (ce) begin
+						if (du_seq_chain) begin
+							du_hit_ready_q  <= 1'b0;
+							du_done_ready_q <= 1'b0;
+							du_berr_q       <= 1'b0;
+							du_avec_q       <= 1'b0;
+							du_is_wr        <= 1'b0;
+							du_pa           <= {pa_inc_out, 2'b00};
+							du_ocs          <= 1'b0;
+							du_state        <= DU_BUS_WAIT;
+						end else if (ce) begin
 							du_hit_ready_q  <= 1'b0;
 							du_done_ready_q <= 1'b0;
 							du_berr_q       <= 1'b0;
@@ -1598,7 +1666,7 @@ module mc68030_cache_biu
 							du_is_wr        <= 1'b0;
 							du_state        <= DU_IDLE;
 						end else if (du_hit_ready_q) begin
-							du_bus_rdata_q  <= dc_hit_assembled;
+							du_bus_rdata_q  <= dc_ram_q;
 							du_done_ready_q <= 1'b1;
 							du_hit_ready_q  <= 1'b0;
 						end
@@ -1624,10 +1692,10 @@ module mc68030_cache_biu
 							end
 							if_state <= IF_WAIT_CE_CLR;
 						end else begin
-							if_la_hi_q     <= ifetch_la[31:8];
 							if_pa_word_q   <= ifetch_pa[31:2];
 							if_fc_q        <= ifetch_fc;
 							if_ci_q        <= ifetch_ci;
+							if_aborted_q   <= 1'b0;
 							refill_pulse_q <= 1'b1;
 							if_state       <= IF_BUS_REQ;
 						end
@@ -1641,7 +1709,10 @@ module mc68030_cache_biu
 				end
 
 				IF_BUS_WAIT: begin
-					// Handled by Pin BIU completion
+					if (ph_negedge40 && ce &&
+					    (!ifetch_req || (ifetch_la[7:2] != if_pa_word_q[7:2]) || (ifetch_fc != if_fc_q))) begin
+						if_aborted_q <= 1'b1;
+					end
 				end
 
 				IF_WAIT_CE_CLR: begin
@@ -1674,13 +1745,13 @@ module mc68030_cache_biu
 						if (t_valid) begin
 							// Continue multi-cycle dynamic bus sizing or narrow-port cache entry fill
 							if (!biu_halt_gate) begin
-								a       <= {t_pa_word, t_cur_off};
-								fc      <= t_fc;
-								siz     <= bytes_to_siz(t_fill_only ? end_miss_cur[4:2] : t_total);
-								rw      <= t_rw;
-								ciout_n <= ~t_ciout;
+								a       <= launch_pa;
+								fc      <= launch_fc;
+								siz     <= launch_siz;
+								rw      <= launch_rw;
+								ciout_n <= ~launch_ciout;
 								ecs_n   <= 1'b0;
-								ocs_n   <= ~t_ocs;
+								ocs_n   <= ~launch_ocs;
 								as_n    <= 1'b1;
 								ds_n    <= 1'b1;
 								cbreq_n <= 1'b1;
@@ -1696,144 +1767,82 @@ module mc68030_cache_biu
 							biu_owner          <= OWN_NONE;
 							dc_inflight_active <= 1'b0;
 
-							if (!biu_halt_gate && !late_fault_valid) begin
-								// Priority 1: Drain 1-Deep Write-Pending Buffer
+							if (!biu_halt_gate && !late_fault_valid &&
+							    (wpb_valid || launch_from_du ||
+							     ((if_state == IF_BUS_REQ) && !rmw_locked && !(dmem_req && (dmem_op != MEM_NOP))))) begin
+								t_valid       <= 1'b1;
+								t_rw          <= launch_rw;
+								t_ciout       <= launch_ciout;
+								t_ocs         <= launch_ocs;
+								t_fill_only   <= 1'b0;
+								t_first_cyc   <= 1'b1;
+								t_op_reported <= 1'b0;
+								t_pa_word     <= launch_pa[31:2];
+								t_start_off   <= launch_pa[1:0];
+								t_cur_off     <= launch_pa[1:0];
+								t_fc          <= launch_fc;
+								t_total       <= launch_tot_b;
+								t_have        <= 4'd0;
+								t_ebuf        <= 32'd0;
+
+								a       <= launch_pa;
+								fc      <= launch_fc;
+								siz     <= launch_siz;
+								rw      <= launch_rw;
+								ciout_n <= ~launch_ciout;
+								ecs_n   <= 1'b0;
+								ocs_n   <= ~launch_ocs;
+								as_n    <= 1'b1;
+								ds_n    <= 1'b1;
+								cbreq_n <= 1'b1;
+								bst     <= BIU_S0;
+
 								if (wpb_valid) begin
 									biu_owner     <= OWN_WPB;
-									t_valid       <= 1'b1;
-									t_rw          <= 1'b0;
 									t_is_iack     <= 1'b0;
 									t_rmc         <= 1'b0;
 									t_rmc_rel_end <= 1'b0;
-									t_ciout       <= wpb_ci;
 									t_cbreq       <= 1'b0;
-									t_ocs         <= !wpb_stage;
 									t_cache_fill  <= 1'b0;
 									t_is_icache   <= 1'b0;
-									t_fill_only   <= 1'b0;
 									t_nocache     <= 1'b1;
-									t_first_cyc   <= 1'b1;
-									t_op_reported <= 1'b0;
-									t_la_hi       <= wpb_la_hi;
-									t_pa_word     <= wpb_pa[31:2];
-									t_start_off   <= wpb_pa[1:0];
-									t_cur_off     <= wpb_pa[1:0];
-									t_fc          <= wpb_fc;
 									t_nbytes      <= wpb_n_cur;
 									t_rem         <= wpb_n_cur;
-									t_total       <= wpb_total_cur;
-									t_have        <= 4'd0;
-									t_ebuf        <= 32'd0;
-
-									a             <= wpb_pa;
-									fc            <= wpb_fc;
-									siz           <= bytes_to_siz(wpb_total_cur);
-									rw            <= 1'b0;
-									ciout_n       <= ~wpb_ci;
-									ecs_n         <= 1'b0;
-									ocs_n         <= wpb_stage;
-									as_n          <= 1'b1;
-									ds_n          <= 1'b1;
-									cbreq_n       <= 1'b1;
-									bst           <= BIU_S0;
-								end
-								// Priority 2: Data Unit external bus request
-								else if (du_state == DU_BUS_REQ) begin
+								end else if (launch_from_du) begin
 									biu_owner     <= OWN_DU;
 									du_state      <= DU_BUS_WAIT;
-									t_valid       <= 1'b1;
-									t_rw          <= !du_is_wr;
 									t_is_iack     <= du_is_iack;
 									t_rmc         <= du_use_rmc;
 									t_rmc_rel_end <= du_is_rmw_wr && (du_stage || !du_two) && (rmw_cnt <= 2'd1);
-									t_ciout       <= du_ci && !du_is_iack;
-									t_cbreq       <= !du_is_wr && du_burst_ok;
-									t_ocs         <= du_ocs;
-									t_cache_fill  <= !du_is_wr && du_cachable;
+									t_cbreq       <= !du_seq_chain && !du_is_wr && du_burst_ok;
+									t_cache_fill  <= !du_seq_chain && !du_is_wr && du_cachable;
 									t_is_icache   <= 1'b0;
-									t_fill_only   <= 1'b0;
 									t_nocache     <= 1'b0;
-									t_first_cyc   <= 1'b1;
-									t_op_reported <= 1'b0;
-									t_la_hi       <= du_la_hi;
-									t_pa_word     <= du_pa[31:2];
-									t_start_off   <= du_pa[1:0];
-									t_cur_off     <= du_pa[1:0];
-									t_fc          <= du_fc;
 									t_nbytes      <= du_n_cur;
 									t_rem         <= du_n_cur;
-									t_total       <= du_total_cur;
-									t_have        <= 4'd0;
-									t_ebuf        <= 32'd0;
 									du_ocs        <= 1'b0;
 
-									if (!du_is_wr && du_cachable) begin
-										dc_inflight_active  <= 1'b1;
-										dc_inflight_line_pa <= du_pa[31:4];
+									if (!du_seq_chain && !du_is_wr && du_cachable) begin
+										dc_inflight_active <= 1'b1;
 									end
-
 									if (du_use_rmc) begin
 										rmc_pin_q <= 1'b1;
 										if (du_is_rmw_rd && (rmw_cnt == 2'd0) && !du_stage) begin
 											rmc_first_cyc_q <= 1'b1;
 										end
 									end
-
-									a       <= du_pa;
-									fc      <= du_fc;
-									siz     <= bytes_to_siz(du_total_cur);
-									rw      <= !du_is_wr;
-									ciout_n <= ~(du_ci && !du_is_iack);
-									ecs_n   <= 1'b0;
-									ocs_n   <= ~du_ocs;
-									as_n    <= 1'b1;
-									ds_n    <= 1'b1;
-									cbreq_n <= 1'b1;
-									bst     <= BIU_S0;
-								end
-								// Priority 3: Instruction Prefetch external bus request (inhibited during RMW)
-								else if ((if_state == IF_BUS_REQ) && !rmw_locked &&
-								         !(dmem_req && (dmem_op != MEM_NOP))) begin
+								end else begin
 									biu_owner     <= OWN_IF;
 									if_state      <= IF_BUS_WAIT;
-									t_valid       <= 1'b1;
-									t_rw          <= 1'b1;
 									t_is_iack     <= 1'b0;
 									t_rmc         <= 1'b0;
 									t_rmc_rel_end <= 1'b0;
-									t_ciout       <= if_ci_q;
 									t_cbreq       <= ic_fill_ok && cacr[CACR_IBE] && !if_ci_q;
-									t_ocs         <= 1'b1;
 									t_cache_fill  <= ic_fill_ok && !if_ci_q;
 									t_is_icache   <= 1'b1;
-									t_fill_only   <= 1'b0;
 									t_nocache     <= 1'b0;
-									t_first_cyc   <= 1'b1;
-									t_op_reported <= 1'b0;
-									t_la_hi       <= if_la_hi_q;
-									t_pa_word     <= if_pa_word_q;
-									t_start_off   <= 2'b00;
-									t_cur_off     <= 2'b00;
-									t_fc          <= if_fc_q;
 									t_nbytes      <= 3'd4;
 									t_rem         <= 3'd4;
-									t_total       <= 3'd4;
-									t_have        <= 4'd0;
-									t_ebuf        <= 32'd0;
-
-									a       <= {if_pa_word_q, 2'b00};
-									fc      <= if_fc_q;
-									siz     <= SIZ_LONG;
-									rw      <= 1'b1;
-									ciout_n <= ~if_ci_q;
-									ecs_n   <= 1'b0;
-									ocs_n   <= 1'b0;
-									as_n    <= 1'b1;
-									ds_n    <= 1'b1;
-									cbreq_n <= 1'b1;
-									bst     <= BIU_S0;
-								end else begin
-									bst <= BIU_IDLE;
 								end
 							end else begin
 								bst <= BIU_IDLE;
@@ -1948,7 +1957,7 @@ module mc68030_cache_biu
 							end else begin
 								t_valid <= 1'b0;
 								if (t_cbreq && t_first_cyc) begin
-									biu_fill_pa_q <= t_pa_word;
+									biu_fill_word_q <= t_pa_word[3:2];
 									if (t_is_icache) begin
 										ic_inv_line_q <= 1'b1;
 									end else begin
@@ -1958,7 +1967,7 @@ module mc68030_cache_biu
 
 								if (biu_owner == OWN_WPB) begin
 									late_fault_valid   <= 1'b1;
-									fault_addr_out     <= {t_la_hi, t_pa_word[7:2], t_cur_off};
+									fault_addr_out     <= {t_owner_la_hi, t_pa_word[7:2], t_cur_off};
 									fault_wdata_out    <= mask_rem_wdata(t_active_wdata, t_total);
 									fault_ssw_out      <= {7'd0, 1'b1, 1'b0, 1'b0, bytes_to_siz(t_total), 1'b0, t_fc};
 									fault_snap_valid_q <= 1'b1;
@@ -1966,19 +1975,19 @@ module mc68030_cache_biu
 									fault_snap_pa_hi_q <= t_pa_word[31:8];
 									wpb_valid          <= 1'b0;
 								end else if (biu_owner == OWN_DU) begin
-									fault_addr_out  <= {t_la_hi, t_pa_word[7:2], t_cur_off};
-									fault_wdata_out <= t_rw ? 32'd0 : mask_rem_wdata(t_active_wdata, t_total);
-									fault_ssw_out   <= {7'd0, 1'b1, t_rmc, t_rw, bytes_to_siz(t_total), 1'b0, t_fc};
-									rmw_cnt         <= 2'd0;
-									rmc_pin_q       <= 1'b0;
-									du_bus_rdata_q  <= 32'd0;
-									du_berr_q       <= 1'b1;
-									du_avec_q       <= 1'b0;
-									du_done_ready_q <= 1'b1;
-									du_state        <= DU_WAIT_CE_CLR;
+									fault_addr_out    <= {t_owner_la_hi, t_pa_word[7:2], t_cur_off};
+									fault_wdata_out   <= t_rw ? 32'd0 : mask_rem_wdata(t_active_wdata, t_total);
+									fault_ssw_out     <= {7'd0, 1'b1, t_rmc, t_rw, bytes_to_siz(t_total), 1'b0, t_fc};
+									rmw_cnt           <= 2'd0;
+									rmc_pin_q         <= 1'b0;
+									du_hit_is_part2_q <= (t_rw && du_two && du_stage);
+									du_berr_q         <= 1'b1;
+									du_avec_q         <= 1'b0;
+									du_done_ready_q   <= 1'b1;
+									du_state          <= DU_WAIT_CE_CLR;
 								end else if (biu_owner == OWN_IF) begin
-									if (ifetch_req && (ifetch_la[31:2] == {if_la_hi_q, if_pa_word_q[7:2]}) &&
-									    (ifetch_fc == if_fc_q)) begin
+									if (ifetch_req && !if_aborted_q &&
+									    (ifetch_la[7:2] == if_pa_word_q[7:2]) && (ifetch_fc == if_fc_q)) begin
 										if_bus_rdata_q  <= 32'd0;
 										if_berr_q       <= 1'b1;
 										if_done_ready_q <= 1'b1;
@@ -1989,18 +1998,21 @@ module mc68030_cache_biu
 								end
 							end
 						end else if (term_avec) begin
-							as_n            <= 1'b1;
-							ds_n            <= 1'b1;
-							cbreq_n         <= 1'b1;
-							dben_n          <= 1'b1;
-							rmc_first_cyc_q <= 1'b0;
-							t_valid         <= 1'b0;
-							du_bus_rdata_q  <= 32'd0;
-							du_berr_q       <= 1'b0;
-							du_avec_q       <= 1'b1;
-							du_done_ready_q <= 1'b1;
-							du_state        <= DU_WAIT_CE_CLR;
-							bst             <= BIU_POST;
+							as_n              <= 1'b1;
+							ds_n              <= 1'b1;
+							cbreq_n           <= 1'b1;
+							dben_n            <= 1'b1;
+							rmc_first_cyc_q   <= 1'b0;
+							t_valid           <= 1'b0;
+							du_bus_rdata_q    <= 32'd0;
+							du_hit_off_q      <= 2'd0;
+							du_hit_nbytes_q   <= 3'd4;
+							du_hit_is_part2_q <= 1'b0;
+							du_berr_q         <= 1'b0;
+							du_avec_q         <= 1'b1;
+							du_done_ready_q   <= 1'b1;
+							du_state          <= DU_WAIT_CE_CLR;
+							bst               <= BIU_POST;
 						end else begin
 							// Successful cycle completion
 							rmc_first_cyc_q <= 1'b0;
@@ -2019,8 +2031,8 @@ module mc68030_cache_biu
 								if (biu_owner == OWN_WPB) begin
 									if (wpb_two && !wpb_stage) begin
 										wpb_stage     <= 1'b1;
-										wpb_la_hi     <= wpb_la_hi + {23'd0, &wpb_pa[7:2]};
-										wpb_pa        <= {wpb_pa[31:2] + 30'd1, 2'b00};
+										wpb_la_hi     <= la_hi_inc_out;
+										wpb_pa        <= {pa_inc_out, 2'b00};
 										wpb_n_cur     <= wpb_n1;
 										wpb_total_cur <= wpb_n1;
 									end else begin
@@ -2028,22 +2040,29 @@ module mc68030_cache_biu
 									end
 								end else if (biu_owner == OWN_DU) begin
 									if (du_is_iack) begin
-										du_bus_rdata_q  <= {24'd0, end_iack_vec};
-										du_berr_q       <= 1'b0;
-										du_avec_q       <= 1'b0;
-										du_done_ready_q <= 1'b1;
-										du_state        <= DU_WAIT_CE_CLR;
+										du_bus_rdata_q    <= d_i;
+										du_hit_off_q      <= (term_port == PORT_32) ? 2'd3 :
+										                     (term_port == PORT_16) ? 2'd1 : 2'd0;
+										du_hit_nbytes_q   <= 3'd1;
+										du_hit_is_part2_q <= 1'b0;
+										du_berr_q         <= 1'b0;
+										du_avec_q         <= 1'b0;
+										du_done_ready_q   <= 1'b1;
+										du_state          <= DU_WAIT_CE_CLR;
 									end else if (du_two && !du_stage) begin
 										// Advance DU in-place to Portion 2 registered address!
 										du_stage     <= 1'b1;
-										du_la_hi     <= du_la_hi + {23'd0, &du_pa[7:2]};
-										du_pa        <= {du_pa[31:2] + 30'd1, 2'b00};
+										du_la_hi     <= la_hi_inc_out;
+										du_pa        <= {pa_inc_out, 2'b00};
 										du_n_cur     <= du_n1;
 										du_total_cur <= du_n1;
 										if (!du_is_wr) begin
-											du_part1_data <= end_part_val[23:0];
-											du_nocbreq    <= t_cbreq && term_ciin;
-											du_state      <= DU_P2_LOOKUP;
+											du_bus_rdata_q   <= end_ebuf_next;
+											du_hit_off_q     <= t_start_off;
+											du_hit_nbytes_q  <= t_nbytes;
+											du_p1_from_bus_q <= 1'b1;
+											du_nocbreq       <= t_cbreq && term_ciin;
+											du_state         <= DU_P2_LOOKUP;
 										end else if (dc_en && !du_ci && (du_fc != 3'd7)) begin
 											du_state <= DU_WR_PART2;
 										end else begin
@@ -2059,15 +2078,15 @@ module mc68030_cache_biu
 											end
 										end
 										if (du_is_wr) begin
-											du_bus_rdata_q <= 32'd0;
-										end else if (du_two) begin
-											du_bus_rdata_q <= combine_portions(
-												du_part1_data,
-												end_part_val[23:0],
-												du_n1
-											);
+											du_bus_rdata_q    <= 32'd0;
+											du_hit_off_q      <= 2'd0;
+											du_hit_nbytes_q   <= 3'd4;
+											du_hit_is_part2_q <= 1'b0;
 										end else begin
-											du_bus_rdata_q <= end_part_val;
+											du_bus_rdata_q    <= end_ebuf_next;
+											du_hit_off_q      <= t_start_off;
+											du_hit_nbytes_q   <= t_nbytes;
+											du_hit_is_part2_q <= du_two;
 										end
 										du_berr_q       <= 1'b0;
 										du_avec_q       <= 1'b0;
@@ -2075,8 +2094,8 @@ module mc68030_cache_biu
 										du_state        <= DU_WAIT_CE_CLR;
 									end
 								end else if (biu_owner == OWN_IF) begin
-									if (ifetch_req && (ifetch_la[31:2] == {if_la_hi_q, if_pa_word_q[7:2]}) &&
-									    (ifetch_fc == if_fc_q)) begin
+									if (ifetch_req && !if_aborted_q &&
+									    (ifetch_la[7:2] == if_pa_word_q[7:2]) && (ifetch_fc == if_fc_q)) begin
 										if_bus_rdata_q  <= end_ebuf_next;
 										if_berr_q       <= 1'b0;
 										if_done_ready_q <= 1'b1;
@@ -2090,9 +2109,7 @@ module mc68030_cache_biu
 							if (term_burst) begin
 								// Enter 4-longword wrap-around burst fill (MC68030UM 7.3.7 S4..S9)
 								if (!term_ciin && t_cache_fill) begin
-									biu_fill_pa_q   <= t_pa_word;
-									biu_fill_fc_q   <= t_fc;
-									biu_fill_data_q <= end_ebuf_next;
+									biu_fill_word_q <= t_pa_word[3:2];
 									if (t_is_icache) begin
 										ic_fill_we_q <= 1'b1;
 									end else begin
@@ -2116,9 +2133,7 @@ module mc68030_cache_biu
 										t_valid     <= 1'b0;
 										t_fill_only <= 1'b0;
 										if (!term_ciin && !t_nocache && (end_have_next == 4'b1111)) begin
-											biu_fill_pa_q   <= t_pa_word;
-											biu_fill_fc_q   <= t_fc;
-											biu_fill_data_q <= end_ebuf_next;
+											biu_fill_word_q <= t_pa_word[3:2];
 											if (t_is_icache) begin
 												ic_fill_we_q <= 1'b1;
 											end else begin
@@ -2138,9 +2153,7 @@ module mc68030_cache_biu
 								end else begin
 									t_valid <= 1'b0;
 									if (t_rw && t_cache_fill && !t_nocache && !term_ciin && (end_have_next == 4'b1111)) begin
-										biu_fill_pa_q   <= t_pa_word;
-										biu_fill_fc_q   <= t_fc;
-										biu_fill_data_q <= end_ebuf_next;
+										biu_fill_word_q <= t_pa_word[3:2];
 										if (t_is_icache) begin
 											ic_fill_we_q <= 1'b1;
 										end else begin
@@ -2192,9 +2205,8 @@ module mc68030_cache_biu
 							bst     <= BIU_POST;
 						end else begin
 							if (!beat_ciin_lat && t_cache_fill) begin
-								biu_fill_pa_q   <= {t_pa_word[31:4], burst_word};
-								biu_fill_fc_q   <= t_fc;
-								biu_fill_data_q <= d_i;
+								biu_fill_word_q <= burst_word;
+								t_ebuf          <= d_i;
 								if (t_is_icache) begin
 									ic_fill_we_q <= 1'b1;
 								end else begin
@@ -2237,13 +2249,13 @@ module mc68030_cache_biu
 						d_oe   <= 1'b0;
 						dben_n <= 1'b1;
 						if (!biu_halt_gate) begin
-							a       <= {t_pa_word, t_cur_off};
-							fc      <= t_fc;
-							siz     <= bytes_to_siz(t_fill_only ? end_miss_cur[4:2] : t_total);
-							rw      <= t_rw;
-							ciout_n <= ~t_ciout;
+							a       <= launch_pa;
+							fc      <= launch_fc;
+							siz     <= launch_siz;
+							rw      <= launch_rw;
+							ciout_n <= ~launch_ciout;
 							ecs_n   <= 1'b0;
-							ocs_n   <= 1'b1;
+							ocs_n   <= ~launch_ocs;
 							as_n    <= 1'b1;
 							ds_n    <= 1'b1;
 							cbreq_n <= 1'b1;
@@ -2261,11 +2273,10 @@ module mc68030_cache_biu
 	end
 
 	wire _unused_ok = &{1'b0, cacr[31:14], cacr[7:5], caar[31:8], caar[1:0],
-		snoop_we, snoop_addr, ifetch_la[1:0], ifetch_pa[1:0], ifetch_fc[1:0],
-		wpb_restore_state[69], end_miss_cur[1:0], end_miss_next[4:2],
-		dc_hit_extracted[31:24], end_part_val[31:24],
+		snoop_we, snoop_addr, ifetch_la[31:8], ifetch_la[1:0], ifetch_pa[1:0], ifetch_fc[1:0],
+		wpb_restore_state[69], end_miss_cur[1:0], end_miss_next[4:2], launch_from_if,
 		dc_ram_raddr, dc_ram_waddr, dc_ram_we, dc_ram_wdata,
-		dc_inv_line_q, dc_inflight_line_pa, dc_inflight_active, dc_inflight_snooped,
+		dc_inv_line_q, dc_inflight_active, dc_inflight_snooped,
 		dc_cpu_inv_req, dc_tag_ridx, dc_tag_we_req, dc_tag_we_idx, dc_tag_we_val,
 		dc_snoop_tag_rd, dc_upd_en, dc_upd_line, dc_upd_val};
 

@@ -172,7 +172,7 @@ module tb_cpu_fault_adv (
 		.ipl_n        (3'b111),
 		.ipend_n      (u_ipend_n),
 		.cdis_n       (1'b1),
-		.mmudis_n     (1'b0),
+		.mmudis_n     (1'b1),
 		.refill_n     (u_refill_n),
 		.status_n     (u_status_n),
 		.snoop_we     (1'b0),

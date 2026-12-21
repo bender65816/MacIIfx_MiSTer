@@ -80,6 +80,8 @@ module tb_cpu_seq
 	uword_t     uw_020,  uw_ec030,  uw_030;
 	wire [10:0] upc_020, upc_ec030;
 	wire [47:0] save_020, save_ec030;
+	wire        w_020, p_020, r_020, w_ec030, p_ec030, r_ec030, w_030, p_030, r_030;
+	wire  [1:0] d_020, d_ec030, d_030;
 
 	assign dec_raw_020   = dec_020;
 	assign dec_raw_ec030 = dec_ec030;
@@ -108,7 +110,11 @@ module tb_cpu_seq
 		.dec_entry        (dec_020),
 		.uword            (uw_020),
 		.upc_cur          (upc_020),
-		.upc_save_state   (save_020)
+		.upc_save_state   (save_020),
+		.in_pmmu_walk     (w_020),
+		.pending_dispatch (p_020),
+		.dec_ready        (r_020),
+		.walk_ret_depth   (d_020)
 	);
 
 	mc68030_ucode_rom #(
@@ -133,7 +139,11 @@ module tb_cpu_seq
 		.dec_entry        (dec_ec030),
 		.uword            (uw_ec030),
 		.upc_cur          (upc_ec030),
-		.upc_save_state   (save_ec030)
+		.upc_save_state   (save_ec030),
+		.in_pmmu_walk     (w_ec030),
+		.pending_dispatch (p_ec030),
+		.dec_ready        (r_ec030),
+		.walk_ret_depth   (d_ec030)
 	);
 
 	mc68030_ucode_rom #(
@@ -158,8 +168,15 @@ module tb_cpu_seq
 		.dec_entry        (dec_030),
 		.uword            (uw_030),
 		.upc_cur          (upc_cur),
-		.upc_save_state   (upc_save_state)
+		.upc_save_state   (upc_save_state),
+		.in_pmmu_walk     (w_030),
+		.pending_dispatch (p_030),
+		.dec_ready        (r_030),
+		.walk_ret_depth   (d_030)
 	);
+
+	wire [31:0] u_next_pc;
+	wire        u_sc_flt, u_sb_flt, u_ext_flt_lat;
 
 	mc68030_pipe_au u_pipe_au (
 		.clk                 (clk),
@@ -186,12 +203,14 @@ module tb_cpu_seq
 		.pipe_stage_c        (pipe_stage_c),
 		.pipe_stage_b_addr   (pipe_stage_b_addr),
 		.au_op               (au_op_t'(au_op_raw)),
+		.au_mar_we           (1'b1),
 		.op_size             (op_size_t'(op_size_raw)),
 		.an_is_a7            (an_is_a7),
 		.au_base             (au_base),
 		.au_index            (au_index),
 		.au_scale            (au_scale),
 		.au_disp             (au_disp),
+		.ifetch_suppress     (pc_load_en || (au_op_t'(au_op_raw) == AU_LOAD_PC_A) || pipe_restore_en),
 		.pc_load_en          (pc_load_en),
 		.pc_load_val         (pc_load_val),
 		.pipe_restore_en     (pipe_restore_en),
@@ -199,9 +218,14 @@ module tb_cpu_seq
 		.pipe_restore_c      (pipe_restore_c),
 		.pipe_restore_b_addr (pipe_restore_b_addr),
 		.au_out              (au_out),
-		.mar_out             (mar_out)
+		.mar_out             (mar_out),
+		.pipe_next_pc        (u_next_pc),
+		.pipe_stage_c_fault  (u_sc_flt),
+		.pipe_stage_b_fault  (u_sb_flt),
+		.pipe_ext_flt_latched(u_ext_flt_lat)
 	);
 
-	wire _unused_ok = &{1'b0, uw_020, uw_ec030, upc_020, upc_ec030, save_020, save_ec030};
+	wire _unused_ok = &{1'b0, u_next_pc, u_sc_flt, u_sb_flt, u_ext_flt_lat, uw_020, uw_ec030, upc_020, upc_ec030, save_020, save_ec030,
+		w_020, p_020, r_020, d_020, w_ec030, p_ec030, r_ec030, d_ec030, w_030, p_030, r_030, d_030};
 
 endmodule

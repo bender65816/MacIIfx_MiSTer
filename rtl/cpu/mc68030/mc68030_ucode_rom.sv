@@ -2,6 +2,7 @@
 // with 16-to-11-bit primary opcode equivalence compressor and 2-level return stack.
 // Reference: MC68030UM/AD Sections 1, 8, 9, 10, 11 and M68000PM/AD.
 
+(* altera_attribute = "-name OPTIMIZATION_TECHNIQUE BALANCED" *)
 module mc68030_ucode_rom
 	import mc68030_pkg::*;
 #(
@@ -32,7 +33,11 @@ module mc68030_ucode_rom
 	output dec_entry_t        dec_entry,
 	output uword_t            uword,
 	output logic       [10:0] upc_cur,
-	output logic       [47:0] upc_save_state
+	output logic       [47:0] upc_save_state,
+	output wire               in_pmmu_walk,
+	output wire               pending_dispatch,
+	output wire               dec_ready,
+	output wire         [1:0] walk_ret_depth
 );
 
 	// Idle NOP dispatch vector at end of reset block
@@ -66,8 +71,28 @@ module mc68030_ucode_rom
 	logic [79:0] uword_q;
 
 	initial begin
+`ifdef VERILATOR
+		int fd;
+		fd = $fopen(DECODE_HEX, "r");
+		if (fd != 0) begin
+			$fclose(fd);
+			$readmemh(DECODE_HEX, dec_rom);
+			$readmemh(UCODE_HEX, ucode_rom);
+		end else begin
+			fd = $fopen("../../../rtl/cpu/mc68030/rom/mc68030_decode.memh", "r");
+			if (fd != 0) begin
+				$fclose(fd);
+				$readmemh("../../../rtl/cpu/mc68030/rom/mc68030_decode.memh", dec_rom);
+				$readmemh("../../../rtl/cpu/mc68030/rom/mc68030_ucode.memh", ucode_rom);
+			end else begin
+				$readmemh("../../rtl/cpu/mc68030/rom/mc68030_decode.memh", dec_rom);
+				$readmemh("../../rtl/cpu/mc68030/rom/mc68030_ucode.memh", ucode_rom);
+			end
+		end
+`else
 		$readmemh(DECODE_HEX, dec_rom);
 		$readmemh(UCODE_HEX, ucode_rom);
+`endif
 	end
 
 	// -----------------------------------------------------------------------
@@ -427,9 +452,13 @@ module mc68030_ucode_rom
 	assign uword          = uword_cur;
 	assign dec_entry      = (decode_latch_en || pending_dispatch_q || !latched_valid_q) ?
 	                        dec_rom_entry : dec_latched_q;
-	assign upc_cur        = upc_q;
-	assign upc_save_state = {dec_entry.op_size, dec_entry.exec_uaddr,
-	                         uret_depth_q, uret1_q, uret0_q, upc_q};
+	assign upc_cur          = upc_q;
+	assign upc_save_state   = {dec_entry.op_size, dec_entry.exec_uaddr,
+	                           uret_depth_q, uret1_q, uret0_q, upc_q};
+	assign in_pmmu_walk     = in_pmmu_walk_q;
+	assign pending_dispatch = pending_dispatch_q;
+	assign dec_ready        = dec_q_ready;
+	assign walk_ret_depth   = walk_ret_depth_q;
 
 	wire eff_cond = (uword_cur.cond_sel == COND_ALWAYS) ? 1'b1 :
 	                (uword_cur.cond_sel == COND_NEVER)  ? 1'b0 :
@@ -443,11 +472,42 @@ module mc68030_ucode_rom
 
 	wire pmmu_walk_trig = pmmu_walk_req && !in_pmmu_walk_q && !mem_bypasses_atc;
 
+	// Precompute unstalled normal next-uPC in parallel so stall / pmmu_walk_trig / fault_inject_req
+	// mux at the final single LUT stage right in front of the MicroROM M10K address pins.
+	logic [10:0] upc_normal_next;
+	always_comb begin
+		upc_normal_next = upc_q;
+		if (!in_pmmu_walk_q && (pending_dispatch_q || dispatch_next_ir || (uword_cur.seq_op == SEQ_END_INST))) begin
+			if (!pending_dispatch_q && (uword_cur.au_op == AU_ADVANCE_IR)) begin
+				upc_normal_next = UPC_IDLE_DISPATCH;
+			end else if (dec_q_ready) begin
+				if (dec_rom_entry.is_linea)
+					upc_normal_next = UPC_LINEA_TRAP;
+				else if (dec_rom_entry.is_linef)
+					upc_normal_next = UPC_LINEF_TRAP;
+				else if (dec_rom_entry.is_illegal)
+					upc_normal_next = UPC_ILLEGAL_TRAP;
+				else if (dec_rom_entry.use_ea_sub)
+					upc_normal_next = dec_rom_entry.ea_uaddr;
+				else
+					upc_normal_next = dec_rom_entry.exec_uaddr;
+			end else begin
+				upc_normal_next = UPC_IDLE_DISPATCH;
+			end
+		end else begin
+			case (uword_cur.seq_op)
+				SEQ_DISPATCH_EXEC: upc_normal_next = dec_entry.exec_uaddr;
+				SEQ_CALL:          upc_normal_next = eff_cond ? uword_cur.target_upc : (upc_q + 11'd1);
+				SEQ_RET:           upc_normal_next = eff_cond ? uret0_q              : (upc_q + 11'd1);
+				default:           upc_normal_next = eff_cond ? uword_cur.target_upc : (upc_q + 11'd1);
+			endcase
+		end
+	end
+
 	// -----------------------------------------------------------------------
 	// Next-uPC & Return Stack Combinational Logic
 	// -----------------------------------------------------------------------
 	always_comb begin
-		upc_next              = upc_q;
 		uret0_next            = uret0_q;
 		uret1_next            = uret1_q;
 		uret_depth_next       = uret_depth_q;
@@ -458,7 +518,6 @@ module mc68030_ucode_rom
 		latched_valid_next    = latched_valid_q;
 
 		if (rte_upc_load_en) begin
-			upc_next                    = rte_upc_state[10:0];
 			uret0_next                  = rte_upc_state[21:11];
 			uret1_next                  = rte_upc_state[32:22];
 			uret_depth_next             = rte_upc_state[34:33];
@@ -468,25 +527,20 @@ module mc68030_ucode_rom
 			in_pmmu_walk_next           = 1'b0;
 			pending_dispatch_next       = 1'b0;
 		end else if (fault_inject_req) begin
-			upc_next              = fault_target_upc;
 			uret0_next            = 11'd0;
 			uret1_next            = 11'd0;
 			uret_depth_next       = 2'd0;
 			in_pmmu_walk_next     = 1'b0;
 			pending_dispatch_next = 1'b0;
 		end else if (pmmu_walk_trig) begin
-			upc_next            = UPC_PMMU_WALK_ENTRY;
 			uret1_next          = uret0_q;
 			uret0_next          = upc_q;
 			walk_ret_depth_next = uret_depth_q;
 			uret_depth_next     = (uret_depth_q == 2'd2) ? 2'd2 : (uret_depth_q + 2'd1);
 			in_pmmu_walk_next   = 1'b1;
 		end else if (!stall) begin
-			if (pending_dispatch_q || dispatch_next_ir || (uword_cur.seq_op == SEQ_END_INST)) begin
-				// If current microword is popping Stage D via AU_ADVANCE_IR, Stage C enters
-				// Stage D on this clock edge; step to idle NOP while dec_rom looks up new IR.
+			if (!in_pmmu_walk_q && (pending_dispatch_q || dispatch_next_ir || (uword_cur.seq_op == SEQ_END_INST))) begin
 				if (!pending_dispatch_q && (uword_cur.au_op == AU_ADVANCE_IR)) begin
-					upc_next              = UPC_IDLE_DISPATCH;
 					pending_dispatch_next = 1'b1;
 					uret_depth_next       = 2'd0;
 				end else if (dec_q_ready) begin
@@ -494,34 +548,20 @@ module mc68030_ucode_rom
 					latched_valid_next    = 1'b1;
 					pending_dispatch_next = 1'b0;
 					in_pmmu_walk_next     = 1'b0;
-					if (dec_rom_entry.is_linea) begin
-						upc_next        = UPC_LINEA_TRAP;
-						uret0_next      = 11'd0;
-						uret1_next      = 11'd0;
-						uret_depth_next = 2'd0;
-					end else if (dec_rom_entry.is_linef) begin
-						upc_next        = UPC_LINEF_TRAP;
-						uret0_next      = 11'd0;
-						uret1_next      = 11'd0;
-						uret_depth_next = 2'd0;
-					end else if (dec_rom_entry.is_illegal) begin
-						upc_next        = UPC_ILLEGAL_TRAP;
+					if (dec_rom_entry.is_linea || dec_rom_entry.is_linef || dec_rom_entry.is_illegal) begin
 						uret0_next      = 11'd0;
 						uret1_next      = 11'd0;
 						uret_depth_next = 2'd0;
 					end else if (dec_rom_entry.use_ea_sub) begin
-						upc_next        = dec_rom_entry.ea_uaddr;
 						uret0_next      = dec_rom_entry.exec_uaddr;
 						uret1_next      = 11'd0;
 						uret_depth_next = 2'd1;
 					end else begin
-						upc_next        = dec_rom_entry.exec_uaddr;
 						uret0_next      = 11'd0;
 						uret1_next      = 11'd0;
 						uret_depth_next = 2'd0;
 					end
 				end else begin
-					upc_next              = UPC_IDLE_DISPATCH;
 					pending_dispatch_next = 1'b1;
 				end
 			end else begin
@@ -532,7 +572,6 @@ module mc68030_ucode_rom
 
 				case (uword_cur.seq_op)
 					SEQ_DISPATCH_EXEC: begin
-						upc_next = dec_entry.exec_uaddr;
 						if (uret_depth_q != 2'd0) begin
 							uret0_next      = uret1_q;
 							uret1_next      = 11'd0;
@@ -542,18 +581,14 @@ module mc68030_ucode_rom
 
 					SEQ_CALL: begin
 						if (eff_cond) begin
-							upc_next        = uword_cur.target_upc;
 							uret1_next      = uret0_q;
 							uret0_next      = upc_q + 11'd1;
 							uret_depth_next = (uret_depth_q == 2'd2) ? 2'd2 : (uret_depth_q + 2'd1);
-						end else begin
-							upc_next = upc_q + 11'd1;
 						end
 					end
 
 					SEQ_RET: begin
 						if (eff_cond) begin
-							upc_next        = uret0_q;
 							uret0_next      = uret1_q;
 							uret1_next      = 11'd0;
 							uret_depth_next = (uret_depth_q == 2'd0) ? 2'd0 : (uret_depth_q - 2'd1);
@@ -561,17 +596,27 @@ module mc68030_ucode_rom
 							    ((uret_depth_q == 2'd0) || ((uret_depth_q - 2'd1) == walk_ret_depth_q))) begin
 								in_pmmu_walk_next = 1'b0;
 							end
-						end else begin
-							upc_next = upc_q + 11'd1;
 						end
 					end
 
-					default: begin // SEQ_NEXT, SEQ_TRAP, SEQ_FAULT_FRAME, SEQ_SPECIAL
-						upc_next = eff_cond ? uword_cur.target_upc : (upc_q + 11'd1);
+					default: begin
+						if (in_pmmu_walk_q && (uword_cur.pmmu_op == PMMU_ATC_LOAD) &&
+						    eff_cond && (uword_cur.target_upc == UPC_BUS_ERR_LONG)) begin
+							in_pmmu_walk_next     = 1'b0;
+							uret0_next            = 11'd0;
+							uret1_next            = 11'd0;
+							uret_depth_next       = 2'd0;
+							pending_dispatch_next = 1'b0;
+						end
 					end
 				endcase
 			end
 		end
+
+		upc_next = rte_upc_load_en  ? rte_upc_state[10:0] :
+		           fault_inject_req ? fault_target_upc    :
+		           pmmu_walk_trig   ? UPC_PMMU_WALK_ENTRY :
+		           stall            ? upc_q               : upc_normal_next;
 	end
 
 	assign upc_next_m10k = reset ? UPC_RESET_ENTRY : (ce ? upc_next : upc_q);
