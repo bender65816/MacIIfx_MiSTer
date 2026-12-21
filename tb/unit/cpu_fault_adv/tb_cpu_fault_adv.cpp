@@ -699,6 +699,7 @@ bool run_part2_pmmu_demand_paging(FaultHarness &h) {
 		uint32_t ctrl = 0x7FFF0001u; // LU=0, LIMIT=$7FFF, DT=01 (early-termination page descriptor), U=0, M=0
 		uint32_t addr = (s << 18);
 		if (s == 1u)    addr = 0x00000FF0u; // non-zero page-offset bits [11:4] masked by PS=12 page_mask_24
+		if (s == 2u || s == 3u) addr = 0x00000000u; // remap segs 2 & 3 -> PA $0000_0000 for nested full-ext ATC walk test
 		if (s == 0x3Fu) ctrl = 0x7FFF0041u; // CI=1 for mailbox
 		h.wr32(0x00038000u + s * 8u + 0u, ctrl);
 		h.wr32(0x00038000u + s * 8u + 4u, addr);
@@ -717,6 +718,14 @@ bool run_part2_pmmu_demand_paging(FaultHarness &h) {
 	cb.assert_dn_eq_u32(0, 0x00038008u, 0x1019u);
 	cb.w16(0xF039u); cb.w16(0x2015u); cb.w32(0x00064000u); // PLOADW #5, ($00064000).L -> sets U=1, M=1!
 	cb.assert_mem_eq_u32(0x00038008u, 0x7FFF0019u, 1, 0x101Au);
+
+	// 2g) Nested full-extension memory-indirect MOVE.L ([$0016.W, A0]), D0 triggering PMMU ATC walk inside u_ea_full_sub
+	// PA $0002_5016 (LA $000A_5016 in seg 2) holds pointer LA $000E_4000 (seg 3 -> PA $0002_4000 = $AAAA_1111);
+	// neither seg 2 nor seg 3 is in the ATC, exercising SEQ_CALL u_ea_full_sub + nested PMMU walk + pipe refill.
+	cb.move_l_imm_absl(0x000E4000u, 0x00025016u);
+	cb.w16(0x207Cu); cb.w32(0x000A5000u);                  // MOVEA.L #$000A5000, A0
+	cb.w16(0x2030u); cb.w16(0x0161u); cb.w16(0x0016u);     // MOVE.L ([$0016.W, A0]), D0
+	cb.assert_dn_eq_u32(0, 0xAAAA1111u, 0x101Bu);
 
 	cb.finish_ok();
 	h.load_code(cb);

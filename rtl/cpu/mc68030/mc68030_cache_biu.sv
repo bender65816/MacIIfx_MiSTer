@@ -733,18 +733,14 @@ module mc68030_cache_biu
 		ic_ram_waddr = biu_fill_pa[7:2];
 		ic_ram_wdata = t_ebuf;
 
+		dc_ram_waddr = ph_posedge40 ? biu_fill_pa[7:2] : dc_cpu_wr_pa[7:2];
+		dc_ram_wdata = ph_posedge40 ? t_ebuf           : dc_cpu_wr_data;
 		if (ph_posedge40 && dc_fill_we_q && !reset) begin
-			dc_ram_we    = 4'b1111;
-			dc_ram_waddr = biu_fill_pa[7:2];
-			dc_ram_wdata = t_ebuf;
+			dc_ram_we = 4'b1111;
 		end else if (ph_negedge40 && dc_wr_store && !reset) begin
-			dc_ram_we    = dc_cpu_wr_be;
-			dc_ram_waddr = dc_cpu_wr_pa[7:2];
-			dc_ram_wdata = dc_cpu_wr_data;
+			dc_ram_we = dc_cpu_wr_be;
 		end else begin
-			dc_ram_we    = 4'b0000;
-			dc_ram_waddr = 6'd0;
-			dc_ram_wdata = 32'd0;
+			dc_ram_we = 4'b0000;
 		end
 	end
 

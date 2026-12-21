@@ -548,19 +548,9 @@ module mc68030_ucode_rom
 					latched_valid_next    = 1'b1;
 					pending_dispatch_next = 1'b0;
 					in_pmmu_walk_next     = 1'b0;
-					if (dec_rom_entry.is_linea || dec_rom_entry.is_linef || dec_rom_entry.is_illegal) begin
-						uret0_next      = 11'd0;
-						uret1_next      = 11'd0;
-						uret_depth_next = 2'd0;
-					end else if (dec_rom_entry.use_ea_sub) begin
-						uret0_next      = dec_rom_entry.exec_uaddr;
-						uret1_next      = 11'd0;
-						uret_depth_next = 2'd1;
-					end else begin
-						uret0_next      = 11'd0;
-						uret1_next      = 11'd0;
-						uret_depth_next = 2'd0;
-					end
+					uret0_next            = 11'd0;
+					uret1_next            = 11'd0;
+					uret_depth_next       = 2'd0;
 				end else begin
 					pending_dispatch_next = 1'b1;
 				end
@@ -572,11 +562,9 @@ module mc68030_ucode_rom
 
 				case (uword_cur.seq_op)
 					SEQ_DISPATCH_EXEC: begin
-						if (uret_depth_q != 2'd0) begin
-							uret0_next      = uret1_q;
-							uret1_next      = 11'd0;
-							uret_depth_next = uret_depth_q - 2'd1;
-						end
+						uret0_next      = 11'd0;
+						uret1_next      = 11'd0;
+						uret_depth_next = 2'd0;
 					end
 
 					SEQ_CALL: begin

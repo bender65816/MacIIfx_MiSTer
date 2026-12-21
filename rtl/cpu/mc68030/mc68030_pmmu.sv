@@ -51,69 +51,57 @@ module mc68030_pmmu
 	output logic              pmmu_tc_enable
 );
 
-	generate
-		if (ENABLE_PMMU) begin : gen_pmmu
+	localparam int ATC_ENTRIES = 22;
 
-			localparam int ATC_ENTRIES = 22;
+	// Helper functions (MC68030UM Section 9)
+	function automatic logic tt_match(
+		input logic  [7:0] tt_lab,
+		input logic  [7:0] tt_lam,
+		input logic        tt_e,
+		input logic        tt_rw,
+		input logic        tt_rmw,
+		input logic  [2:0] tt_fcb,
+		input logic  [2:0] tt_fcm,
+		input logic  [7:0] la_hi,
+		input logic  [2:0] fc,
+		input logic        rw,
+		input logic        rmw
+	);
+		logic addr_ok, fc_ok, rw_ok;
+		addr_ok = (((la_hi ^ tt_lab) & ~tt_lam) == 8'd0);
+		fc_ok   = (((fc ^ tt_fcb) & ~tt_fcm) == 3'd0);
+		rw_ok   = tt_rmw ? 1'b1 : (!rmw && (rw == tt_rw));
+		return tt_e && addr_ok && fc_ok && rw_ok;
+	endfunction
 
-			// Helper functions (MC68030UM Section 9)
-			function automatic logic tt_match(
-				input logic  [7:0] tt_lab,
-				input logic  [7:0] tt_lam,
-				input logic        tt_e,
-				input logic        tt_rw,
-				input logic        tt_rmw,
-				input logic  [2:0] tt_fcb,
-				input logic  [2:0] tt_fcm,
-				input logic  [7:0] la_hi,
-				input logic  [2:0] fc,
-				input logic        rw,
-				input logic        rmw
-			);
-				logic addr_ok, fc_ok, rw_ok;
-				addr_ok = (((la_hi ^ tt_lab) & ~tt_lam) == 8'd0);
-				fc_ok   = (((fc ^ tt_fcb) & ~tt_fcm) == 3'd0);
-				rw_ok   = tt_rmw ? 1'b1 : (!rmw && (rw == tt_rw));
-				return tt_e && addr_ok && fc_ok && rw_ok;
-			endfunction
+	// Extract w-bit index field from LA[31:8] using precomputed next_bitpos = bitpos - w
+	function automatic logic [14:0] extract_field(
+		input logic [23:0] la_hi,
+		input logic  [4:0] next_bp,
+		input logic  [3:0] w
+	);
+		logic  [4:0] shift_r;
+		logic [23:0] shifted;
+		logic [14:0] mask;
+		logic        unused_hi;
+		shift_r   = next_bp - 5'd7;
+		shifted   = la_hi >> shift_r;
+		unused_hi = ^shifted[23:15];
+		for (int b = 0; b < 15; b++)
+			mask[b] = (w > b[3:0]) ^ (unused_hi & 1'b0);
+		return shifted[14:0] & mask;
+	endfunction
 
-			// Extract w-bit index field from LA[31:8] using precomputed next_bitpos = bitpos - w
-			function automatic logic [14:0] extract_field(
-				input logic [23:0] la_hi,
-				input logic  [4:0] next_bp,
-				input logic  [3:0] w
-			);
-				logic  [4:0] shift_r;
-				logic [14:0] mask;
-				shift_r = next_bp - 5'd7;
-				case (w)
-					4'd0:    mask = 15'h0000;
-					4'd1:    mask = 15'h0001;
-					4'd2:    mask = 15'h0003;
-					4'd3:    mask = 15'h0007;
-					4'd4:    mask = 15'h000F;
-					4'd5:    mask = 15'h001F;
-					4'd6:    mask = 15'h003F;
-					4'd7:    mask = 15'h007F;
-					4'd8:    mask = 15'h00FF;
-					4'd9:    mask = 15'h01FF;
-					4'd10:   mask = 15'h03FF;
-					4'd11:   mask = 15'h07FF;
-					4'd12:   mask = 15'h0FFF;
-					4'd13:   mask = 15'h1FFF;
-					4'd14:   mask = 15'h3FFF;
-					default: mask = 15'h7FFF;
-				endcase
-				return 15'(la_hi >> shift_r) & mask;
-			endfunction
-
-			// Bitmask of LA[31:8] bits at or below bitpos for early termination
-			function automatic logic [23:0] low_mask_24(input logic [4:0] bitpos);
-				logic [23:0] m;
-				for (int i = 0; i < 24; i++)
-					m[i] = (5'(i + 8) <= bitpos);
-				return m;
-			endfunction
+	// Bitmask of LA[31:8] bits at or below bitpos for early termination
+	function automatic logic [23:0] low_mask_24(input logic [4:0] bitpos);
+		logic [23:0] m;
+		logic  [4:0] bp_i;
+		for (int i = 0; i < 24; i++) begin
+			bp_i = i[4:0] + 5'd8;
+			m[i] = (bp_i <= bitpos);
+		end
+		return m;
+	endfunction
 
 			function automatic logic lim_viol(
 				input logic        lu,
@@ -142,19 +130,15 @@ module mc68030_pmmu
 			wire   [3:0] tc_tid = tc_q[3:0];
 
 			// Active page-offset mask for LA[14:8] (PS = 8..15 -> 256B..32KB)
-			logic [6:0] page_mask_lo;
-			always_comb begin
-				case (tc_ps)
-					4'd8:    page_mask_lo = 7'b111_1111;
-					4'd9:    page_mask_lo = 7'b111_1110;
-					4'd10:   page_mask_lo = 7'b111_1100;
-					4'd11:   page_mask_lo = 7'b111_1000;
-					4'd12:   page_mask_lo = 7'b111_0000;
-					4'd13:   page_mask_lo = 7'b110_0000;
-					4'd14:   page_mask_lo = 7'b100_0000;
-					default: page_mask_lo = 7'b000_0000;
-				endcase
-			end
+			wire [6:0] page_mask_lo = {
+				tc_ps[3] & (tc_ps[2:0] <= 3'd6),
+				tc_ps[3] & (tc_ps[2:0] <= 3'd5),
+				tc_ps[3] & (tc_ps[2:0] <= 3'd4),
+				tc_ps[3] & (tc_ps[2:0] <= 3'd3),
+				tc_ps[3] & (tc_ps[2:0] <= 3'd2),
+				tc_ps[3] & (tc_ps[2:0] <= 3'd1),
+				tc_ps[3] & (tc_ps[2:0] == 3'd0)
+			};
 			wire [23:0] page_mask_24 = {17'h1FFFF, page_mask_lo};
 
 			// Configuration validation (MC68030UM Section 9.7.1 / 9.7.2 / 9.7.5.3)
@@ -209,7 +193,7 @@ module mc68030_pmmu
 			logic [27:0] wb_pend_data_q;
 
 			always @(posedge clk) begin
-				if (ce && wb_pend_valid_q)
+				if (ENABLE_PMMU && ce && wb_pend_valid_q)
 					atc_payload[wb_pend_idx_q] <= wb_pend_data_q;
 			end
 
@@ -294,7 +278,7 @@ module mc68030_pmmu
 				cam_hit_idx = 5'd0;
 				for (int k = 0; k < ATC_ENTRIES; k++) begin
 					if (cam_match_vec[k])
-						cam_hit_idx = cam_hit_idx | 5'(k);
+						cam_hit_idx = cam_hit_idx | k[4:0];
 				end
 			end
 
@@ -361,14 +345,14 @@ module mc68030_pmmu
 				!mlab_b && !(lu_write && mlab_wp) && !(lu_write && !mlab_m);
 
 			always_comb begin
-				lu_hit        = 1'b0;
+				lu_hit        = !ENABLE_PMMU;
 				lu_pa         = lu_la;
 				lu_ci         = lu_is_cpu;
 				lu_fault_berr = 1'b0;
 				lu_fault_wp   = 1'b0;
 				lu_need_walk  = 1'b0;
 
-				if (!lu_pause) begin
+				if (ENABLE_PMMU && !lu_pause) begin
 					if (!lu_translate) begin
 						lu_hit = lu_req;
 						lu_pa  = lu_la;
@@ -406,7 +390,7 @@ module mc68030_pmmu
 				victim_idx = 5'd0;
 				for (int k = ATC_ENTRIES - 1; k >= 0; k--) begin
 					if (cand_vec[k])
-						victim_idx = 5'(k);
+						victim_idx = k[4:0];
 				end
 
 				do_atc_load     = (pmmu_op == PMMU_ATC_LOAD) && !walk_l_q;
@@ -538,7 +522,7 @@ module mc68030_pmmu
 
 			// Sequential state updates
 			always @(posedge clk) begin
-				if (ce) begin
+				if (ENABLE_PMMU && ce) begin
 					if (reset) begin
 						// MC68030UM Section 9.2.2: RESET clears TC.E, TT0.E, TT1.E
 						tc_q[31]            <= 1'b0;
@@ -768,7 +752,7 @@ module mc68030_pmmu
 
 			// Reset-free ATC CAM tag payload writes (minimal 1-gate clock enable per entry)
 			always @(posedge clk) begin
-				if (ce && !reset && do_atc_load) begin
+				if (ENABLE_PMMU && ce && !reset && do_atc_load) begin
 					for (int k = 0; k < ATC_ENTRIES; k++) begin
 						if (atc_load_onehot[k]) begin
 							tag_fc_q[k]  <= walk_fc_q;
@@ -829,50 +813,35 @@ module mc68030_pmmu
 
 			// Outputs
 			always_comb begin
-				if (pmmu_op == PMMU_REG_RD) begin
-					pmmu_dout_lo = reg_rd_lo;
-					pmmu_dout_hi = reg_rd_hi;
+				if (!ENABLE_PMMU) begin
+					pmmu_dout_lo        = 32'd0;
+					pmmu_dout_hi        = 32'd0;
+					pmmu_cfg_err        = 1'b0;
+					pmmu_walk_done      = 1'b0;
+					pmmu_walk_fault     = 1'b0;
+					pmmu_walk_long_desc = 1'b0;
+					pmmu_walk_need_um   = 1'b0;
+					pmmu_tc_enable      = 1'b0;
 				end else begin
-					pmmu_dout_lo = {walk_cur_desc_pa_q, 2'b00};
-					pmmu_dout_hi = walk_um_word_q;
+					if (pmmu_op == PMMU_REG_RD) begin
+						pmmu_dout_lo = reg_rd_lo;
+						pmmu_dout_hi = reg_rd_hi;
+					end else begin
+						pmmu_dout_lo = {walk_cur_desc_pa_q, 2'b00};
+						pmmu_dout_hi = walk_um_word_q;
+					end
+					pmmu_cfg_err        = (pmmu_op == PMMU_REG_WR) ? cfg_err_comb : cfg_err_q;
+					pmmu_walk_done      = walk_done_q;
+					pmmu_walk_fault     = walk_fault_q;
+					pmmu_walk_long_desc = walk_long_desc_q;
+					pmmu_walk_need_um   = walk_need_um_q;
+					pmmu_tc_enable      = tc_e;
 				end
-				pmmu_cfg_err        = (pmmu_op == PMMU_REG_WR) ? cfg_err_comb : cfg_err_q;
-				pmmu_walk_done      = walk_done_q;
-				pmmu_walk_fault     = walk_fault_q;
-				pmmu_walk_long_desc = walk_long_desc_q;
-				pmmu_walk_need_um   = walk_need_um_q;
-				pmmu_tc_enable      = tc_e;
 			end
 
 			wire _unused_ok = &{1'b0, tc_q[30:26], srp_hi_q[15:2], srp_lo_q[3:0],
 				crp_hi_q[15:2], crp_lo_q[3:0], tt0_q[14:11], tt0_q[7], tt0_q[3],
 				tt1_q[14:11], tt1_q[7], tt1_q[3], desc_ctrl[15:9], desc_ctrl[7], desc_ctrl[5],
 				desc_addr[1:0], root_hi[15:2], root_lo[3:0]};
-
-		end else begin : gen_no_pmmu
-
-			always_comb begin
-				lu_hit              = 1'b1;
-				lu_pa               = lu_la;
-				lu_ci               = (lu_fc == 3'b111);
-				lu_fault_berr       = 1'b0;
-				lu_fault_wp         = 1'b0;
-				lu_need_walk        = 1'b0;
-				pmmu_dout_lo        = 32'd0;
-				pmmu_dout_hi        = 32'd0;
-				pmmu_cfg_err        = 1'b0;
-				pmmu_walk_done      = 1'b0;
-				pmmu_walk_fault     = 1'b0;
-				pmmu_walk_long_desc = 1'b0;
-				pmmu_walk_need_um   = 1'b0;
-				pmmu_tc_enable      = 1'b0;
-			end
-
-			wire _unused_ok = &{1'b0, clk, ce, reset, mmudis_n, lu_req, lu_rw, lu_rmw,
-				pmmu_op, pmmu_reg_sel, pmmu_din_lo, pmmu_din_hi, pmmu_walk_lo, pmmu_fc_arg, pmmu_mask_arg,
-				pmmu_ptest_level, pmmu_ptest_rw, pmmu_walk_berr};
-
-		end
-	endgenerate
 
 endmodule
