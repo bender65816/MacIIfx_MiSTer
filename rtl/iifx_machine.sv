@@ -13,6 +13,7 @@ module iifx_machine
 	input  wire         [2:0] cfg_ram_size_sel,
 	input  wire         [2:0] cfg_monitor_sense,
 	input  wire               cfg_rpu_enable,
+	input  wire               cfg_addr32_en = 1'b0,
 	input  wire        [32:0] host_timestamp,
 
 	// ROM loader (clk_40 domain: boot0.rom 512 KB System ROM + boot1.rom 16/32 KB 8-24 DeclROM)
@@ -408,19 +409,27 @@ module iifx_machine
 	(* preserve *) logic periph_reset_q;
 	(* preserve *) logic reset_rpu_80;
 	(* preserve *) logic cold_reset_80;
+	logic                cfg_rpu_enable_q;
+	logic                cfg_addr32_en_q;
+	(* preserve *) logic cfg_rpu_enable_80;
 	initial begin
-		soft_rst_cnt   = 4'd0;
-		reset_fmc_q    = 1'b1;
-		periph_reset_q = 1'b1;
-		reset_rpu_80   = 1'b1;
-		cold_reset_80  = 1'b1;
+		soft_rst_cnt      = 4'd0;
+		reset_fmc_q       = 1'b1;
+		periph_reset_q    = 1'b1;
+		reset_rpu_80      = 1'b1;
+		cold_reset_80     = 1'b1;
+		cfg_rpu_enable_q  = 1'b0;
+		cfg_addr32_en_q   = 1'b0;
+		cfg_rpu_enable_80 = 1'b0;
 	end
 	always @(posedge clk_40) begin
 		reset_fmc_q    <= reset;
 		periph_reset_q <= reset | cpu_reset_oe | (soft_rst_cnt != 4'd0);
-		if (reset)
-			soft_rst_cnt <= 4'd0;
-		else if (cpu_reset_oe)
+		if (reset) begin
+			soft_rst_cnt     <= 4'd0;
+			cfg_rpu_enable_q <= cfg_rpu_enable;
+			cfg_addr32_en_q  <= cfg_addr32_en;
+		end else if (cpu_reset_oe)
 			soft_rst_cnt <= 4'd15;
 		else if (soft_rst_cnt != 4'd0)
 			soft_rst_cnt <= soft_rst_cnt - 4'd1;
@@ -428,6 +437,8 @@ module iifx_machine
 	always @(posedge clk_80) begin
 		reset_rpu_80  <= reset;
 		cold_reset_80 <= cold_reset;
+		if (reset_rpu_80)
+			cfg_rpu_enable_80 <= cfg_rpu_enable_q;
 	end
 	wire periph_reset = periph_reset_q;
 
@@ -631,7 +642,7 @@ module iifx_machine
 		.cpu_as_n         (cpu_as_n),
 		.cpu_ds_n         (cpu_ds_n),
 		.cpu_rw           (cpu_rw),
-		.rpu_present      (cfg_rpu_enable),
+		.rpu_present      (cfg_rpu_enable_q),
 		.io_sel           (io_sel),
 		.undecoded_berr   (undecoded_berr),
 		.oss_cs           (io_sel.sel_oss),
@@ -780,7 +791,7 @@ module iifx_machine
 	iifx_rpu rpu (
 		.clk_40        (clk_80),
 		.reset         (reset_rpu_80),
-		.rpu_enable    (cfg_rpu_enable),
+		.rpu_enable    (cfg_rpu_enable_80),
 		.fmc_parity_en (fmc_parity_en),
 		.io_cs         (rpu_io_active),
 		.io_we         (~cpu_rw),
@@ -1062,6 +1073,7 @@ module iifx_machine
 		.ce_32k768       (ce.ce_32k768),
 		.ce_1hz          (ce.ce_1hz),
 		.host_timestamp  (host_timestamp),
+		.cfg_addr32_en   (cfg_addr32_en_q),
 		.via_cs          (io_sel.sel_via1),
 		.cpu_as_n        (cpu_as_n),
 		.cpu_ds_n        (cpu_ds_n),

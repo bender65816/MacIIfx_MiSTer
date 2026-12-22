@@ -7,6 +7,7 @@ module iifx_via1_rtc (
 	input  wire        ce_32k768,
 	input  wire        ce_1hz,
 	input  wire [32:0] host_timestamp,   // MiSTer UNIX seconds since 1970-01-01
+	input  wire        cfg_addr32_en = 1'b0, // Default XPRAM $8A: 1=32-bit ($05), 0=24-bit ($00)
 
 	// 68030 Host Port ($50F0_0000..$50F0_1FFF, RS = A[12:9], 8-bit on D31:24)
 	input  wire        via_cs,
@@ -145,6 +146,7 @@ module iifx_via1_rtc (
 	reg  [7:0] xpram_ext_q;
 	reg        rtc_load_tx_q;
 	reg        dirty_r;
+	reg        cfg_addr32_prev;
 
 	reg  [2:0] rtc_state;
 	reg  [2:0] rtc_bit_cnt;
@@ -184,6 +186,7 @@ module iifx_via1_rtc (
 		test_reg       = 8'h00;
 		write_protect  = 1'b1;
 		dirty_r        = 1'b0;
+		cfg_addr32_prev = 1'b0;
 		rtc_state      = RTC_CMD;
 		rtc_bit_cnt    = 3'd0;
 		rtc_rx_shift   = 8'h00;
@@ -259,6 +262,10 @@ module iifx_via1_rtc (
 			rtc_sec_idx    <= 2'd0;
 			rtc_xpram_addr <= 8'h00;
 			rtc_load_tx_q  <= 1'b0;
+			xpram_pend_we   <= 1'b1;
+			xpram_pend_addr <= 8'h8A;
+			xpram_pend_data <= cfg_addr32_en ? 8'h05 : 8'h00;
+			cfg_addr32_prev <= cfg_addr32_en;
 		end else begin
 			if (sec_tick)
 				seconds <= seconds + 32'd1;
@@ -267,6 +274,11 @@ module iifx_via1_rtc (
 				xpram_pend_we   <= 1'b1;
 				xpram_pend_addr <= nvram_ext_addr;
 				xpram_pend_data <= nvram_ext_wdata;
+			end else if ((cfg_addr32_en != cfg_addr32_prev) && rtc_ce_n) begin
+				xpram_pend_we   <= 1'b1;
+				xpram_pend_addr <= 8'h8A;
+				xpram_pend_data <= cfg_addr32_en ? 8'h05 : 8'h00;
+				cfg_addr32_prev <= cfg_addr32_en;
 			end
 
 			if (rtc_ce_n) begin

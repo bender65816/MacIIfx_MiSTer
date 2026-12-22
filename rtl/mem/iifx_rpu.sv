@@ -27,6 +27,7 @@ module iifx_rpu (
 	logic  [2:0] repl_ptr;
 
 	logic        io_cs_d;
+	logic        fmc_parity_en_d;
 	logic  [1:0] bit_ptr;
 	logic        wwp_mode;
 	logic        rpu_irq_r;
@@ -39,8 +40,9 @@ module iifx_rpu (
 	initial begin
 		cam_valid  = 8'h0;
 		repl_ptr   = 3'd0;
-		io_cs_d    = 1'b0;
-		bit_ptr    = 2'd0;
+		io_cs_d         = 1'b0;
+		fmc_parity_en_d = 1'b0;
+		bit_ptr         = 2'd0;
 		wwp_mode   = 1'b0;
 		rpu_irq_r  = 1'b0;
 		mem_rd_q   = 1'b0;
@@ -86,8 +88,9 @@ module iifx_rpu (
 		if (reset || !rpu_enable) begin
 			cam_valid  <= 8'h0;
 			repl_ptr   <= 3'd0;
-			io_cs_d    <= 1'b0;
-			bit_ptr    <= 2'd0;
+			io_cs_d         <= 1'b0;
+			fmc_parity_en_d <= 1'b0;
+			bit_ptr         <= 2'd0;
 			wwp_mode   <= 1'b0;
 			rpu_irq_r  <= 1'b0;
 			mem_rd_q   <= 1'b0;
@@ -95,15 +98,18 @@ module iifx_rpu (
 			mem_addr_q <= 25'h0;
 			mem_be_q   <= 4'h0;
 		end else begin
-			io_cs_d    <= io_cs;
-			mem_rd_q   <= mem_rd_stb;
-			mem_wr_q   <= mem_wr_stb;
-			mem_addr_q <= mem_word_addr;
-			mem_be_q   <= mem_be;
+			io_cs_d         <= io_cs;
+			fmc_parity_en_d <= fmc_parity_en;
+			mem_rd_q        <= mem_rd_stb;
+			mem_wr_q        <= mem_wr_stb;
+			mem_addr_q      <= mem_word_addr;
+			mem_be_q        <= mem_be;
 
 			if (!fmc_parity_en) begin
 				cam_valid <= 8'h0;
 				rpu_irq_r <= 1'b0;
+				if (fmc_parity_en_d)
+					wwp_mode <= 1'b0;
 			end
 
 			if (io_cs_rise) begin

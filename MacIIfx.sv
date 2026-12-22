@@ -50,6 +50,7 @@ localparam CONF_STR = {
 	"O[4:2],Memory Size,128 MB,64 MB,32 MB,16 MB,8 MB,4 MB;",
 	"O[7:5],Monitor (8-24),13\" 640x480,16\" 832x624,21\" 1152x870,15\" 640x870 B&W,12\" 512x384,21\" 1152x870 B&W,NTSC 640x480i,PAL 768x576i;",
 	"O[8],RAM Parity (RPU),Off,On;",
+	"O[9],32-Bit Addressing,Off,On;",
 	"O[122:121],Aspect Ratio,Original,Full Screen,[ARC1],[ARC2];",
 	"-;",
 	"F1,ROM,Load 8-24 Video ROM;",
@@ -186,6 +187,7 @@ iifx_machine machine (
 	.cfg_ram_size_sel  (cfg_ram_size_sel),
 	.cfg_monitor_sense (status[7:5]),
 	.cfg_rpu_enable    (status[8]),
+	.cfg_addr32_en     (status[9]),
 	.host_timestamp    (host_timestamp),
 
 	.ioctl_download    (ioctl_download),
