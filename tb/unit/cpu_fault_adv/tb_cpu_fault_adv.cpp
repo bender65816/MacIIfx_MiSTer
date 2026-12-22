@@ -18,13 +18,17 @@ constexpr uint32_t DONE_MAILBOX  = 0x00FFFFF0u;
 constexpr uint32_t DONE_OK       = 0xCAFE0001u;
 constexpr uint32_t DONE_FAIL     = 0xDEAD0000u;
 
-// Fault injector registers ($2000_0000..$2000_001F)
-constexpr uint32_t INJ_ARM_REG   = 0x20000000u;
-constexpr uint32_t INJ_MODE_REG  = 0x20000004u;
-constexpr uint32_t INJ_FCNT_REG  = 0x20000008u;
-constexpr uint32_t INJ_OCNT_REG  = 0x2000000Cu;
-constexpr uint32_t INJ_FADDR_REG = 0x20000010u;
-constexpr uint32_t INJ_FINFO_REG = 0x20000014u;
+// Fault injector & programmable wait-state registers ($2000_0000..$2000_0027)
+constexpr uint32_t INJ_ARM_REG      = 0x20000000u;
+constexpr uint32_t INJ_MODE_REG     = 0x20000004u;
+constexpr uint32_t INJ_FCNT_REG     = 0x20000008u;
+constexpr uint32_t INJ_OCNT_REG     = 0x2000000Cu;
+constexpr uint32_t INJ_FADDR_REG    = 0x20000010u;
+constexpr uint32_t INJ_FINFO_REG    = 0x20000014u;
+constexpr uint32_t SLOW_IF_ADDR_REG = 0x20000018u;
+constexpr uint32_t SLOW_IF_MASK_REG = 0x2000001Cu;
+constexpr uint32_t SLOW_IF_WAIT_REG = 0x20000020u;
+constexpr uint32_t BERR_DELAY_REG   = 0x20000024u;
 
 // Memory map
 constexpr uint32_t CODE_BASE      = 0x00001000u;
@@ -739,6 +743,748 @@ bool run_part2_pmmu_demand_paging(FaultHarness &h) {
 	return true;
 }
 
+// -----------------------------------------------------------------------------
+// Part 3: Boundary Exception (T1 Trace) on MOVEC with Non-Zero VBR
+// -----------------------------------------------------------------------------
+bool run_part3_movec_vbr_trace(FaultHarness &h) {
+	h.clear_ram();
+
+	constexpr uint32_t TEST_VBR       = 0x00010000u;
+	constexpr uint32_t TEST_CACR      = 0x00003000u; // WA=1, DBE=1 (within CACR_STORED_MASK)
+	constexpr uint32_t TEST_USP       = 0x00014000u;
+	constexpr uint32_t TEST_SFC       = 0x00000005u;
+	constexpr uint32_t TEST_DFC       = 0x00000002u;
+	constexpr uint32_t TRACE_HANDLER  = 0x00000700u;
+	constexpr uint32_t DECOY_HANDLER  = 0x00000800u;
+
+	// Decoy handler: fails immediately if exception vector fetched from wrong base
+	{
+		Asm68k fail_vec(DECOY_HANDLER);
+		fail_vec.move_l_imm_absl(DONE_FAIL | 0x3001u, DONE_MAILBOX);
+		fail_vec.bra_w(-2);
+		h.load_code(fail_vec);
+	}
+	h.wr32(0x0000000Cu, DECOY_HANDLER);
+	h.wr32(0x00000024u, DECOY_HANDLER);
+	h.wr32(TEST_CACR + 0x24u, DECOY_HANDLER);
+	h.wr32(TEST_USP  + 0x24u, DECOY_HANDLER);
+	h.wr32(TEST_VBR  + 0x0Cu, DECOY_HANDLER);
+
+	// Trace handler at VBR + $24 (Vector 9): logs count and Format/Vector, clears T1, RTE
+	{
+		Asm68k tr(TRACE_HANDLER);
+		tr.addq_l_absl(1, VEC2_LOG_BASE + 0x00u);
+		tr.w16(0x48E7u); tr.w16(0x8000u);     // MOVEM.L D0, -(A7) (pushed 4 bytes)
+		tr.w16(0x302Fu); tr.w16(4u + 6u);     // MOVE.W 10(A7), D0 (Format/Vector)
+		tr.w16(0x0280u); tr.w32(0xFFFFu);
+		tr.move_l_dn_absl(0, VEC2_LOG_BASE + 0x04u);
+		tr.w16(0x4CDFu); tr.w16(0x0001u);     // MOVEM.L (A7)+, D0
+		tr.w16(0x0257u); tr.w16(0x7FFFu);     // ANDI.W #$7FFF, (A7) (clear T1)
+		tr.rte();
+		h.load_code(tr);
+		h.wr32(TEST_VBR + 0x24u, TRACE_HANDLER);
+	}
+
+	Asm68k cb(CODE_BASE);
+	cb.movea_l_imm(0, TEST_VBR);
+	cb.w16(0x4E7Bu); cb.w16(0x8801u); // MOVEC A0, VBR
+
+	// 1) Trace boundary exception right after MOVEC D0, CACR
+	cb.move_l_imm_dn(0, TEST_CACR);
+	cb.move_w_imm_sr(0xA700u);        // T1=1 takes effect on next instruction (MOVEC)
+	cb.w16(0x4E7Bu); cb.w16(0x0002u); // MOVEC D0, CACR
+	cb.assert_mem_eq_u32(VEC2_LOG_BASE + 0x00u, 1u, 1, 0x3010u);
+	cb.assert_mem_eq_u32(VEC2_LOG_BASE + 0x04u, 0x2024u, 1, 0x3011u);
+	cb.w16(0x4E7Au); cb.w16(0x1002u); // MOVEC CACR, D1
+	cb.assert_dn_eq_u32(1, TEST_CACR, 0x3012u);
+
+	// 2) Trace boundary exception right after MOVEC A0, USP
+	cb.movea_l_imm(0, TEST_USP);
+	cb.move_w_imm_sr(0xA700u);
+	cb.w16(0x4E7Bu); cb.w16(0x8800u); // MOVEC A0, USP
+	cb.assert_mem_eq_u32(VEC2_LOG_BASE + 0x00u, 2u, 1, 0x3020u);
+	cb.assert_mem_eq_u32(VEC2_LOG_BASE + 0x04u, 0x2024u, 1, 0x3021u);
+	cb.w16(0x4E7Au); cb.w16(0x9800u); // MOVEC USP, A1
+	cb.w16(0x2209u);                  // MOVE.L A1, D1
+	cb.assert_dn_eq_u32(1, TEST_USP, 0x3022u);
+
+	// 3) Trace boundary exception right after MOVEC D0, SFC
+	cb.move_l_imm_dn(0, TEST_SFC);
+	cb.move_w_imm_sr(0xA700u);
+	cb.w16(0x4E7Bu); cb.w16(0x0000u); // MOVEC D0, SFC
+	cb.assert_mem_eq_u32(VEC2_LOG_BASE + 0x00u, 3u, 1, 0x3030u);
+	cb.assert_mem_eq_u32(VEC2_LOG_BASE + 0x04u, 0x2024u, 1, 0x3031u);
+	cb.w16(0x4E7Au); cb.w16(0x1000u); // MOVEC SFC, D1
+	cb.assert_dn_eq_u32(1, TEST_SFC, 0x3032u);
+
+	// 4) Trace boundary exception right after MOVEC D0, DFC
+	cb.move_l_imm_dn(0, TEST_DFC);
+	cb.move_w_imm_sr(0xA700u);
+	cb.w16(0x4E7Bu); cb.w16(0x0001u); // MOVEC D0, DFC
+	cb.assert_mem_eq_u32(VEC2_LOG_BASE + 0x00u, 4u, 1, 0x3040u);
+	cb.assert_mem_eq_u32(VEC2_LOG_BASE + 0x04u, 0x2024u, 1, 0x3041u);
+	cb.w16(0x4E7Au); cb.w16(0x1001u); // MOVEC DFC, D1
+	cb.assert_dn_eq_u32(1, TEST_DFC, 0x3042u);
+
+	// Verify VBR remained intact
+	cb.w16(0x4E7Au); cb.w16(0x1801u); // MOVEC VBR, D1
+	cb.assert_dn_eq_u32(1, TEST_VBR, 0x3050u);
+
+	cb.finish_ok();
+	h.load_code(cb);
+	h.reset_cpu(CODE_BASE);
+	if (!h.run_until_done()) {
+		std::fprintf(stderr, "FAIL: Part 3 MOVEC boundary exception with non-zero VBR\n");
+		return false;
+	}
+
+	std::printf("PASS [part3-movec-vbr]: Trace boundary exceptions after MOVEC (CACR/USP/SFC/DFC) fetched from VBR+$24\n");
+	return true;
+}
+
+// -----------------------------------------------------------------------------
+// Part 4: Nested Format $B & Format $A RTE DF00 Fault & Replay
+// -----------------------------------------------------------------------------
+bool run_part4_nested_rte_df00_fault(FaultHarness &h) {
+	h.clear_ram();
+
+	constexpr uint32_t LOG_SLOT_STRIDE = 0x20u; // Per-fault log at VEC2_LOG_BASE + count * 0x20
+	constexpr uint32_t PAGE33_VA       = 0x00021000u;
+	constexpr uint32_t PAGE34_VA       = 0x00022000u;
+
+	// Populate 2-level 4 KB-page tables (IS=8, PS=12, TIA=6, TIB=6 -> TC=$82C8_6600)
+	h.wr32(MMU_TBL_SUPV_A + 0u * 4u,  MMU_TBL_SUPV_B | 0x2u);
+	h.wr32(MMU_TBL_SUPV_A + 63u * 4u, MMU_TBL_SUPV_IO | 0x2u);
+	for (uint32_t p = 0; p < 64u; p++) {
+		h.wr32(MMU_TBL_SUPV_B + p * 4u, (p << 12) | 0x1u);
+	}
+	h.wr32(MMU_TBL_SUPV_IO + 63u * 4u, 0x00FFF041u);
+
+	h.wr32(MMU_TBL_USER_A + 0u * 4u,  MMU_TBL_USER_B | 0x2u);
+	h.wr32(MMU_TBL_USER_A + 63u * 4u, MMU_TBL_USER_IO | 0x2u);
+	for (uint32_t p = 0; p < 64u; p++) {
+		h.wr32(MMU_TBL_USER_B + p * 4u, (p << 12) | 0x1u);
+	}
+	h.wr32(MMU_TBL_USER_IO + 63u * 4u, 0x00FFF041u);
+
+	h.wr32(MMU_SCRATCH + 0x00u, 0x20008507u); // TT0: $20xx_xxxx untranslated, CI=1, RWM=1, FC=*
+	h.wr32(MMU_SCRATCH + 0x04u, 0x7FFF0002u); // SRP hi
+	h.wr32(MMU_SCRATCH + 0x08u, MMU_TBL_SUPV_A);
+	h.wr32(MMU_SCRATCH + 0x0Cu, 0x7FFF0002u); // CRP hi
+	h.wr32(MMU_SCRATCH + 0x10u, MMU_TBL_USER_A);
+	h.wr32(MMU_SCRATCH + 0x14u, 0x82C86600u); // TC
+
+	// Vector 2 Bus Error handler at $0500:
+	//   Invocation 1 (outer Format $B /BERR on Page 33): marks User Page 33 WP=1 so RTE DF00 faults
+	//   Invocation 2 (inner DF00 WP=1 on Page 33): repairs User Page 33 WP=0 and returns via RTE
+	//   Invocation 3 (outer Format $A /BERR on Page 34): marks User Page 34 WP=1 so RTE DF00 faults
+	//   Invocation 4 (inner DF00 WP=1 on Page 34): repairs User Page 34 WP=0 and returns via RTE
+	{
+		Asm68k v2(0x0500u);
+		v2.addq_l_absl(1, VEC2_LOG_BASE + 0x00u);
+		v2.w16(0x48E7u); v2.w16(0xE080u); // MOVEM.L D0-D2/A0, -(A7) (16 bytes pushed)
+
+		// Compute slot pointer A0 = VEC2_LOG_BASE + count * 0x20
+		v2.move_l_absl_dn(VEC2_LOG_BASE + 0x00u, 0);
+		v2.move_l_dn_absl(0, VEC2_LOG_BASE + 0x04u);
+		v2.w16(0x2200u);                  // MOVE.L D0, D1 (save count in D1)
+		v2.w16(0xE988u);                  // LSL.L #4, D0
+		v2.w16(0xE388u);                  // LSL.L #1, D0
+		v2.movea_l_imm(0, VEC2_LOG_BASE);
+		v2.w16(0xD1C0u);                  // ADDA.L D0, A0
+
+		// Log fmt_vec (16+6=22(A7)), ssw (16+10=26(A7)), fa (16+16=32(A7)), frame_sp (A7+16)
+		v2.w16(0x342Fu); v2.w16(22u);
+		v2.w16(0x0282u); v2.w32(0xFFFFu);
+		v2.w16(0x2082u);                  // MOVE.L D2, (A0)
+		v2.w16(0x342Fu); v2.w16(26u);
+		v2.w16(0x0282u); v2.w32(0xFFFFu);
+		v2.w16(0x2142u); v2.w16(4u);      // MOVE.L D2, 4(A0)
+		v2.w16(0x242Fu); v2.w16(32u);
+		v2.w16(0x2142u); v2.w16(8u);      // MOVE.L D2, 8(A0)
+		v2.w16(0x240Fu);                  // MOVE.L A7, D2
+		v2.w16(0x0682u); v2.w32(16u);     // ADDI.L #16, D2
+		v2.w16(0x2142u); v2.w16(12u);     // MOVE.L D2, 12(A0)
+
+		// Also mirror last fmt/fa into VEC2_LOG_BASE+$04/$0C for failure diagnostics
+		v2.w16(0x2428u); v2.w16(0u);
+		v2.move_l_dn_absl(2, VEC2_LOG_BASE + 0x04u);
+		v2.w16(0x2428u); v2.w16(8u);
+		v2.move_l_dn_absl(2, VEC2_LOG_BASE + 0x0Cu);
+
+		// Case 1: set User Page 33 WP=1
+		v2.cmp_l_imm_dn(1, 1u);
+		size_t n1 = v2.bcc_w_patch(0x6u);
+		v2.move_l_imm_absl(0x00021005u, MMU_TBL_USER_B + 33u * 4u);
+		size_t d1 = v2.bcc_w_patch(0x0u);
+		v2.patch_b16(n1, v2.pc());
+
+		// Case 2: repair User Page 33 WP=0
+		v2.cmp_l_imm_dn(1, 2u);
+		size_t n2 = v2.bcc_w_patch(0x6u);
+		v2.move_l_imm_absl(0x00021001u, MMU_TBL_USER_B + 33u * 4u);
+		size_t d2 = v2.bcc_w_patch(0x0u);
+		v2.patch_b16(n2, v2.pc());
+
+		// Case 3: set User Page 34 WP=1
+		v2.cmp_l_imm_dn(1, 3u);
+		size_t n3 = v2.bcc_w_patch(0x6u);
+		v2.move_l_imm_absl(0x00022005u, MMU_TBL_USER_B + 34u * 4u);
+		size_t d3 = v2.bcc_w_patch(0x0u);
+		v2.patch_b16(n3, v2.pc());
+
+		// Case 4: repair User Page 34 WP=0
+		v2.cmp_l_imm_dn(1, 4u);
+		size_t n4 = v2.bcc_w_patch(0x6u);
+		v2.move_l_imm_absl(0x00022001u, MMU_TBL_USER_B + 34u * 4u);
+		size_t d4 = v2.bcc_w_patch(0x0u);
+		v2.patch_b16(n4, v2.pc());
+
+		// Unexpected re-entry guard (prevents looping if RTE fails)
+		v2.move_l_imm_absl(DONE_FAIL | 0x40FFu, DONE_MAILBOX);
+		v2.bra_w(-2);
+
+		v2.patch_b16(d1, v2.pc());
+		v2.patch_b16(d2, v2.pc());
+		v2.patch_b16(d3, v2.pc());
+		v2.patch_b16(d4, v2.pc());
+		v2.pflusha();
+		v2.w16(0x4CDFu); v2.w16(0x0107u); // MOVEM.L (A7)+, D0-D2/A0
+		v2.rte();
+		h.load_code(v2);
+		h.wr32(2u * 4u, 0x0500u);
+	}
+
+	// TRAP #0 returns to Supervisor mode
+	{
+		Asm68k t0(0x0600u);
+		t0.w16(0x0057u); t0.w16(0x2000u); // ORI.W #$2000, (A7)
+		t0.rte();
+		h.load_code(t0);
+		h.wr32(32u * 4u, 0x0600u);
+	}
+
+	Asm68k cb(CODE_BASE);
+	cb.movea_l_imm(0, USP_TOP);
+	cb.w16(0x4E60u); // MOVE A0, USP
+
+	cb.pmove_absl_to_reg(MMU_SCRATCH + 0x00u, 0x0800u); // PMOVE TT0
+	cb.pmove_absl_to_reg(MMU_SCRATCH + 0x04u, 0x4800u); // PMOVE SRP
+	cb.pmove_absl_to_reg(MMU_SCRATCH + 0x0Cu, 0x4C00u); // PMOVE CRP
+	cb.pmove_absl_to_reg(MMU_SCRATCH + 0x14u, 0x4000u); // PMOVE TC
+
+	// 4a) Format $B outer /BERR on user-space MOVEM.L D0-D3, (A0) -> nested DF00 WP=1 fault
+	cb.move_l_imm_absl(0u, INJ_OCNT_REG);
+	cb.move_l_imm_absl(2u, INJ_ARM_REG);
+	cb.move_l_imm_dn(0, 0x11223344u);
+	cb.move_l_imm_dn(1, 0x55667788u);
+	cb.move_l_imm_dn(2, 0x99AABBCCu);
+	cb.move_l_imm_dn(3, 0xDDEEFF00u);
+	cb.move_l_imm_dn(4, 0xA55A1234u);
+	cb.move_l_imm_dn(5, 0x77778888u);
+	cb.movea_l_imm(0, PAGE33_VA);
+	cb.move_w_imm_sr(0x0000u);        // User mode (CRP)
+	cb.w16(0x48D0u); cb.w16(0x000Fu); // MOVEM.L D0-D3, (A0)
+	cb.w16(0x5285u);                  // ADDQ.L #1, D5
+	cb.trap(0);
+
+	cb.assert_dn_eq_u32(0, 0x11223344u, 0x4001u);
+	cb.assert_dn_eq_u32(1, 0x55667788u, 0x4002u);
+	cb.assert_dn_eq_u32(2, 0x99AABBCCu, 0x4003u);
+	cb.assert_dn_eq_u32(3, 0xDDEEFF00u, 0x4004u);
+	cb.assert_dn_eq_u32(4, 0xA55A1234u, 0x4005u);
+	cb.assert_dn_eq_u32(5, 0x77778889u, 0x4006u);
+	cb.w16(0x2C08u); // MOVE.L A0, D6
+	cb.assert_dn_eq_u32(6, PAGE33_VA, 0x4007u);
+	cb.w16(0x2C0Fu); // MOVE.L A7, D6
+	cb.assert_dn_eq_u32(6, ISP_TOP, 0x4008u);
+
+	cb.assert_mem_eq_u32(VEC2_LOG_BASE + 0x00u, 2u, 6, 0x4010u);
+	cb.assert_mem_eq_u32(VEC2_LOG_BASE + 1u * LOG_SLOT_STRIDE + 0u, 0xB008u, 6, 0x4011u);
+	cb.assert_mem_eq_u32(VEC2_LOG_BASE + 1u * LOG_SLOT_STRIDE + 8u, PAGE33_VA + 4u, 6, 0x4012u);
+	cb.assert_mem_eq_u32(VEC2_LOG_BASE + 1u * LOG_SLOT_STRIDE + 12u, ISP_TOP - 0x5Cu, 6, 0x4013u);
+	cb.assert_mem_eq_u32(VEC2_LOG_BASE + 2u * LOG_SLOT_STRIDE + 0u, 0xB008u, 6, 0x4014u);
+	cb.assert_mem_eq_u32(VEC2_LOG_BASE + 2u * LOG_SLOT_STRIDE + 8u, PAGE33_VA + 4u, 6, 0x4015u);
+	cb.assert_mem_eq_u32(VEC2_LOG_BASE + 2u * LOG_SLOT_STRIDE + 12u, ISP_TOP - 0xB8u, 6, 0x4016u);
+	// SSW check on both outer and inner frames: DF=1 ($0100), RW=0, FC=1 ($0001)
+	cb.move_l_absl_dn(VEC2_LOG_BASE + 1u * LOG_SLOT_STRIDE + 4u, 6);
+	cb.w16(0x0286u); cb.w32(0x01FFu);
+	cb.assert_dn_eq_u32(6, 0x0101u, 0x4017u);
+	cb.move_l_absl_dn(VEC2_LOG_BASE + 2u * LOG_SLOT_STRIDE + 4u, 6);
+	cb.w16(0x0286u); cb.w32(0x01FFu);
+	cb.assert_dn_eq_u32(6, 0x0101u, 0x4018u);
+
+	cb.assert_mem_eq_u32(PAGE33_VA + 0x00u, 0x11223344u, 6, 0x4020u);
+	cb.assert_mem_eq_u32(PAGE33_VA + 0x04u, 0x55667788u, 6, 0x4021u);
+	cb.assert_mem_eq_u32(PAGE33_VA + 0x08u, 0x99AABBCCu, 6, 0x4022u);
+	cb.assert_mem_eq_u32(PAGE33_VA + 0x0Cu, 0xDDEEFF00u, 6, 0x4023u);
+	cb.assert_mem_eq_u32(MMU_TBL_USER_B + 33u * 4u, 0x00021019u, 6, 0x4024u); // U=1, M=1, WP=0
+
+	// 4b) Format $A outer /BERR on user-space MOVE.L D4, (abs).L + NOP -> nested DF00 WP=1 fault
+	cb.move_l_imm_absl(0u, INJ_OCNT_REG);
+	cb.move_l_imm_absl(1u, INJ_ARM_REG);
+	cb.move_l_imm_dn(4, 0xCAFEBABEu);
+	cb.move_l_imm_dn(5, 0x13572468u);
+	cb.move_w_imm_sr(0x0000u);        // User mode (CRP)
+	cb.move_l_dn_absl(4, PAGE34_VA);
+	cb.nop();
+	cb.w16(0x5285u);                  // ADDQ.L #1, D5
+	cb.trap(0);
+
+	cb.assert_dn_eq_u32(4, 0xCAFEBABEu, 0x4030u);
+	cb.assert_dn_eq_u32(5, 0x13572469u, 0x4031u);
+	cb.w16(0x2C0Fu); // MOVE.L A7, D6
+	cb.assert_dn_eq_u32(6, ISP_TOP, 0x4032u);
+
+	cb.assert_mem_eq_u32(VEC2_LOG_BASE + 0x00u, 4u, 6, 0x4040u);
+	cb.assert_mem_eq_u32(VEC2_LOG_BASE + 3u * LOG_SLOT_STRIDE + 0u, 0xA008u, 6, 0x4041u);
+	cb.assert_mem_eq_u32(VEC2_LOG_BASE + 3u * LOG_SLOT_STRIDE + 8u, PAGE34_VA, 6, 0x4042u);
+	cb.assert_mem_eq_u32(VEC2_LOG_BASE + 3u * LOG_SLOT_STRIDE + 12u, ISP_TOP - 0x20u, 6, 0x4043u);
+	cb.assert_mem_eq_u32(VEC2_LOG_BASE + 4u * LOG_SLOT_STRIDE + 0u, 0xB008u, 6, 0x4044u);
+	cb.assert_mem_eq_u32(VEC2_LOG_BASE + 4u * LOG_SLOT_STRIDE + 8u, PAGE34_VA, 6, 0x4045u);
+	cb.assert_mem_eq_u32(VEC2_LOG_BASE + 4u * LOG_SLOT_STRIDE + 12u, ISP_TOP - 0x7Cu, 6, 0x4046u);
+	cb.move_l_absl_dn(VEC2_LOG_BASE + 3u * LOG_SLOT_STRIDE + 4u, 6);
+	cb.w16(0x0286u); cb.w32(0x01FFu);
+	cb.assert_dn_eq_u32(6, 0x0101u, 0x4047u);
+	cb.move_l_absl_dn(VEC2_LOG_BASE + 4u * LOG_SLOT_STRIDE + 4u, 6);
+	cb.w16(0x0286u); cb.w32(0x01FFu);
+	cb.assert_dn_eq_u32(6, 0x0101u, 0x4048u);
+
+	cb.assert_mem_eq_u32(PAGE34_VA, 0xCAFEBABEu, 6, 0x4050u);
+	cb.assert_mem_eq_u32(MMU_TBL_USER_B + 34u * 4u, 0x00022019u, 6, 0x4051u); // U=1, M=1, WP=0
+
+	cb.finish_ok();
+	h.load_code(cb);
+	h.reset_cpu(CODE_BASE);
+	if (!h.run_until_done()) {
+		std::fprintf(stderr, "FAIL: Part 4 nested Format $B/$A RTE DF00 fault & replay test\n");
+		return false;
+	}
+
+	std::printf("PASS [part4-nested-df00]: Nested Format $B & Format $A RTE DF00 PMMU WP=1 fault & replay verified\n");
+	return true;
+}
+
+// -----------------------------------------------------------------------------
+// Part 5: Slow-Memory Instruction Fetch + Data PMMU Walk + Delayed /BERR SSW=0x0155
+// -----------------------------------------------------------------------------
+bool run_part5_slow_ssw(FaultHarness &h) {
+	h.clear_ram();
+
+	constexpr uint32_t IO_FAULT_VA   = 0x00FF0000u;
+	constexpr uint32_t IO_REPAIR_PA  = 0x00025000u;
+	constexpr uint32_t TEST_SEQ_BASE = 0x00001404u;
+
+	// 2-level 4 KB-page tables (IS=8, PS=12, TIA=6, TIB=6 -> TC=$82C8_6600)
+	h.wr32(MMU_TBL_SUPV_A + 0u * 4u,  MMU_TBL_SUPV_B | 0x2u);
+	h.wr32(MMU_TBL_SUPV_A + 63u * 4u, MMU_TBL_SUPV_IO | 0x2u);
+	for (uint32_t p = 0; p < 64u; p++) {
+		h.wr32(MMU_TBL_SUPV_B + p * 4u, (p << 12) | 0x1u);
+	}
+	// I/O page 48 ($00FF_0000): CI=1, DT=1 -> initially unmapped in harness (/BERR)
+	h.wr32(MMU_TBL_SUPV_IO + 48u * 4u, IO_FAULT_VA | 0x41u);
+	// I/O page 63 ($00FF_F000): CI=1, DT=1 -> DONE_MAILBOX
+	h.wr32(MMU_TBL_SUPV_IO + 63u * 4u, 0x00FFF041u);
+
+	h.wr32(MMU_TBL_USER_A + 0u * 4u,  MMU_TBL_USER_B | 0x2u);
+	h.wr32(MMU_TBL_USER_A + 63u * 4u, MMU_TBL_USER_IO | 0x2u);
+	for (uint32_t p = 0; p < 64u; p++) {
+		h.wr32(MMU_TBL_USER_B + p * 4u, (p << 12) | 0x1u);
+	}
+	h.wr32(MMU_TBL_USER_IO + 63u * 4u, 0x00FFF041u);
+
+	h.wr32(MMU_SCRATCH + 0x00u, 0x20008507u); // TT0: $20xx_xxxx untranslated, CI=1
+	h.wr32(MMU_SCRATCH + 0x04u, 0x7FFF0002u); // SRP hi
+	h.wr32(MMU_SCRATCH + 0x08u, MMU_TBL_SUPV_A);
+	h.wr32(MMU_SCRATCH + 0x0Cu, 0x7FFF0002u); // CRP hi
+	h.wr32(MMU_SCRATCH + 0x10u, MMU_TBL_USER_A);
+	h.wr32(MMU_SCRATCH + 0x14u, 0x82C86600u); // TC
+
+	// Repair target byte for RTE DF=1 rerun of MOVE.B (A1), D0
+	h.wr32(IO_REPAIR_PA, 0x5A112233u);
+
+	// Vector 2 Bus Error handler at $0500: logs fmt/ssw/fa, remaps page 48 -> IO_REPAIR_PA, PFLUSHA, RTE
+	{
+		Asm68k v2(0x0500u);
+		v2.addq_l_absl(1, VEC2_LOG_BASE + 0x00u);
+		v2.move_l_absl_dn(VEC2_LOG_BASE + 0x00u, 0);
+		v2.cmp_l_imm_dn(0, 1u);
+		size_t ok_cnt = v2.bcc_w_patch(0x7u); // BEQ
+		v2.move_l_imm_absl(DONE_FAIL | 0x50FFu, DONE_MAILBOX);
+		v2.bra_w(-2);
+		v2.patch_b16(ok_cnt, v2.pc());
+
+		v2.w16(0x48E7u); v2.w16(0x8080u); // MOVEM.L D0/A0, -(A7) (pushed 8 bytes)
+		v2.w16(0x302Fu); v2.w16(14u);     // Format/Vector at 8+6 = 14(A7)
+		v2.w16(0x0280u); v2.w32(0xFFFFu);
+		v2.move_l_dn_absl(0, VEC2_LOG_BASE + 0x04u);
+		v2.w16(0x302Fu); v2.w16(18u);     // SSW at 8+10 = 18(A7)
+		v2.w16(0x0280u); v2.w32(0xFFFFu);
+		v2.move_l_dn_absl(0, VEC2_LOG_BASE + 0x08u);
+		v2.w16(0x202Fu); v2.w16(24u);     // FA at 8+16 = 24(A7)
+		v2.move_l_dn_absl(0, VEC2_LOG_BASE + 0x0Cu);
+
+		v2.move_l_imm_absl(IO_REPAIR_PA | 0x41u, MMU_TBL_SUPV_IO + 48u * 4u);
+		v2.pflusha();
+		v2.w16(0x4CDFu); v2.w16(0x0101u); // MOVEM.L (A7)+, D0/A0
+		v2.rte();
+		h.load_code(v2);
+		h.wr32(2u * 4u, 0x0500u);
+	}
+
+	// Setup at CODE_BASE: enable 2-level PMMU, arm pw=16 on 0x...C and dw=8 /BERR, CACR=$2101, jump to TEST_SEQ_BASE
+	{
+		Asm68k cb(CODE_BASE);
+		cb.pmove_absl_to_reg(MMU_SCRATCH + 0x00u, 0x0800u); // PMOVE TT0
+		cb.pmove_absl_to_reg(MMU_SCRATCH + 0x04u, 0x4800u); // PMOVE SRP
+		cb.pmove_absl_to_reg(MMU_SCRATCH + 0x0Cu, 0x4C00u); // PMOVE CRP
+		cb.pmove_absl_to_reg(MMU_SCRATCH + 0x14u, 0x4000u); // PMOVE TC
+		cb.pflusha();
+
+		cb.move_l_imm_absl(TEST_SEQ_BASE + 8u, SLOW_IF_ADDR_REG); // 0x0000_140C (PC+2/PC+4 of MOVE.B)
+		cb.move_l_imm_absl(0u, SLOW_IF_MASK_REG);
+		cb.move_l_imm_absl(16u, SLOW_IF_WAIT_REG);
+		cb.move_l_imm_absl(8u, BERR_DELAY_REG);
+
+		cb.movea_l_imm(1, IO_FAULT_VA);
+		cb.moveq(0, 0);
+		cb.moveq(2, 0);
+		cb.move_l_imm_dn(1, 0x00002109u); // Clear I-cache + EI=1, ED=1, DBE=1, IBE=0
+		cb.w16(0x4E7Bu); cb.w16(0x1002u); // MOVEC D1, CACR
+		cb.move_l_imm_dn(1, 0x00002101u); // CACR = $2101 (EI=1, IBE=0)
+		cb.w16(0x4E7Bu); cb.w16(0x1002u); // MOVEC D1, CACR
+		cb.jmp_absl(TEST_SEQ_BASE);
+		h.load_code(cb);
+	}
+
+	// Test sequence at 0x0000_1404: prior WPB write keeps 0x140C IF_BUS_REQ queued until MOVE.B PMMU walk
+	{
+		Asm68k seq(TEST_SEQ_BASE);
+		seq.nop();        // 0x1404: NOP
+		seq.w16(0x42A7u); // 0x1406: CLR.L -(SP) (posts to WPB, holding off 0x140C IF_BUS_REQ)
+		seq.w16(0x42A7u); // 0x1408: CLR.L -(SP)
+		seq.w16(0x1011u); // 0x140A: MOVE.B (A1), D0  (triggers data PMMU walk + delayed /BERR)
+		seq.w16(0x2E89u); // 0x140C: MOVE.L A1, (SP)  (PC+2)
+		seq.w16(0x5202u); // 0x140E: ADDQ.B #1, D2    (PC+4)
+
+		// Verify MOVE.B rerun, MOVE.L A1, (SP), ADDQ.B #1, D2, and stack pointer integrity
+		seq.w16(0x0280u); seq.w32(0xFFu);
+		seq.assert_dn_eq_u32(0, 0x0000005Au, 0x5001u);
+		seq.w16(0x221Fu); // MOVE.L (SP)+, D1
+		seq.assert_dn_eq_u32(1, IO_FAULT_VA, 0x5002u);
+		seq.w16(0x588Fu); // ADDQ.L #4, A7 (pop 0x1406 CLR.L -(SP))
+		seq.w16(0x0282u); seq.w32(0xFFu);
+		seq.assert_dn_eq_u32(2, 0x00000001u, 0x5003u);
+		seq.w16(0x2C0Fu); // MOVE.L A7, D6
+		seq.assert_dn_eq_u32(6, ISP_TOP, 0x5004u);
+
+		// Verify Vector 2 frame metadata: count=1, FA=IO_FAULT_VA, SSW=$0155 (RC=0, RB=0, FC=0, FB=0, DF=1, RW=1)
+		seq.assert_mem_eq_u32(VEC2_LOG_BASE + 0x00u, 1u, 6, 0x5010u);
+		seq.assert_mem_eq_u32(VEC2_LOG_BASE + 0x0Cu, IO_FAULT_VA, 6, 0x5011u);
+		seq.move_l_absl_dn(VEC2_LOG_BASE + 0x08u, 6);
+		seq.w16(0x0286u); seq.w32(0xF1C0u);
+		seq.assert_dn_eq_u32(6, 0x0140u, 0x5012u);
+		seq.assert_mem_eq_u32(VEC2_LOG_BASE + 0x08u, 0x0155u, 6, 0x5013u);
+
+		seq.finish_ok();
+		h.load_code(seq);
+	}
+
+	h.reset_cpu(CODE_BASE);
+	if (!h.run_until_done()) {
+		std::fprintf(stderr, "FAIL: Part 5 slow-memory data-PMMU-walk + /BERR SSW=0x0155 test\n");
+		return false;
+	}
+
+	std::printf("PASS [part5-slow-ssw]: Slow IF (pw=16) + data PMMU walk + delayed /BERR (dw=8) SSW=0x%04X verified\n",
+		h.rd32(VEC2_LOG_BASE + 0x08u));
+	return true;
+}
+
+// -----------------------------------------------------------------------------
+// Part 6: Cross-256B / Cross-4KB-Page Unaligned Split (d_two_part) Torture Suite
+// -----------------------------------------------------------------------------
+bool run_part6_cross_page_unaligned(FaultHarness &h) {
+	h.clear_ram();
+
+	// 2-level 4 KB-page tables (IS=8, PS=12, TIA=6, TIB=6 -> TC=$82C8_6600)
+	h.wr32(MMU_TBL_SUPV_A + 0u * 4u,  MMU_TBL_SUPV_B | 0x2u);
+	h.wr32(MMU_TBL_SUPV_A + 63u * 4u, MMU_TBL_SUPV_IO | 0x2u);
+	for (uint32_t p = 0; p < 64u; p++) {
+		h.wr32(MMU_TBL_SUPV_B + p * 4u, (p << 12) | 0x1u);
+	}
+	h.wr32(MMU_TBL_SUPV_B + 18u * 4u, 0x00022001u); // VA $12000 -> PA $22000 (non-contiguous; PA $12000 is decoy)
+	h.wr32(MMU_TBL_SUPV_B + 19u * 4u, 0x00013005u); // VA $13000 -> PA $13000, WP=1
+	h.wr32(MMU_TBL_SUPV_B + 20u * 4u, 0x00000000u); // VA $14000 -> DT=0 (demand-paged to PA $24000)
+	h.wr32(MMU_TBL_SUPV_B + 22u * 4u, 0x00000000u); // VA $16000 -> DT=0 (demand-paged to PA $26000)
+	h.wr32(MMU_TBL_SUPV_B + 26u * 4u, 0x0002A005u); // VA $1A000 -> PA $2A000, WP=1 (CAS.L P2)
+	h.wr32(MMU_TBL_SUPV_B + 27u * 4u, 0x0002C001u); // VA $1B000 -> PA $2C000, CI=0
+	h.wr32(MMU_TBL_SUPV_B + 28u * 4u, 0x0002D041u); // VA $1C000 -> PA $2D000, CI=1
+	h.wr32(MMU_TBL_SUPV_B + 29u * 4u, 0x0002E041u); // VA $1D000 -> PA $2E000, CI=1
+	h.wr32(MMU_TBL_SUPV_B + 30u * 4u, 0x0002F001u); // VA $1E000 -> PA $2F000, CI=0
+	h.wr32(MMU_TBL_SUPV_B + 32u * 4u, 0x00020041u); // VA $20000 -> PA $20000, CI=1 (in inj_win)
+	h.wr32(MMU_TBL_SUPV_B + 33u * 4u, 0x0001A041u); // VA $21000 -> PA $1A000, CI=1, M=0 (outside inj_win)
+	h.wr32(MMU_TBL_SUPV_B + 34u * 4u, 0x00028041u); // VA $22000 -> PA $28000, CI=1 (/BERR P1)
+	h.wr32(MMU_TBL_SUPV_B + 35u * 4u, 0x00029041u); // VA $23000 -> PA $29000, CI=1 (/BERR P2)
+	h.wr32(MMU_TBL_SUPV_IO + 63u * 4u, 0x00FFF041u);
+
+	h.wr32(MMU_TBL_USER_A + 0u * 4u,  MMU_TBL_USER_B | 0x2u);
+	h.wr32(MMU_TBL_USER_A + 63u * 4u, MMU_TBL_USER_IO | 0x2u);
+	for (uint32_t p = 0; p < 64u; p++) {
+		h.wr32(MMU_TBL_USER_B + p * 4u, (p << 12) | 0x1u);
+	}
+	h.wr32(MMU_TBL_USER_IO + 63u * 4u, 0x00FFF041u);
+
+	h.wr32(MMU_SCRATCH + 0x00u, 0x20008507u); // TT0: $20xx_xxxx untranslated, CI=1 (inj regs)
+	h.wr32(MMU_SCRATCH + 0x04u, 0x7FFF0002u);
+	h.wr32(MMU_SCRATCH + 0x08u, MMU_TBL_SUPV_A);
+	h.wr32(MMU_SCRATCH + 0x0Cu, 0x7FFF0002u);
+	h.wr32(MMU_SCRATCH + 0x10u, MMU_TBL_USER_A);
+	h.wr32(MMU_SCRATCH + 0x14u, 0x82C86600u); // TC: E=1, SRE=1, PS=12 (4 KB)
+
+	// Physical RAM fixtures
+	h.wr32(0x00011FFCu, 0x00144081u); // Page 17 end
+	h.wr32(0x00022000u, 0xBBEA0028u); // Page 18 start (PA $22000)
+	h.wr32(0x00012000u, 0x0000DEADu); // Decoy contiguous PA $12000 (must remain untouched)
+	h.wr32(0x00022FFCu, 0x11223344u); // Page 18 end
+	h.wr32(0x00013000u, 0x99AABBCCu); // Page 19 start (WP=1)
+	h.wr32(0x00013FFCu, 0xAABBCCDDu); // Page 19 end
+	h.wr32(0x00024000u, 0x55667788u); // Page 20 target (PA $24000)
+	h.wr32(0x00015FFCu, 0x10203040u); // Page 21 end
+	h.wr32(0x00026000u, 0x50607080u); // Page 22 target (PA $26000)
+	h.wr32(0x00019FFCu, 0x11112222u); // CAS.L P1 (PA $19FFC)
+	h.wr32(0x0002A000u, 0x33334444u); // CAS.L P2 (PA $2A000, WP=1)
+	h.wr32(0x0002CFFCu, 0x11223344u); // Mixed CI=0 P1
+	h.wr32(0x0002D000u, 0x55667788u); // Mixed CI=1 P2
+	h.wr32(0x0002EFFCu, 0x99AABBCCu); // Mixed CI=1 P1
+	h.wr32(0x0002F000u, 0xDDEEFF00u); // Mixed CI=0 P2
+	h.wr32(0x00020FFCu, 0x11223344u); // P2-walk test P1 (PA $20FFC)
+	h.wr32(0x0001A000u, 0x55667788u); // P2-walk test P2 (PA $1A000)
+	h.wr32(0x00028FFCu, 0x10203040u); // /BERR test P1 (PA $28FFC)
+	h.wr32(0x00029000u, 0x50607080u); // /BERR test P2 (PA $29000)
+
+	// Vector 2 handler at $0500: logs fmt/ssw/fa/dob, repairs WP/DT=0 pages if faulted, PFLUSHA, RTE
+	{
+		Asm68k v2(0x0500u);
+		v2.addq_l_absl(1, VEC2_LOG_BASE + 0x00u);
+		v2.w16(0x48E7u); v2.w16(0xC080u); // MOVEM.L D0-D1/A0, -(A7) (12 bytes pushed)
+		v2.w16(0x322Fu); v2.w16(18u);     // Format/Vector at 12+6 = 18(A7)
+		v2.w16(0x0281u); v2.w32(0xFFFFu);
+		v2.move_l_dn_absl(1, VEC2_LOG_BASE + 0x04u);
+		v2.w16(0x322Fu); v2.w16(22u);     // SSW at 12+10 = 22(A7)
+		v2.w16(0x0281u); v2.w32(0xFFFFu);
+		v2.move_l_dn_absl(1, VEC2_LOG_BASE + 0x08u);
+		v2.w16(0x202Fu); v2.w16(28u);     // FA at 12+16 = 28(A7)
+		v2.move_l_dn_absl(0, VEC2_LOG_BASE + 0x0Cu);
+		v2.w16(0x222Fu); v2.w16(36u);     // DOB at 12+24 = 36(A7)
+		v2.move_l_dn_absl(1, VEC2_LOG_BASE + 0x10u);
+
+		v2.moveq(1, 12);
+		v2.w16(0xE2A8u);                  // LSR.L D1, D0
+		v2.w16(0x0280u); v2.w32(0x3Fu);
+
+		auto on_page = [&](uint32_t pg, uint32_t new_desc, bool clear_wp) {
+			v2.cmp_l_imm_dn(0, pg);
+			size_t skip = v2.bcc_w_patch(0x6u);
+			if (clear_wp) {
+				v2.w16(0x02B9u); v2.w32(0xFFFFFFFBu); v2.w32(MMU_TBL_SUPV_B + pg * 4u);
+			} else {
+				v2.move_l_imm_absl(new_desc, MMU_TBL_SUPV_B + pg * 4u);
+			}
+			v2.patch_b16(skip, v2.pc());
+		};
+		on_page(19u, 0u, true);
+		on_page(20u, 0x00024001u, false);
+		on_page(22u, 0x00026001u, false);
+		on_page(26u, 0u, true);
+
+		v2.pflusha();
+		v2.w16(0x4CDFu); v2.w16(0x0103u); // MOVEM.L (A7)+, D0-D1/A0
+		v2.rte();
+		h.load_code(v2);
+		h.wr32(2u * 4u, 0x0500u);
+	}
+
+	Asm68k cb(CODE_BASE);
+	auto assert_vec2 = [&](uint32_t cnt, uint16_t fmt, uint16_t ssw_lo9, uint32_t fa, uint32_t dob, uint32_t err) {
+		cb.assert_mem_eq_u32(VEC2_LOG_BASE + 0x00u, cnt, 5, err + 0u);
+		cb.assert_mem_eq_u32(VEC2_LOG_BASE + 0x04u, fmt, 5, err + 1u);
+		cb.move_l_absl_dn(VEC2_LOG_BASE + 0x08u, 5);
+		cb.w16(0x0285u); cb.w32(0x01FFu);
+		cb.assert_dn_eq_u32(5, ssw_lo9, err + 2u);
+		cb.assert_mem_eq_u32(VEC2_LOG_BASE + 0x0Cu, fa, 5, err + 3u);
+		cb.assert_mem_eq_u32(VEC2_LOG_BASE + 0x10u, dob, 5, err + 4u);
+	};
+
+	cb.pmove_absl_to_reg(MMU_SCRATCH + 0x00u, 0x0800u);
+	cb.pmove_absl_to_reg(MMU_SCRATCH + 0x04u, 0x4800u);
+	cb.pmove_absl_to_reg(MMU_SCRATCH + 0x0Cu, 0x4C00u);
+	cb.pmove_absl_to_reg(MMU_SCRATCH + 0x14u, 0x4000u);
+	cb.pflusha();
+	cb.move_l_imm_dn(1, 0x00003111u); // Enable I$ & D$ + bursts + WA
+	cb.w16(0x4E7Bu); cb.w16(0x1002u); // MOVEC D1, CACR
+
+	// 6a) Cold unaligned MOVE.L ($0001_1FFE), D0 -> crosses 4 KB boundary 17 -> 18 (PA $11FFC / $22000)
+	cb.move_l_absl_dn(0x00011FFEu, 0);
+	cb.assert_dn_eq_u32(0, 0x4081BBEAu, 0x6001u);
+
+	// 6b) Cached P1 unaligned reads across all 3 split offsets ($11FFD 3+1, $11FFE 2+2, $11FFF 1+3)
+	cb.move_l_absl_dn(0x00011FFEu, 0);
+	cb.assert_dn_eq_u32(0, 0x4081BBEAu, 0x6002u);
+	cb.move_l_absl_dn(0x00011FFDu, 0);
+	cb.assert_dn_eq_u32(0, 0x144081BBu, 0x6003u);
+	cb.move_l_absl_dn(0x00011FFFu, 0);
+	cb.assert_dn_eq_u32(0, 0x81BBEA00u, 0x6004u);
+
+	// 6c) Cross-page unaligned MOVE.L writes & readbacks across all 3 split offsets (D$ enabled)
+	cb.move_l_imm_dn(2, 0xCAFEBABEu);
+	cb.move_l_dn_absl(2, 0x00011FFEu);
+	cb.assert_mem_eq_u32(0x00011FFCu, 0x0014CAFEu, 3, 0x6005u);
+	cb.assert_mem_eq_u32(0x00012000u, 0xBABE0028u, 4, 0x6006u);
+	cb.assert_mem_eq_u32(0x00011FFEu, 0xCAFEBABEu, 4, 0x6007u);
+
+	cb.move_l_imm_dn(2, 0x12345678u);
+	cb.move_l_dn_absl(2, 0x00011FFDu);
+	cb.assert_mem_eq_u32(0x00011FFCu, 0x00123456u, 3, 0x6008u);
+	cb.assert_mem_eq_u32(0x00012000u, 0x78BE0028u, 4, 0x6009u);
+	cb.assert_mem_eq_u32(0x00011FFDu, 0x12345678u, 4, 0x600Au);
+
+	cb.move_l_imm_dn(2, 0xA1B2C3D4u);
+	cb.move_l_dn_absl(2, 0x00011FFFu);
+	cb.assert_mem_eq_u32(0x00011FFCu, 0x001234A1u, 3, 0x600Bu);
+	cb.assert_mem_eq_u32(0x00012000u, 0xB2C3D428u, 4, 0x600Cu);
+	cb.assert_mem_eq_u32(0x00011FFFu, 0xA1B2C3D4u, 4, 0x600Du);
+
+	// 6d) Cross-page ATC miss + hardware PMMU table walk on Portion 2 (LA_p2 not in ATC, M=0 -> 1); P1 NOT re-executed
+	cb.pflusha();
+	cb.move_l_absl_dn(0x00020000u, 0); // Preload only Page 32 into ATC; Page 33 ($21000) stays out of ATC
+	cb.move_l_imm_absl(0u, INJ_OCNT_REG);
+	cb.move_l_absl_dn(0x00020FFEu, 0); // P1=$20FFE (inj_win=1), P2=$21000 -> PA $1A000 (outside inj_win)
+	cb.assert_dn_eq_u32(0, 0x33445566u, 0x6010u);
+	cb.assert_mem_eq_u32(INJ_OCNT_REG, 1u, 5, 0x6011u);
+	cb.assert_mem_eq_u32(MMU_TBL_SUPV_B + 33u * 4u, 0x0001A049u, 5, 0x6012u); // U=1, M=0, CI=1
+
+	cb.pflusha();
+	cb.move_l_absl_dn(0x00020000u, 0); // Preload only Page 32 into ATC; Page 33 stays out of ATC
+	cb.move_l_imm_absl(0u, INJ_OCNT_REG);
+	cb.move_l_imm_dn(2, 0xDEAD9988u);
+	cb.move_l_dn_absl(2, 0x00020FFEu);
+	cb.nop();
+	cb.assert_mem_eq_u32(INJ_OCNT_REG, 1u, 5, 0x6013u);
+	cb.assert_mem_eq_u32(MMU_TBL_SUPV_B + 33u * 4u, 0x0001A059u, 5, 0x6014u); // U=1, M=1, CI=1
+	cb.assert_mem_eq_u32(0x00020FFCu, 0x1122DEADu, 5, 0x6015u);
+	cb.assert_mem_eq_u32(0x00021000u, 0x99887788u, 5, 0x6016u);
+	cb.assert_mem_eq_u32(0x00020FFEu, 0xDEAD9988u, 5, 0x6017u);
+
+	// 6e) Cross-page DT=0 demand-page read/write & WP=1 write faults on Portion 2 + RTE DF01 rerun
+	cb.move_l_absl_dn(0x00013FFEu, 0); // DT=0 read Page 19 -> Page 20
+	cb.assert_dn_eq_u32(0, 0xCCDD5566u, 0x6020u);
+	assert_vec2(1u, 0xB008u, 0x0165u, 0x00014000u, 0x00000000u, 0x6021u);
+
+	cb.move_l_imm_dn(2, 0x12345678u);
+	cb.move_l_dn_absl(2, 0x00012FFEu); // WP=1 write Page 18 -> Page 19 (p2=2B)
+	cb.nop();
+	assert_vec2(2u, 0xB008u, 0x0125u, 0x00013000u, 0x00005678u, 0x6030u);
+	cb.assert_mem_eq_u32(0x00012FFEu, 0x12345678u, 5, 0x6036u);
+	cb.assert_mem_eq_u32(MMU_TBL_SUPV_B + 19u * 4u, 0x00013019u, 5, 0x6037u); // U=1, M=1, WP=0
+
+	cb.move_l_imm_dn(2, 0xF1E2D3C4u);
+	cb.move_l_dn_absl(2, 0x00015FFFu); // DT=0 write Page 21 -> Page 22 (p1=1B, p2=3B)
+	cb.nop();
+	assert_vec2(3u, 0xB008u, 0x0135u, 0x00016000u, 0x00E2D3C4u, 0x6040u);
+	cb.assert_mem_eq_u32(0x00015FFCu, 0x102030F1u, 5, 0x6046u);
+	cb.assert_mem_eq_u32(0x00016000u, 0xE2D3C480u, 5, 0x6047u);
+	cb.assert_mem_eq_u32(0x00015FFFu, 0xF1E2D3C4u, 5, 0x6048u);
+
+	// 6f) Mixed CI=0 / CI=1 pages across boundary (D$ enabled)
+	cb.move_l_absl_dn(0x0001BFFEu, 0); // Warm CI=0 Page 27 into D$; CI=1 Page 28 stays uncached
+	cb.assert_dn_eq_u32(0, 0x33445566u, 0x6050u);
+	cb.move_l_imm_absl(0u, INJ_OCNT_REG);
+	cb.move_l_absl_dn(0x0001BFFEu, 0); // P1 hits D$ (0 bus), P2 CI=1 (1 bus)
+	cb.assert_dn_eq_u32(0, 0x33445566u, 0x6051u);
+	cb.assert_mem_eq_u32(INJ_OCNT_REG, 1u, 5, 0x6052u);
+
+	cb.move_l_absl_dn(0x0001E000u, 0); // Warm CI=0 Page 30 into D$
+	cb.move_l_imm_absl(0u, INJ_OCNT_REG);
+	cb.move_l_absl_dn(0x0001DFFEu, 0); // P1 CI=1 (1 bus), P2 hits D$ (0 bus)
+	cb.assert_dn_eq_u32(0, 0xBBCCDDEEu, 0x6053u);
+	cb.assert_mem_eq_u32(INJ_OCNT_REG, 1u, 5, 0x6054u);
+
+	cb.move_l_imm_dn(2, 0x778899AAu);
+	cb.move_l_dn_absl(2, 0x0001BFFEu); // Write across CI=0 -> CI=1
+	cb.assert_mem_eq_u32(0x0001BFFEu, 0x778899AAu, 5, 0x6055u);
+
+	// 6g) CAS.L RMW across boundary (WP=1 RMW fault on P2 -> DF01 mismatch -> clean match)
+	cb.movea_l_imm(0, 0x00019FFEu);
+	cb.move_l_imm_dn(0, 0x99999999u);
+	cb.move_l_imm_dn(1, 0x55556666u);
+	cb.w16(0x0ED0u); cb.w16(static_cast<uint16_t>((1 << 6) | 0)); // CAS.L mismatch hits P2 WP=1 on RMW read
+	assert_vec2(4u, 0xB008u, 0x01E5u, 0x0001A000u, 0x00000000u, 0x6060u); // DF=1, RM=1, RW=1, SIZ=10, FC=5
+	cb.assert_dn_eq_u32(0, 0x22223333u, 0x6065u);
+	cb.assert_mem_eq_u32(0x00019FFEu, 0x22223333u, 5, 0x6066u);
+
+	cb.move_l_imm_dn(0, 0x22223333u);
+	cb.move_l_imm_dn(1, 0x55556666u);
+	cb.w16(0x0ED0u); cb.w16(static_cast<uint16_t>((1 << 6) | 0)); // CAS.L match across boundary
+	cb.assert_mem_eq_u32(0x00019FFCu, 0x11115555u, 5, 0x6067u);
+	cb.assert_mem_eq_u32(0x0001A000u, 0x66664444u, 5, 0x6068u);
+	cb.assert_mem_eq_u32(0x00019FFEu, 0x55556666u, 5, 0x6069u);
+
+	// 6h) External /BERR on Portion 1 vs Portion 2 (read & write, SSW/FA/DOB/DF01, P1 not re-executed)
+	cb.move_l_imm_absl(0u, INJ_OCNT_REG);
+	cb.move_l_imm_absl(1u, INJ_ARM_REG);
+	cb.move_l_absl_dn(0x00022FFEu, 0); // P1 /BERR read
+	cb.assert_dn_eq_u32(0, 0x30405060u, 0x6070u);
+	assert_vec2(5u, 0xB008u, 0x0145u, 0x00022FFEu, 0x00000000u, 0x6071u);
+	cb.assert_mem_eq_u32(INJ_FADDR_REG, 0x00028FFEu, 5, 0x6077u);
+
+	cb.move_l_imm_absl(0u, INJ_OCNT_REG);
+	cb.move_l_imm_absl(2u, INJ_ARM_REG);
+	cb.move_l_absl_dn(0x00022FFEu, 0); // P2 /BERR read -> DF01 reruns ONLY P2
+	cb.assert_dn_eq_u32(0, 0x30405060u, 0x6080u);
+	assert_vec2(6u, 0xB008u, 0x0165u, 0x00023000u, 0x00000000u, 0x6081u);
+	cb.assert_mem_eq_u32(INJ_FADDR_REG, 0x00029000u, 5, 0x6087u);
+	cb.assert_mem_eq_u32(INJ_OCNT_REG, 3u, 5, 0x6088u);
+
+	cb.move_l_imm_absl(0u, INJ_OCNT_REG);
+	cb.move_l_imm_absl(1u, INJ_ARM_REG);
+	cb.move_l_imm_dn(2, 0xABCD1234u);
+	cb.move_l_dn_absl(2, 0x00022FFEu); // P1 /BERR write
+	cb.nop();
+	assert_vec2(7u, 0xB008u, 0x0105u, 0x00022FFEu, 0xABCD1234u, 0x6090u);
+	cb.assert_mem_eq_u32(INJ_FADDR_REG, 0x00028FFEu, 5, 0x6096u);
+	cb.assert_mem_eq_u32(0x00022FFEu, 0xABCD1234u, 5, 0x6097u);
+
+	cb.move_l_imm_absl(0u, INJ_OCNT_REG);
+	cb.move_l_imm_absl(2u, INJ_ARM_REG);
+	cb.move_l_imm_dn(2, 0x5678EF01u);
+	cb.move_l_dn_absl(2, 0x00022FFEu); // P2 /BERR write -> WPB Format $A, DF01 reruns ONLY P2
+	cb.nop();
+	assert_vec2(8u, 0xA008u, 0x0125u, 0x00023000u, 0x0000EF01u, 0x60A0u);
+	cb.assert_mem_eq_u32(INJ_FADDR_REG, 0x00029000u, 5, 0x60A6u);
+	cb.assert_mem_eq_u32(INJ_OCNT_REG, 3u, 5, 0x60A7u);
+	cb.assert_mem_eq_u32(0x00022FFEu, 0x5678EF01u, 5, 0x60A8u);
+
+	cb.finish_ok();
+	h.load_code(cb);
+	h.reset_cpu(CODE_BASE);
+	if (!h.run_until_done()) {
+		std::fprintf(stderr, "FAIL: Part 6 cross-page unaligned test (PA12000=0x%08X cnt=%u fmt=0x%04X ssw=0x%04X fa=0x%08X dob=0x%08X)\n",
+			h.rd32(0x00012000u), h.rd32(VEC2_LOG_BASE + 0x00u),
+			h.rd32(VEC2_LOG_BASE + 0x04u), h.rd32(VEC2_LOG_BASE + 0x08u),
+			h.rd32(VEC2_LOG_BASE + 0x0Cu), h.rd32(VEC2_LOG_BASE + 0x10u));
+		return false;
+	}
+	if (h.rd32(0x00012000u) != 0x0000DEADu) {
+		std::fprintf(stderr, "FAIL: Part 6 clobbered decoy PA $00012000 = 0x%08X (expected 0x0000DEAD)\n",
+			h.rd32(0x00012000u));
+		return false;
+	}
+
+	std::printf("PASS [part6-cross-page]: Cross-page unaligned R/W, D$/CI mix, P2 walk, DT=0/WP=1, CAS.L, and P1/P2 /BERR verified\n");
+	return true;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -747,6 +1493,10 @@ int main(int argc, char **argv) {
 	FaultHarness h;
 	if (!run_part1_berr_sweep_clean(h)) return 1;
 	if (!run_part2_pmmu_demand_paging(h)) return 1;
+	if (!run_part3_movec_vbr_trace(h)) return 1;
+	if (!run_part4_nested_rte_df00_fault(h)) return 1;
+	if (!run_part5_slow_ssw(h)) return 1;
+	if (!run_part6_cross_page_unaligned(h)) return 1;
 
 	std::printf("\nPASS [cpu_fault_adv]: All Format $A/$B /BERR & PMMU RTE torture tests passed\n");
 	return 0;

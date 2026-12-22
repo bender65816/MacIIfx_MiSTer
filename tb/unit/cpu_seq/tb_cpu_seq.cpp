@@ -1,7 +1,7 @@
 // Unit testbench for mc68030_ucode_rom & mc68030_pipe_au:
 //   1. Reset microcode sequence (SSP @ $0, PC @ $4, odd-PC double-fault HALT, even-PC dispatch)
 //   2. Exhaustive 65,536-opcode x 3-model (196,608-case) M10K decode sweep & all 16 lines ($0..$F)
-//   3. 2-level micro-subroutine stack (use_ea_sub + nested SEQ_CALL / SEQ_RET + RTE state restore)
+//   3. 2-level micro-subroutine stack (u_ea_full_sub at depth 1 + nested PMMU walk at depth 2 + RTE restore)
 //   4. Automatic PMMU table-walk micro-interrupt (pmmu_walk_req) & retry return without recursion
 //   5. 3-stage instruction pipe (aligned +0, unaligned +2 branch entry, Format $A/$B pipe_restore)
 //   6. Deferred per-word prefetch fault tags (branch-flush cancellation vs Stage C/B/D triggers)
@@ -415,11 +415,11 @@ void test_decode_all_lines_and_models(Vtb_cpu_seq &dut) {
 	check(dut.upc_cur == UPC_ILLEGAL_TRAP, "dispatch $4AFC -> UPC_ILLEGAL_TRAP (0x010)");
 }
 
-// 3. 2-Level Micro-Subroutine Stack (use_ea_sub + nested SEQ_CALL / SEQ_RET + RTE restore)
+// 3. 2-Level Micro-Subroutine Stack (SEQ_CALL -> depth 1 + nested PMMU walk -> depth 2 + RTE restore)
 void test_two_level_call_ret_and_rte_restore(Vtb_cpu_seq &dut) {
 	reset_all(dut);
 	dut.ir_valid = 1;
-	// MOVE.L (bd,A0,Xn),D1 ($2230): use_ea_sub=1 -> pushes exec_uaddr to uret0 (depth 1), jumps to ea_val_idx
+	// MOVE.L (bd,A0,Xn),D1 ($2230): use_ea_sub=1 dispatches to ea_val_idx at depth 0 (exec_uaddr stays in dec_latched_q)
 	dut.ir_in = 0x2230;
 	tick(dut); // prime dec_rom
 	const auto dec = unpack_dec(dut.dec_raw_030);
@@ -428,35 +428,79 @@ void test_two_level_call_ret_and_rte_restore(Vtb_cpu_seq &dut) {
 	dut.dispatch_next_ir = 1;
 	tick(dut);
 	dut.dispatch_next_ir = 0;
-	check(dut.upc_cur == dec.ea_uaddr, "2-level stack: dispatched to ea_val_idx");
+	const uint8_t dispatch_depth = static_cast<uint8_t>((dut.upc_save_state >> 33) & 0x3u);
+	check(dut.upc_cur == dec.ea_uaddr && dispatch_depth == 0,
+	      "2-level stack: dispatched to ea_val_idx at depth=0");
 
 	// Cycle 0 of ea_val_idx checks COND_EXT_FULL; set cond_true=1 to branch to ea_val_idx_full
 	dut.cond_true = 1;
 	tick(dut);
 	auto uw_call = unpack_uword(dut.uword_raw);
-	check(uw_call.seq_op == SEQ_CALL, "2-level stack: ea_val_idx_full issues nested SEQ_CALL u_ea_full_sub");
+	check(uw_call.seq_op == SEQ_CALL, "2-level stack: ea_val_idx_full issues SEQ_CALL u_ea_full_sub");
 	const uint16_t caller_resume_upc = static_cast<uint16_t>(dut.upc_cur + 1u);
 
-	// Execute SEQ_CALL -> uret_depth becomes 2 (uret0 = caller_resume_upc, uret1 = dec.exec_uaddr)
+	// Execute SEQ_CALL -> uret_depth becomes 1 (uret0 = caller_resume_upc), leaving 1 slot free for a PMMU walk
 	tick(dut);
+	const uint8_t  depth_after_call = static_cast<uint8_t>((dut.upc_save_state >> 33) & 0x3u);
+	const uint16_t uret0_after_call = static_cast<uint16_t>((dut.upc_save_state >> 11) & 0x7FFu);
+	check(depth_after_call == 1 && dut.upc_cur == uw_call.target_upc &&
+	          uret0_after_call == caller_resume_upc,
+	      "2-level stack: SEQ_CALL enters u_ea_full_sub at depth=1");
+
+	// Step through u_ea_full_sub with cond_true=0 to reach indirect pointer MEM_RD_DATA
+	dut.cond_true = 0;
+	int guard = 0;
+	while (unpack_uword(dut.uword_raw).mem_op != MEM_RD_DATA && guard < 32) {
+		tick(dut);
+		++guard;
+	}
+	const uint16_t mem_ind_upc = dut.upc_cur;
+	check(unpack_uword(dut.uword_raw).mem_op == MEM_RD_DATA,
+	      "2-level stack: reached indirect MEM_RD_DATA inside u_ea_full_sub");
+
+	// Trigger nested PMMU walk at depth 1 -> reaches depth 2 (uret0 = mem_ind_upc, uret1 = caller_resume_upc)
+	dut.pmmu_walk_req = 1;
+	tick(dut);
+	dut.pmmu_walk_req = 0;
 	const uint64_t saved_mid_state = dut.upc_save_state;
 	const uint16_t saved_mid_upc   = dut.upc_cur;
 	const uint8_t  saved_depth     = static_cast<uint8_t>((saved_mid_state >> 33) & 0x3u);
-	check(saved_depth == 2 && saved_mid_upc == uw_call.target_upc,
-	      "2-level stack: nested SEQ_CALL reaches depth=2 inside u_ea_full_sub");
+	const uint16_t saved_uret0     = static_cast<uint16_t>((saved_mid_state >> 11) & 0x7FFu);
+	const uint16_t saved_uret1     = static_cast<uint16_t>((saved_mid_state >> 22) & 0x7FFu);
+	check(saved_depth == 2 && saved_mid_upc == UPC_PMMU_WALK_ENTRY &&
+	          saved_uret0 == mem_ind_upc && saved_uret1 == caller_resume_upc,
+	      "2-level stack: nested PMMU walk inside u_ea_full_sub reaches depth=2");
 
-	// Step through u_ea_full_sub with cond_true=1 (takes early branches to u_ea_full_done SEQ_RET)
-	int guard = 0;
+	// Complete PMMU walk via COND_PMMU_DONE -> SEQ_RET pops depth 2 -> 1 back to mem_ind_upc
+	tick(dut); // 0x0A0 PMMU_WALK_INIT -> 0x0A1 COND_PMMU_FAULT
+	tick(dut); // 0x0A1 COND_PMMU_FAULT (false) -> 0x0A2 COND_PMMU_DONE
+	dut.cond_true = 1;
+	tick(dut); // 0x0A2 COND_PMMU_DONE (true -> u_pmmu_walk_done)
+	guard = 0;
+	while (unpack_uword(dut.uword_raw).seq_op != SEQ_RET && guard < 8) {
+		tick(dut);
+		++guard;
+	}
+	check(unpack_uword(dut.uword_raw).seq_op == SEQ_RET,
+	      "2-level stack: PMMU walk reached SEQ_RET");
+	tick(dut);
+	const uint8_t depth_after_walk = static_cast<uint8_t>((dut.upc_save_state >> 33) & 0x3u);
+	check(dut.upc_cur == mem_ind_upc && depth_after_walk == 1,
+	      "2-level stack: PMMU walk SEQ_RET pops back to u_ea_full_sub at depth=1");
+
+	// Finish u_ea_full_sub (cond_true=1) to u_ea_full_done SEQ_RET
+	guard = 0;
 	while (unpack_uword(dut.uword_raw).seq_op != SEQ_RET && guard < 32) {
 		tick(dut);
 		++guard;
 	}
 	check(unpack_uword(dut.uword_raw).seq_op == SEQ_RET, "2-level stack: reached SEQ_RET at u_ea_full_done");
 
-	// Pop level 2 -> returns to caller_resume_upc in ea_val_idx_full (depth becomes 1)
+	// Pop level 1 -> returns to caller_resume_upc in ea_val_idx_full (depth becomes 0)
 	tick(dut);
-	check(dut.upc_cur == caller_resume_upc,
-	      "2-level stack: first SEQ_RET pops back to ea_val_idx_full + 1");
+	const uint8_t depth_after_sub = static_cast<uint8_t>((dut.upc_save_state >> 33) & 0x3u);
+	check(dut.upc_cur == caller_resume_upc && depth_after_sub == 0,
+	      "2-level stack: u_ea_full_sub SEQ_RET pops back to ea_val_idx_full + 1 at depth=0");
 
 	// Step to SEQ_DISPATCH_EXEC at end of ea_val_idx_full -> transitions to dec.exec_uaddr (depth 0)
 	guard = 0;

@@ -1334,7 +1334,7 @@ u_cmp2_done:
 # ---------------------------------------------------------------------------
 
 u_movem_to_mem_pd:
-    a=SEL_PIPE_EXT_SX, d=SEL_TMP4, eu=EU_PASS_A, au=AU_CONSUME_EXT16
+    a=SEL_PIPE_EXT_SX, d=SEL_TMP7, eu=EU_PASS_A, au=AU_CONSUME_EXT16
     a=SEL_IR_AN_2_0, d=SEL_TMP2, eu=EU_PASS_A
 u_movem_pd_loop:
     cond=COND_MOVEM_MORE, goto=u_movem_pd_step
@@ -1353,7 +1353,7 @@ u_movem_w_step:
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
 u_movem_to_reg_pi:
-    a=SEL_PIPE_EXT_SX, d=SEL_TMP4, eu=EU_PASS_A, au=AU_CONSUME_EXT16
+    a=SEL_PIPE_EXT_SX, d=SEL_TMP7, eu=EU_PASS_A, au=AU_CONSUME_EXT16
     a=SEL_IR_AN_2_0, d=SEL_TMP2, eu=EU_PASS_A, au=AU_LOAD_MAR_A, cond=COND_MOVEM_MORE, goto=u_movem_pi_step
     a=SEL_MAR, d=SEL_IR_AN_2_0, eu=EU_PASS_A, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_movem_pi_step:
@@ -1776,9 +1776,9 @@ u_rte_fmt_b_loop:
     mem=MEM_RD_DATA, sz=SZ_LONG, wait=1, seq=SEQ_FAULT_FRAME, imm=0xB101
     au=AU_INC_MAR, sz=SZ_LONG, cond=COND_LOOP_NZ, goto=u_rte_fmt_b_loop
     cond=COND_PMMU_FAULT, goto=u_exc_fmt_err
-    a=SEL_A7_ACT, b=SEL_UIMM16_ZX, imm=0x005C, d=SEL_A7_ACT, eu=EU_ADD
     seq=SEQ_FAULT_FRAME, imm=0xDF01
     seq=SEQ_FAULT_FRAME, imm=0xDF00
+    a=SEL_A7_ACT, b=SEL_UIMM16_ZX, imm=0x005C, d=SEL_A7_ACT, eu=EU_ADD
     a=SEL_MMU0, d=SEL_SR, eu=EU_PASS_A, seq=SEQ_FAULT_FRAME, imm=0xB1FF
     seq=SEQ_END_INST
 u_rte_fmt_a:
@@ -1786,9 +1786,9 @@ u_rte_fmt_a:
 u_rte_fmt_a_loop:
     mem=MEM_RD_DATA, sz=SZ_LONG, wait=1, seq=SEQ_FAULT_FRAME, imm=0xA101
     au=AU_INC_MAR, sz=SZ_LONG, imm=0x0001, cond=COND_LOOP_NZ, goto=u_rte_fmt_a_loop
-    a=SEL_A7_ACT, b=SEL_UIMM16_ZX, imm=0x0020, d=SEL_A7_ACT, eu=EU_ADD
     seq=SEQ_FAULT_FRAME, imm=0xDF01
     seq=SEQ_FAULT_FRAME, imm=0xDF00
+    a=SEL_A7_ACT, b=SEL_UIMM16_ZX, imm=0x0020, d=SEL_A7_ACT, eu=EU_ADD
     a=SEL_MMU0, d=SEL_SR, eu=EU_PASS_A, seq=SEQ_FAULT_FRAME, imm=0xA1FF
     a=SEL_PC, eu=EU_PASS_A, au=AU_LOAD_PC_A
     seq=SEQ_END_INST

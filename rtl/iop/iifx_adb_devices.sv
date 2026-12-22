@@ -221,6 +221,51 @@ module iifx_adb_devices (
 
 	wire _unused_ok = &{1'b0, ps2_mouse[7:6], ps2_mouse[3:1], cmd_byte[3:2]};
 
+	// Arbitrate clk_40 PS/2 capture vs ce_1m9584 ADB command updates
+	logic  [7:0] ps2_mapped;
+	logic        ps2_key_push_raw;
+	logic        ps2_mse_stb;
+	logic signed [10:0] ps2_dx_ext, ps2_dy_ext;
+	logic        ps2_btn_tgl;
+
+	logic  [7:0] next_cmd_w;
+	logic        adb_reset_pulse;
+	logic        adb_cmd_fire;
+	logic        adb_send_reset;
+	logic        adb_kbd_clr;
+	logic  [4:0] adb_kbd_pop_cnt;
+	logic        kbd_push_ok;
+	logic        adb_mse_clr;
+	logic        adb_mse_talk0;
+
+	always_comb begin
+		ps2_mapped       = ps2_to_adb(ps2_key[8], ps2_key[7:0]);
+		ps2_key_push_raw = (ps2_key[10] != ps2_key_stb_d) && ps2_mapped[7];
+
+		ps2_mse_stb = (ps2_mouse[24] != ps2_mouse_stb_d);
+		ps2_dx_ext  = ps2_mse_stb ? {{2{ps2_mouse[4]}}, ps2_mouse[4], ps2_mouse[15:8]} : 11'sd0;
+		ps2_dy_ext  = ps2_mse_stb ? -{{2{ps2_mouse[5]}}, ps2_mouse[5], ps2_mouse[23:16]} : 11'sd0;
+		ps2_btn_tgl = ps2_mse_stb && (ps2_mouse[0] != mse_btn_l);
+
+		next_cmd_w      = {cmd_byte[6:0], (low_ticks < timer)};
+		adb_reset_pulse = ce_1m9584 && (adb_state == ADB_ATTN_LOW) && adb_host_drive_low && (timer == T_RESET_MIN);
+		adb_cmd_fire    = ce_1m9584 && (adb_state == ADB_CMD_HIGH) && adb_host_drive_low && (bit_cnt == 4'd7);
+		adb_send_reset  = adb_cmd_fire && (next_cmd_w[3:2] == 2'b00);
+
+		adb_kbd_clr     = adb_reset_pulse || adb_send_reset ||
+		                  (adb_cmd_fire && (next_cmd_w[3:2] == 2'b01) && (next_cmd_w[7:4] == kbd_addr));
+		adb_kbd_pop_cnt = (adb_cmd_fire && (next_cmd_w[3:2] == 2'b11) && (next_cmd_w[7:4] == kbd_addr) &&
+		                   (next_cmd_w[1:0] == 2'd0) && kbd_has_data)
+		                ? ((kbd_count >= 5'd2) ? 5'd2 : 5'd1)
+		                : 5'd0;
+		kbd_push_ok     = ps2_key_push_raw && !adb_kbd_clr && ((kbd_count < 5'd16) || (adb_kbd_pop_cnt != 5'd0));
+
+		adb_mse_clr     = adb_reset_pulse || adb_send_reset ||
+		                  (adb_cmd_fire && (next_cmd_w[3:2] == 2'b01) && (next_cmd_w[7:4] == mse_addr));
+		adb_mse_talk0   = adb_cmd_fire && (next_cmd_w[3:2] == 2'b11) && (next_cmd_w[7:4] == mse_addr) &&
+		                  (next_cmd_w[1:0] == 2'd0) && mse_has_data;
+	end
+
 	always_ff @(posedge clk_40) begin
 		if (reset) begin
 			adb_dev_drive_low <= 1'b0;
@@ -262,56 +307,75 @@ module iifx_adb_devices (
 			rand_lfsr <= {rand_lfsr[2:0], rand_lfsr[3] ^ rand_lfsr[2]};
 
 			// ----------------------------------------------------------------
-			// Capture PS/2 Keyboard & Mouse Events (clk_40 domain)
+			// Arbitrated Keyboard FIFO & Reg 2 Updates
 			// ----------------------------------------------------------------
 			ps2_key_stb_d <= ps2_key[10];
-			if (ps2_key[10] != ps2_key_stb_d) begin
-				logic [7:0] mapped;
-				logic       is_down;
-				mapped  = ps2_to_adb(ps2_key[8], ps2_key[7:0]);
-				is_down = ps2_key[9];
-				if (mapped[7]) begin
-					// Push {~is_down, adb_code[6:0]} into 16-entry key FIFO
-					if (kbd_count < 5'd16) begin
-						kbd_fifo[kbd_wr_ptr] <= {~is_down, mapped[6:0]};
-						kbd_wr_ptr           <= kbd_wr_ptr + 4'd1;
-						kbd_count            <= kbd_count + 5'd1;
-					end
-					// Update Keyboard Reg 2 active-low modifier bits
-					case (mapped[6:0])
-						7'h37: kbd_reg2[15] <= ~is_down; // Command
-						7'h38: kbd_reg2[14] <= ~is_down; // Shift
-						7'h3A: kbd_reg2[13] <= ~is_down; // Option
-						7'h36: kbd_reg2[11] <= ~is_down; // Control
-						7'h39: kbd_reg2[10] <= ~is_down; // Caps Lock
-						7'h33: kbd_reg2[12] <= ~is_down; // Delete
-						default: ;
-					endcase
+			if (adb_kbd_clr) begin
+				kbd_wr_ptr <= 4'd0;
+				kbd_rd_ptr <= 4'd0;
+				kbd_count  <= 5'd0;
+			end else begin
+				if (kbd_push_ok) begin
+					kbd_fifo[kbd_wr_ptr] <= {~ps2_key[9], ps2_mapped[6:0]};
+					kbd_wr_ptr           <= kbd_wr_ptr + 4'd1;
+				end
+				if (adb_kbd_pop_cnt != 5'd0) begin
+					kbd_rd_ptr <= kbd_rd_ptr + adb_kbd_pop_cnt[3:0];
+				end
+				if (kbd_push_ok || (adb_kbd_pop_cnt != 5'd0)) begin
+					kbd_count <= kbd_count + (kbd_push_ok ? 5'd1 : 5'd0) - adb_kbd_pop_cnt;
 				end
 			end
 
+			if (adb_reset_pulse || adb_send_reset) begin
+				kbd_reg2 <= 16'hFFFF;
+			end else if (ps2_key_push_raw) begin
+				logic is_down;
+				is_down = ps2_key[9];
+				case (ps2_mapped[6:0])
+					7'h37: kbd_reg2[15] <= ~is_down; // Command
+					7'h38: kbd_reg2[14] <= ~is_down; // Shift
+					7'h3A: kbd_reg2[13] <= ~is_down; // Option
+					7'h36: kbd_reg2[11] <= ~is_down; // Control
+					7'h39: kbd_reg2[10] <= ~is_down; // Caps Lock
+					7'h33: kbd_reg2[12] <= ~is_down; // Delete
+					default: ;
+				endcase
+			end
+
+			// ----------------------------------------------------------------
+			// Arbitrated Mouse Delta & Button Updates
+			// ----------------------------------------------------------------
 			ps2_mouse_stb_d <= ps2_mouse[24];
-			if (ps2_mouse[24] != ps2_mouse_stb_d) begin
-				logic signed [10:0] ps2_dx_ext, ps2_dy_ext;
-				logic signed [10:0] next_dx, next_dy;
-				// PS/2: X+ right, Y+ up; ADB: X+ right, Y+ down -> negate Y
-				ps2_dx_ext = {{2{ps2_mouse[4]}}, ps2_mouse[4], ps2_mouse[15:8]};
-				ps2_dy_ext = -{{2{ps2_mouse[5]}}, ps2_mouse[5], ps2_mouse[23:16]};
-				next_dx    = mse_dx_acc + ps2_dx_ext;
-				next_dy    = mse_dy_acc + ps2_dy_ext;
+			if (ps2_btn_tgl) begin
+				mse_btn_l <= ps2_mouse[0];
+			end
 
-				if (next_dx > 11'sd511)       mse_dx_acc <= 11'sd511;
-				else if (next_dx < -11'sd512) mse_dx_acc <= -11'sd512;
-				else                          mse_dx_acc <= next_dx;
+			if (adb_mse_clr) begin
+				mse_dx_acc  <= 11'sd0;
+				mse_dy_acc  <= 11'sd0;
+				mse_btn_chg <= 1'b0;
+			end else begin
+				if (ps2_mse_stb || adb_mse_talk0) begin
+					logic signed [11:0] dx_sub, dy_sub, next_dx, next_dy;
+					dx_sub  = adb_mse_talk0 ? {{5{mse_dx_clamp[6]}}, mse_dx_clamp} : 12'sd0;
+					dy_sub  = adb_mse_talk0 ? {{5{mse_dy_clamp[6]}}, mse_dy_clamp} : 12'sd0;
+					next_dx = $signed({mse_dx_acc[10], mse_dx_acc}) + $signed({ps2_dx_ext[10], ps2_dx_ext}) - dx_sub;
+					next_dy = $signed({mse_dy_acc[10], mse_dy_acc}) + $signed({ps2_dy_ext[10], ps2_dy_ext}) - dy_sub;
 
-				if (next_dy > 11'sd511)       mse_dy_acc <= 11'sd511;
-				else if (next_dy < -11'sd512) mse_dy_acc <= -11'sd512;
-				else                          mse_dy_acc <= next_dy;
+					if (next_dx > 12'sd511)       mse_dx_acc <= 11'sd511;
+					else if (next_dx < -12'sd512) mse_dx_acc <= -11'sd512;
+					else                          mse_dx_acc <= next_dx[10:0];
 
-				if (ps2_mouse[0] != mse_btn_l) begin
-					mse_btn_l   <= ps2_mouse[0];
-					mse_btn_chg <= 1'b1;
+					if (next_dy > 12'sd511)       mse_dy_acc <= 11'sd511;
+					else if (next_dy < -12'sd512) mse_dy_acc <= -11'sd512;
+					else                          mse_dy_acc <= next_dy[10:0];
 				end
+
+				if (ps2_btn_tgl)
+					mse_btn_chg <= 1'b1;
+				else if (adb_mse_talk0)
+					mse_btn_chg <= 1'b0;
 			end
 
 			// ----------------------------------------------------------------
@@ -339,17 +403,10 @@ module iifx_adb_devices (
 								kbd_addr    <= 4'h2;
 								kbd_handler <= 8'h02;
 								kbd_srq_en  <= 1'b1;
-								kbd_reg2    <= 16'hFFFF;
-								kbd_wr_ptr  <= 4'd0;
-								kbd_rd_ptr  <= 4'd0;
-								kbd_count   <= 5'd0;
 
 								mse_addr    <= 4'h3;
 								mse_handler <= 8'h01;
 								mse_srq_en  <= 1'b1;
-								mse_btn_chg <= 1'b0;
-								mse_dx_acc  <= 11'sd0;
-								mse_dy_acc  <= 11'sd0;
 							end
 						end else begin
 							// Rising edge after Attention or Reset
@@ -399,7 +456,7 @@ module iifx_adb_devices (
 						if (adb_host_drive_low) begin
 							// Falling edge of next bit (or Stop bit after bit 7)
 							logic [7:0] next_cmd;
-							next_cmd = {cmd_byte[6:0], (low_ticks < timer)};
+							next_cmd = next_cmd_w;
 							cmd_byte <= next_cmd;
 							timer    <= 14'd1;
 
@@ -431,30 +488,13 @@ module iifx_adb_devices (
 										kbd_addr    <= 4'h2;
 										kbd_handler <= 8'h02;
 										kbd_srq_en  <= 1'b1;
-										kbd_reg2    <= 16'hFFFF;
-										kbd_wr_ptr  <= 4'd0;
-										kbd_rd_ptr  <= 4'd0;
-										kbd_count   <= 5'd0;
 
 										mse_addr    <= 4'h3;
 										mse_handler <= 8'h01;
 										mse_srq_en  <= 1'b1;
-										mse_btn_chg <= 1'b0;
-										mse_dx_acc  <= 11'sd0;
-										mse_dy_acc  <= 11'sd0;
 									end
 
-									2'b01: begin // Flush
-										if (c_addr == kbd_addr) begin
-											kbd_wr_ptr <= 4'd0;
-											kbd_rd_ptr <= 4'd0;
-											kbd_count  <= 5'd0;
-										end else if (c_addr == mse_addr) begin
-											mse_btn_chg <= 1'b0;
-											mse_dx_acc  <= 11'sd0;
-											mse_dy_acc  <= 11'sd0;
-										end
-									end
+									2'b01: ; // Flush handled by arbitrated block above
 
 									2'b10: begin // Listen
 										if (c_addr == kbd_addr || c_addr == mse_addr)
@@ -468,15 +508,7 @@ module iifx_adb_devices (
 													if (kbd_has_data) begin
 														logic [7:0] k0, k1;
 														k0 = kbd_fifo[kbd_rd_ptr];
-														if (kbd_count >= 5'd2) begin
-															k1         = kbd_fifo[kbd_rd_ptr + 4'd1];
-															kbd_rd_ptr <= kbd_rd_ptr + 4'd2;
-															kbd_count  <= kbd_count - 5'd2;
-														end else begin
-															k1         = 8'hFF;
-															kbd_rd_ptr <= kbd_rd_ptr + 4'd1;
-															kbd_count  <= kbd_count - 5'd1;
-														end
+														k1 = (kbd_count >= 5'd2) ? kbd_fifo[kbd_rd_ptr + 4'd1] : 8'hFF;
 														tx_shift     <= {k0, k1};
 														talk_pending <= 1'b1;
 													end
@@ -496,9 +528,6 @@ module iifx_adb_devices (
 												2'd0: begin
 													if (mse_has_data) begin
 														tx_shift     <= {~mse_btn_l, mse_dy_clamp, 1'b1, mse_dx_clamp};
-														mse_dx_acc   <= mse_dx_acc - {{4{mse_dx_clamp[6]}}, mse_dx_clamp};
-														mse_dy_acc   <= mse_dy_acc - {{4{mse_dy_clamp[6]}}, mse_dy_clamp};
-														mse_btn_chg  <= 1'b0;
 														talk_pending <= 1'b1;
 													end
 												end
@@ -526,13 +555,20 @@ module iifx_adb_devices (
 					end
 
 					ADB_STOP_SRQ: begin
-						timer <= timer + 14'd1;
 						if (srq_active && timer >= T_SRQ_LEN) begin
 							adb_dev_drive_low <= 1'b0;
 							srq_active        <= 1'b0;
 						end
-						// Wait until both host Stop bit and device SRQ have released bus
-						if (!adb_host_drive_low && !adb_dev_drive_low) begin
+						if (adb_host_drive_low && timer >= T_ATTN_MIN) begin
+							// Host held Stop low into a new Attention/Reset pulse
+							adb_dev_drive_low <= 1'b0;
+							srq_active        <= 1'b0;
+							talk_pending      <= 1'b0;
+							listen_pending    <= 1'b0;
+							timer             <= timer + 14'd1;
+							adb_state         <= ADB_ATTN_LOW;
+						end else if (!adb_host_drive_low && !adb_dev_drive_low) begin
+							// Wait until both host Stop bit and device SRQ have released bus
 							timer <= 14'd1;
 							if (talk_pending)
 								adb_state <= ADB_TALK_TLT;
@@ -542,6 +578,8 @@ module iifx_adb_devices (
 								adb_state  <= ADB_LISTEN_TLT;
 							end else
 								adb_state <= ADB_IDLE;
+						end else if (timer < 14'd16383) begin
+							timer <= timer + 14'd1;
 						end
 					end
 

@@ -497,10 +497,17 @@ module iifx_fmc
 			l2_tag_waddr = l2_scrub_idx;
 			l2_tag_wdata = 25'd0;
 		end else if (!reset) begin
-			if ((state == FMC_WR_CAPTURE) && ph_negedge40 && wr_l2_hit_lat) begin
-				l2_data_we    = wr_be_lat;
-				l2_data_waddr = wr_addr_lat[14:2];
-				l2_data_wdata = cpu_wdata;
+			if (state == FMC_WR_CAPTURE && ph_negedge40) begin
+				if (wr_l2_hit_lat) begin
+					l2_data_we    = wr_be_lat;
+					l2_data_waddr = wr_addr_lat[14:2];
+					l2_data_wdata = cpu_wdata;
+				end else if (!wr_is_rom_lat && wr_ram_pop_lat) begin
+					// Invalidate aliased L2 line on RAM write-miss
+					l2_tag_we     = 1'b1;
+					l2_tag_waddr  = wr_addr_lat[14:4];
+					l2_tag_wdata  = 25'd0;
+				end
 			end else if ((state == FMC_RETRY_SERVE) && ph_negedge40 && fill_ready &&
 			             ret_burst && !cpu_as_n && (ret_is_rom || ret_ram_pop)) begin
 				l2_data_we    = 4'b1111;
@@ -516,10 +523,17 @@ module iifx_fmc
 					l2_tag_wdata = {l2_cur_gen, ret_cpu_addr[31:15]};
 				end
 			end else if ((state == FMC_DMA_LOOKUP) && dma_lookup_ready && !wbuf_valid &&
-			             !fill_busy && dma_we_lat && (l2_tag_q == {l2_cur_gen, dma_addr_lat[31:15]})) begin
-				l2_data_we    = dma_be_lat;
-				l2_data_waddr = dma_addr_lat[14:2];
-				l2_data_wdata = dma_wdata_lat;
+			             !fill_busy && dma_we_lat) begin
+				if (l2_tag_q == {l2_cur_gen, dma_addr_lat[31:15]}) begin
+					l2_data_we    = dma_be_lat;
+					l2_data_waddr = dma_addr_lat[14:2];
+					l2_data_wdata = dma_wdata_lat;
+				end else begin
+					// Invalidate aliased L2 line on DMA RAM write-miss
+					l2_tag_we     = 1'b1;
+					l2_tag_waddr  = dma_addr_lat[14:4];
+					l2_tag_wdata  = 25'd0;
+				end
 			end
 		end
 	end

@@ -1065,6 +1065,142 @@ void emit_block6_exceptions_trace_mbit(Asm68k &a) {
 }
 
 // -----------------------------------------------------------------------------
+// Block 7: MOVEM.{W,L} with Full-Format Indexed & Memory-Indirect EAs
+// -----------------------------------------------------------------------------
+void emit_block7_movem_full_ext(Asm68k &a) {
+	// 1) MOVEM.L D2, (bd32, A6): mask=$0004 {D2}, full ext=$0170 (would decode as {D4,D5,D6,A0} if clobbered)
+	a.movea_l_imm(6, SCRATCH_BASE + 0x580u);
+	a.move_l_imm_absl(0xBBBBBBBBu, SCRATCH_BASE + 0x570u);
+	a.move_l_imm_absl(0x11111111u, SCRATCH_BASE + 0x574u);
+	a.move_l_imm_absl(0x33333333u, SCRATCH_BASE + 0x578u);
+	a.move_l_imm_absl(0xAAAAAAAAu, SCRATCH_BASE + 0x57Cu);
+	a.move_l_imm_absl(0x44444444u, SCRATCH_BASE + 0x580u); // old_A6 slot (+4 from -4(A6))
+	a.move_l_imm_absl(0x55555555u, SCRATCH_BASE + 0x584u); // return PC slot (+8 from -4(A6))
+	a.move_l_imm_absl(0x66666666u, SCRATCH_BASE + 0x588u);
+
+	a.move_l_imm_dn(2, 0xCAFE1234u);
+	a.move_l_imm_dn(4, 0xD4D4D4D4u);
+	a.move_l_imm_dn(5, 0xD5D5D5D5u);
+	a.move_l_imm_dn(6, 0xD6D6D6D6u);
+	a.movea_l_imm(0, SCRATCH_BASE + 0x5F0u);
+
+	a.w16(0x48F6u); a.w16(0x0004u); a.w16(0x0170u); a.w32(0xFFFFFFFCu); // MOVEM.L D2, (-4, A6)
+	a.assert_mem_eq_u32(SCRATCH_BASE + 0x57Cu, 0xCAFE1234u, 3, 0x0701u);
+	a.assert_mem_eq_u32(SCRATCH_BASE + 0x578u, 0x33333333u, 3, 0x0702u);
+	a.assert_mem_eq_u32(SCRATCH_BASE + 0x580u, 0x44444444u, 3, 0x0703u);
+	a.assert_mem_eq_u32(SCRATCH_BASE + 0x584u, 0x55555555u, 3, 0x0704u);
+	a.assert_mem_eq_u32(SCRATCH_BASE + 0x588u, 0x66666666u, 3, 0x0705u);
+
+	a.w16(0x48F6u); a.w16(0x0004u); a.w16(0x0170u); a.w32(0xFFFFFFF0u); // MOVEM.L D2, (-16, A6)
+	a.assert_mem_eq_u32(SCRATCH_BASE + 0x570u, 0xCAFE1234u, 3, 0x0706u);
+	a.assert_mem_eq_u32(SCRATCH_BASE + 0x574u, 0x11111111u, 3, 0x0707u);
+	a.assert_mem_eq_u32(SCRATCH_BASE + 0x578u, 0x33333333u, 3, 0x0708u);
+	a.assert_mem_eq_u32(SCRATCH_BASE + 0x580u, 0x44444444u, 3, 0x0709u);
+	a.assert_mem_eq_u32(SCRATCH_BASE + 0x584u, 0x55555555u, 3, 0x070Au);
+
+	// 2) MOVEM.L (bd32, A6), D2: mask=$0004, full ext=$0170; D4/D5/D6/A0 must stay intact
+	a.move_l_imm_absl(0xBEEF5678u, SCRATCH_BASE + 0x57Cu);
+	a.moveq(2, 0);
+	a.w16(0x4CF6u); a.w16(0x0004u); a.w16(0x0170u); a.w32(0xFFFFFFFCu); // MOVEM.L (-4, A6), D2
+	a.assert_dn_eq_u32(2, 0xBEEF5678u, 0x070Bu);
+	a.assert_dn_eq_u32(4, 0xD4D4D4D4u, 0x070Cu);
+	a.assert_dn_eq_u32(5, 0xD5D5D5D5u, 0x070Du);
+	a.assert_dn_eq_u32(6, 0xD6D6D6D6u, 0x070Eu);
+	a.w16(0x2608u); // MOVE.L A0, D3
+	a.assert_dn_eq_u32(3, SCRATCH_BASE + 0x5F0u, 0x070Fu);
+
+	// 3) MOVEM.W / MOVEM.L (bd32, PC) with full ext=$0170
+	size_t skip_lit = a.bcc_w_patch(0x0u);
+	uint32_t pc_lit = a.pc();
+	a.w32(0x80018002u); // two negative 16-bit words for MOVEM.W sign-extension
+	a.w32(0x12345678u);
+	a.w32(0x9ABCDEF0u);
+	a.patch_b16(skip_lit, a.pc());
+
+	a.moveq(1, 0);
+	a.moveq(2, 0);
+	a.moveq(3, 0);
+	uint32_t ext_pc_w = a.pc() + 4u;
+	int32_t bd_pc_w = static_cast<int32_t>(pc_lit) - static_cast<int32_t>(ext_pc_w);
+	a.w16(0x4CBBu); a.w16(0x000Au); a.w16(0x0170u); a.w32(static_cast<uint32_t>(bd_pc_w)); // MOVEM.W (bd32, PC), D1/D3
+	a.assert_dn_eq_u32(1, 0xFFFF8001u, 0x0710u);
+	a.assert_dn_eq_u32(3, 0xFFFF8002u, 0x0711u);
+	a.assert_dn_eq_u32(4, 0xD4D4D4D4u, 0x0712u);
+	a.assert_dn_eq_u32(5, 0xD5D5D5D5u, 0x0713u);
+	a.assert_dn_eq_u32(6, 0xD6D6D6D6u, 0x0714u);
+	a.w16(0x2608u); // MOVE.L A0, D3
+	a.assert_dn_eq_u32(3, SCRATCH_BASE + 0x5F0u, 0x0715u);
+
+	uint32_t ext_pc_l = a.pc() + 4u;
+	int32_t bd_pc_l = static_cast<int32_t>(pc_lit + 4u) - static_cast<int32_t>(ext_pc_l);
+	a.w16(0x4CFBu); a.w16(0x0004u); a.w16(0x0170u); a.w32(static_cast<uint32_t>(bd_pc_l)); // MOVEM.L (bd32, PC), D2
+	a.assert_dn_eq_u32(2, 0x12345678u, 0x0716u);
+	a.assert_dn_eq_u32(4, 0xD4D4D4D4u, 0x0717u);
+	a.assert_dn_eq_u32(5, 0xD5D5D5D5u, 0x0718u);
+	a.assert_dn_eq_u32(6, 0xD6D6D6D6u, 0x0719u);
+	a.w16(0x2608u); // MOVE.L A0, D3
+	a.assert_dn_eq_u32(3, SCRATCH_BASE + 0x5F0u, 0x071Au);
+
+	// 4) MOVEM.{W,L} with ([bd, An], Xn, od) memory-indirect full-format EAs
+	a.movea_l_imm(1, SCRATCH_BASE + 0x5A0u);
+	a.moveq(7, 2);
+	a.move_l_imm_absl(SCRATCH_BASE + 0x5C0u, SCRATCH_BASE + 0x5B0u); // [A1 + $10] -> $85C0 (+ D7*4 + 4 = $85CC)
+	a.move_l_imm_absl(SCRATCH_BASE + 0x5E0u, SCRATCH_BASE + 0x5B8u); // [A1 + $14 + D7*2] -> $85E0 (+ 4 = $85E4)
+
+	a.move_l_imm_absl(0x00000000u, SCRATCH_BASE + 0x5CCu);
+	a.move_l_imm_absl(0x00000000u, SCRATCH_BASE + 0x5D0u);
+	a.move_l_imm_absl(0x99887766u, SCRATCH_BASE + 0x5D4u);
+	a.move_l_imm_dn(0, 0x10203040u);
+	a.move_l_imm_dn(2, 0x50607080u);
+	// MOVEM.L D0/D2, ([$10, A1], D7.L*4, $4) (ext=$7D26 != mask=$0005)
+	a.w16(0x48F1u); a.w16(0x0005u);
+	a.w16(Asm68k::ext_full(false, 7, true, 2, false, false, 2, 6));
+	a.w16(0x0010u); a.w16(0x0004u);
+	a.assert_mem_eq_u32(SCRATCH_BASE + 0x5CCu, 0x10203040u, 3, 0x071Bu);
+	a.assert_mem_eq_u32(SCRATCH_BASE + 0x5D0u, 0x50607080u, 3, 0x071Cu);
+	a.assert_mem_eq_u32(SCRATCH_BASE + 0x5D4u, 0x99887766u, 3, 0x071Du);
+
+	a.moveq(0, 0);
+	a.moveq(2, 0);
+	a.move_l_imm_dn(1, 0xD1D1D1D1u);
+	a.move_l_imm_dn(5, 0xD5D5D5D5u);
+	a.movea_l_imm(2, SCRATCH_BASE + 0x5F4u);
+	// MOVEM.L ([$10, A1], D7.L*4, $4), D0/D2
+	a.w16(0x4CF1u); a.w16(0x0005u);
+	a.w16(Asm68k::ext_full(false, 7, true, 2, false, false, 2, 6));
+	a.w16(0x0010u); a.w16(0x0004u);
+	a.assert_dn_eq_u32(0, 0x10203040u, 0x071Eu);
+	a.assert_dn_eq_u32(2, 0x50607080u, 0x071Fu);
+	a.assert_dn_eq_u32(1, 0xD1D1D1D1u, 0x0720u);
+	a.assert_dn_eq_u32(5, 0xD5D5D5D5u, 0x0721u);
+	a.w16(0x260Au); // MOVE.L A2, D3
+	a.assert_dn_eq_u32(3, SCRATCH_BASE + 0x5F4u, 0x0722u);
+
+	// MOVEM.W with pre-indexed memory-indirect ([$14, A1, D7.L*2], $4) (ext=$7B22 != mask=$0005)
+	a.move_l_imm_absl(0x00000000u, SCRATCH_BASE + 0x5E4u);
+	a.move_l_imm_absl(0x77665544u, SCRATCH_BASE + 0x5E8u);
+	a.move_l_imm_dn(0, 0x12348005u);
+	a.move_l_imm_dn(2, 0x56780009u);
+	a.w16(0x48B1u); a.w16(0x0005u);
+	a.w16(Asm68k::ext_full(false, 7, true, 1, false, false, 2, 2));
+	a.w16(0x0014u); a.w16(0x0004u);
+	a.assert_mem_eq_u32(SCRATCH_BASE + 0x5E4u, 0x80050009u, 3, 0x0723u);
+	a.assert_mem_eq_u32(SCRATCH_BASE + 0x5E8u, 0x77665544u, 3, 0x0724u);
+
+	a.moveq(0, 0);
+	a.moveq(2, 0);
+	a.w16(0x4CB1u); a.w16(0x0005u);
+	a.w16(Asm68k::ext_full(false, 7, true, 1, false, false, 2, 2));
+	a.w16(0x0014u); a.w16(0x0004u);
+	a.assert_dn_eq_u32(0, 0xFFFF8005u, 0x0725u);
+	a.assert_dn_eq_u32(2, 0x00000009u, 0x0726u);
+	a.assert_dn_eq_u32(1, 0xD1D1D1D1u, 0x0727u);
+	a.assert_dn_eq_u32(5, 0xD5D5D5D5u, 0x0728u);
+
+	a.checkpoint(0x00070000u);
+}
+
+// -----------------------------------------------------------------------------
 // Pseudo-random instruction stream generator (scales up to --instructions 10M)
 // -----------------------------------------------------------------------------
 class Xorshift32 {
@@ -1278,6 +1414,7 @@ int main(int argc, char **argv) {
 		emit_block4_bitfields(cb);
 		emit_block5_mul_div_cas_sys(cb);
 		emit_block6_exceptions_trace_mbit(cb);
+		emit_block7_movem_full_ext(cb);
 		cb.finish_ok();
 
 		h.load_bytes(cb.base, cb.bytes);

@@ -570,6 +570,7 @@ module mc68030_cache_biu
 	logic        du_is_iack;
 	logic        du_is_rmw_rd;
 	logic        du_is_rmw_wr;
+	logic        du_rmw_hold;
 	logic        du_use_rmc;
 	logic        du_cachable;
 	logic        du_burst_ok;
@@ -625,8 +626,8 @@ module mc68030_cache_biu
 	logic        fault_snap_ci_q;
 	logic [31:8] fault_snap_pa_hi_q;
 
-	// Locked RMW sequence tracker (supports TAS, CAS, and dual-operand CAS2)
-	logic  [1:0] rmw_cnt;
+	// Locked RMW sequence tracker (supports TAS, CAS, dual-operand CAS2, and cross-256B splits)
+	logic  [2:0] rmw_cnt;
 
 	// Active Pin BIU transfer registers
 	logic        t_valid;
@@ -761,9 +762,11 @@ module mc68030_cache_biu
 	               (dmem_op == MEM_WR_DFC) ||
 	               d_is_rmw_wr || d_is_cir_wr || d_is_pmmu_wr;
 
-	wire d_is_postable_wr = (dmem_op == MEM_WR_DATA) ||
-	                        (dmem_op == MEM_WR_SUPV_DATA) ||
-	                        ((dmem_op == MEM_WR_DFC) && (dmem_fc != 3'd7));
+	// dmem_seq_next suppresses posting on cross-256B Phase 1 writes
+	wire d_is_postable_wr = !dmem_seq_next &&
+	                        ((dmem_op == MEM_WR_DATA) ||
+	                         (dmem_op == MEM_WR_SUPV_DATA) ||
+	                         ((dmem_op == MEM_WR_DFC) && (dmem_fc != 3'd7)));
 
 	wire d_need_mmu      = !(d_is_rmw_rel || d_is_iack || d_is_cir || d_is_pmmu);
 	wire [31:0] d_eff_pa = (d_is_iack || d_is_cir) ? dmem_la : dmem_pa;
@@ -790,7 +793,7 @@ module mc68030_cache_biu
 	wire biu_cyc_active = (bst != BIU_IDLE) && (bst != BIU_RETRY) && (bst != BIU_POST);
 	wire dburst_busy    = ((biu_owner == OWN_DU) && t_valid) || dc_fill_we_q;
 	wire iburst_busy    = ((biu_owner == OWN_IF) && t_valid) || ic_fill_we_q;
-	wire rmw_locked     = (rmw_cnt != 2'd0) || rmc_hold;
+	wire rmw_locked     = (rmw_cnt != 3'd0) || rmc_hold;
 
 	wire wpb_p1_hazard = wpb_valid && (wpb_ci || (wpb_two && !wpb_stage) || (wpb_pa[31:2] == d_eff_pa[31:2]));
 	wire wpb_p2_hazard = wpb_valid && (wpb_ci || (wpb_two && !wpb_stage) || (wpb_pa[31:2] == du_pa[31:2]));
@@ -918,9 +921,10 @@ module mc68030_cache_biu
 	                    !t_valid && !wpb_valid && !biu_halt_gate && !late_fault_valid &&
 	                    ((bst == BIU_IDLE) || (bst == BIU_POST));
 
-	// Shared Pin BIU cycle launch mux (shared by pin registers a/fc/siz/rw/ciout_n/ocs_n and t_* state)
-	wire        launch_from_du = !t_valid && !wpb_valid && ((du_state == DU_BUS_REQ) || du_seq_chain);
-	wire        launch_from_if = !t_valid && !wpb_valid && !launch_from_du;
+	// Shared Pin BIU cycle launch mux (priority: WPB -> du_seq_chain -> IF_BUS_REQ -> DU_BUS_REQ)
+	wire        launch_if_req  = (if_state == IF_BUS_REQ) && !rmw_locked;
+	wire        launch_from_if = !t_valid && !wpb_valid && !du_seq_chain && launch_if_req;
+	wire        launch_from_du = !t_valid && !wpb_valid && (du_seq_chain || (!launch_if_req && (du_state == DU_BUS_REQ)));
 	wire [31:0] launch_du_pa   = du_seq_chain ? {pa_inc_out, 2'b00} : du_pa;
 	wire        launch_du_ocs  = du_seq_chain ? 1'b1 : du_ocs;
 	wire [31:0] launch_pa      = t_valid        ? {t_pa_word, t_cur_off} :
@@ -1046,6 +1050,7 @@ module mc68030_cache_biu
 		du_is_iack          = 1'b0;
 		du_is_rmw_rd        = 1'b0;
 		du_is_rmw_wr        = 1'b0;
+		du_rmw_hold         = 1'b0;
 		du_use_rmc          = 1'b0;
 		du_cachable         = 1'b0;
 		du_burst_ok         = 1'b0;
@@ -1101,7 +1106,7 @@ module mc68030_cache_biu
 		fault_snap_ci_q     = 1'b0;
 		fault_snap_pa_hi_q  = 24'd0;
 
-		rmw_cnt             = 2'd0;
+		rmw_cnt             = 3'd0;
 
 		t_valid             = 1'b0;
 		t_rw                = 1'b1;
@@ -1376,7 +1381,8 @@ module mc68030_cache_biu
 			fault_ssw_out       <= 16'd0;
 			fault_snap_valid_q  <= 1'b0;
 
-			rmw_cnt             <= 2'd0;
+			du_rmw_hold         <= 1'b0;
+			rmw_cnt             <= 3'd0;
 			t_valid             <= 1'b0;
 			t_fill_only         <= 1'b0;
 			t_op_reported       <= 1'b0;
@@ -1437,7 +1443,7 @@ module mc68030_cache_biu
 			// RMC_n Lifecycle & Relinquish-and-Retry (MC68030UM 7.1.1, 7.5.2)
 			// ---------------------------------------------------------------
 			if (ph_posedge40) begin
-				if (!biu_cyc_active && !t_valid && (rmw_cnt == 2'd0) && !rmc_hold) begin
+				if (!biu_cyc_active && !t_valid && (rmw_cnt == 3'd0) && !rmc_hold) begin
 					rmc_pin_q <= 1'b0;
 				end
 				if ((bst == BIU_RETRY) && rmc_first_cyc_q && br_s) begin
@@ -1452,7 +1458,7 @@ module mc68030_cache_biu
 				DU_IDLE: begin
 					if (ph_negedge40 && ce && !late_fault_valid && dmem_req && (dmem_op != MEM_NOP)) begin
 						if (d_is_rmw_rel) begin
-							rmw_cnt           <= 2'd0;
+							rmw_cnt           <= 3'd0;
 							du_bus_rdata_q    <= 32'd0;
 							du_hit_off_q      <= 2'd0;
 							du_hit_nbytes_q   <= 3'd4;
@@ -1462,6 +1468,9 @@ module mc68030_cache_biu
 							du_done_ready_q   <= 1'b1;
 							du_state          <= DU_WAIT_CE_CLR;
 						end else if ((!d_need_mmu || dmem_mmu_ok) && !dburst_busy) begin
+							if (dmem_op == MEM_WR_SUPV_DATA) begin
+								rmw_cnt <= 3'd0;
+							end
 							if (d_is_postable_wr) begin
 								if (wpb_can_post) begin
 									wpb_two            <= d_two_part;
@@ -1504,6 +1513,7 @@ module mc68030_cache_biu
 									du_is_iack   <= 1'b0;
 									du_is_rmw_rd <= 1'b0;
 									du_is_rmw_wr <= d_is_rmw_wr;
+									du_rmw_hold  <= dmem_seq_next;
 									du_use_rmc   <= d_is_rmw_wr || d_is_pmmu_wr || rmc_hold;
 									du_cachable  <= 1'b0;
 									du_burst_ok  <= 1'b0;
@@ -1565,6 +1575,7 @@ module mc68030_cache_biu
 									du_is_iack   <= d_is_iack;
 									du_is_rmw_rd <= d_is_rmw_rd;
 									du_is_rmw_wr <= 1'b0;
+									du_rmw_hold  <= dmem_seq_next;
 									du_use_rmc   <= d_is_rmw_rd || rmc_hold;
 									du_cachable  <= dc_fill_ok && !d_eff_ci && (d_eff_fc != 3'd7) &&
 									                !d_is_iack && !d_is_cir && !d_is_pmmu;
@@ -1775,8 +1786,7 @@ module mc68030_cache_biu
 							dc_inflight_active <= 1'b0;
 
 							if (!biu_halt_gate && !late_fault_valid &&
-							    (wpb_valid || launch_from_du ||
-							     ((if_state == IF_BUS_REQ) && !rmw_locked && !(dmem_req && (dmem_op != MEM_NOP))))) begin
+							    (wpb_valid || launch_from_if || launch_from_du)) begin
 								t_valid       <= 1'b1;
 								t_rw          <= launch_rw;
 								t_ciout       <= launch_ciout;
@@ -1816,12 +1826,24 @@ module mc68030_cache_biu
 									t_nocache     <= 1'b1;
 									t_nbytes      <= wpb_n_cur;
 									t_rem         <= wpb_n_cur;
-								end else if (launch_from_du) begin
+								end else if (launch_from_if) begin
+									biu_owner     <= OWN_IF;
+									if_state      <= IF_BUS_WAIT;
+									t_is_iack     <= 1'b0;
+									t_rmc         <= 1'b0;
+									t_rmc_rel_end <= 1'b0;
+									t_cbreq       <= ic_fill_ok && cacr[CACR_IBE] && !if_ci_q;
+									t_cache_fill  <= ic_fill_ok && !if_ci_q;
+									t_is_icache   <= 1'b1;
+									t_nocache     <= 1'b0;
+									t_nbytes      <= 3'd4;
+									t_rem         <= 3'd4;
+								end else begin
 									biu_owner     <= OWN_DU;
 									du_state      <= DU_BUS_WAIT;
 									t_is_iack     <= du_is_iack;
 									t_rmc         <= du_use_rmc;
-									t_rmc_rel_end <= du_is_rmw_wr && (du_stage || !du_two) && (rmw_cnt <= 2'd1);
+									t_rmc_rel_end <= du_is_rmw_wr && !du_rmw_hold && (du_stage || !du_two) && (rmw_cnt <= 3'd1);
 									t_cbreq       <= !du_seq_chain && !du_is_wr && du_burst_ok;
 									t_cache_fill  <= !du_seq_chain && !du_is_wr && du_cachable;
 									t_is_icache   <= 1'b0;
@@ -1835,22 +1857,10 @@ module mc68030_cache_biu
 									end
 									if (du_use_rmc) begin
 										rmc_pin_q <= 1'b1;
-										if (du_is_rmw_rd && (rmw_cnt == 2'd0) && !du_stage) begin
+										if (du_is_rmw_rd && (rmw_cnt == 3'd0) && !du_stage) begin
 											rmc_first_cyc_q <= 1'b1;
 										end
 									end
-								end else begin
-									biu_owner     <= OWN_IF;
-									if_state      <= IF_BUS_WAIT;
-									t_is_iack     <= 1'b0;
-									t_rmc         <= 1'b0;
-									t_rmc_rel_end <= 1'b0;
-									t_cbreq       <= ic_fill_ok && cacr[CACR_IBE] && !if_ci_q;
-									t_cache_fill  <= ic_fill_ok && !if_ci_q;
-									t_is_icache   <= 1'b1;
-									t_nocache     <= 1'b0;
-									t_nbytes      <= 3'd4;
-									t_rem         <= 3'd4;
 								end
 							end else begin
 								bst <= BIU_IDLE;
@@ -1986,7 +1996,7 @@ module mc68030_cache_biu
 									fault_addr_out    <= {t_owner_la_hi, t_pa_word[7:2], t_cur_off};
 									fault_wdata_out   <= t_rw ? 32'd0 : mask_rem_wdata(t_active_wdata, t_total);
 									fault_ssw_out     <= {7'd0, 1'b1, t_rmc, t_rw, bytes_to_siz(t_total), 1'b0, t_fc};
-									rmw_cnt           <= 2'd0;
+									rmw_cnt           <= 3'd0;
 									rmc_pin_q         <= 1'b0;
 									du_hit_is_part2_q <= (t_rw && du_two && du_stage);
 									du_berr_q         <= 1'b1;
@@ -2077,12 +2087,14 @@ module mc68030_cache_biu
 											du_state <= DU_BUS_REQ;
 										end
 									end else begin
-										if (du_is_rmw_rd && (rmw_cnt != 2'd3)) begin
-											rmw_cnt <= rmw_cnt + 2'd1;
-										end else if (du_is_rmw_wr && (rmw_cnt != 2'd0)) begin
-											rmw_cnt <= rmw_cnt - 2'd1;
-											if (t_rmc_rel_end && !rmc_hold) begin
-												rmc_pin_q <= 1'b0;
+										if (!du_rmw_hold) begin
+											if (du_is_rmw_rd && (rmw_cnt != 3'd7)) begin
+												rmw_cnt <= rmw_cnt + 3'd1;
+											end else if (du_is_rmw_wr && (rmw_cnt != 3'd0)) begin
+												rmw_cnt <= rmw_cnt - 3'd1;
+												if (t_rmc_rel_end && !rmc_hold) begin
+													rmc_pin_q <= 1'b0;
+												end
 											end
 										end
 										if (du_is_wr) begin
@@ -2282,7 +2294,7 @@ module mc68030_cache_biu
 
 	wire _unused_ok = &{1'b0, cacr[31:14], cacr[7:5], caar[31:8], caar[1:0],
 		snoop_we, snoop_addr, ifetch_la[31:8], ifetch_la[1:0], ifetch_pa[1:0], ifetch_fc[1:0],
-		wpb_restore_state[69], end_miss_cur[1:0], end_miss_next[4:2], launch_from_if,
+		wpb_restore_state[69], end_miss_cur[1:0], end_miss_next[4:2],
 		dc_ram_raddr, dc_ram_waddr, dc_ram_we, dc_ram_wdata,
 		dc_inv_line_q, dc_inflight_active, dc_inflight_snooped,
 		dc_cpu_inv_req, dc_tag_ridx, dc_tag_we_req, dc_tag_we_idx, dc_tag_we_val,

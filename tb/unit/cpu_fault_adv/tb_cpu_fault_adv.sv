@@ -204,10 +204,15 @@ module tb_cpu_fault_adv (
 	//   $2000_000C             : Observed target-window bus cycle counter (W: reset to 0; R: count)
 	//   $2000_0010             : Last injected fault address
 	//   $2000_0014             : Last injected fault info ({rw, fc})
+	//   $2000_0018             : Slow instruction-fetch target address (default 0)
+	//   $2000_001C             : Slow instruction-fetch address mask (0 -> word mask $FFFF_FFFC)
+	//   $2000_0020             : Slow instruction-fetch wait cycles in BCLKs (default 0)
+	//   $2000_0024             : Delayed /BERR wait cycles in BCLKs on unmapped/inj_berr (default 0)
 	//   $00FF_FFF0             : Done mailbox
 	wire is_cpu_space = (cpu_fc == 3'b111);
 	wire is_iack      = is_cpu_space && (cpu_a[19:16] == 4'hF);
 	wire is_bad_cpu   = is_cpu_space && !is_iack;
+	wire is_prog_fc   = (cpu_fc == 3'b010) || (cpu_fc == 3'b110);
 
 	wire is_ram       = !is_cpu_space && (cpu_a[31:18] == 14'h0000);
 	wire is_inj_win   = !is_cpu_space && (cpu_a[31:17] == 15'h0001); // $0002_0000..$0003_FFFF
@@ -217,9 +222,14 @@ module tb_cpu_fault_adv (
 	wire is_inj_ocnt  = !is_cpu_space && (cpu_a == 32'h2000_000C);
 	wire is_inj_faddr = !is_cpu_space && (cpu_a == 32'h2000_0010);
 	wire is_inj_finfo = !is_cpu_space && (cpu_a == 32'h2000_0014);
+	wire is_slow_addr = !is_cpu_space && (cpu_a == 32'h2000_0018);
+	wire is_slow_mask = !is_cpu_space && (cpu_a == 32'h2000_001C);
+	wire is_slow_wait = !is_cpu_space && (cpu_a == 32'h2000_0020);
+	wire is_berr_wait = !is_cpu_space && (cpu_a == 32'h2000_0024);
 	wire is_done      = !is_cpu_space && (cpu_a == 32'h00FF_FFF0);
 
-	wire is_inj_reg   = is_inj_arm || is_inj_mode || is_inj_fcnt || is_inj_ocnt || is_inj_faddr || is_inj_finfo;
+	wire is_inj_reg   = is_inj_arm || is_inj_mode || is_inj_fcnt || is_inj_ocnt || is_inj_faddr || is_inj_finfo ||
+	                    is_slow_addr || is_slow_mask || is_slow_wait || is_berr_wait;
 	wire is_valid_cs  = is_ram || is_inj_reg || is_done;
 	wire is_unmapped  = !is_cpu_space && !is_valid_cs;
 
@@ -235,7 +245,7 @@ module tb_cpu_fault_adv (
 	reg        mem_ack;
 	reg [31:0] mem_rdata;
 
-	// Fault injector state
+	// Fault injector & programmable wait-state state
 	reg        inj_armed;
 	reg [31:0] inj_target_k;
 	reg [31:0] inj_mode;
@@ -243,10 +253,20 @@ module tb_cpu_fault_adv (
 	reg [31:0] inj_fault_cnt;
 	reg [31:0] inj_last_addr;
 	reg [31:0] inj_last_info;
+	reg [31:0] slow_if_addr;
+	reg [31:0] slow_if_mask;
+	reg [31:0] slow_if_wait;
+	reg [31:0] berr_delay_wait;
+	reg [31:0] cyc_wait_cnt;
 	reg        inj_in_cyc;
 	reg        inj_berr_active;
 
-	wire inj_match = is_inj_win && (inj_mode[0] ? 1'b1 : (cpu_fc != 3'b010 && cpu_fc != 3'b110));
+	wire        inj_match      = is_inj_win && (inj_mode[0] ? 1'b1 : !is_prog_fc);
+	wire [31:0] eff_slow_mask  = (slow_if_mask == 32'd0) ? 32'hFFFF_FFFC : slow_if_mask;
+	wire        slow_if_match  = (slow_if_wait != 32'd0) && is_prog_fc &&
+	                             ((cpu_a & eff_slow_mask) == (slow_if_addr & eff_slow_mask));
+	wire        if_wait_ok     = !slow_if_match || (cyc_wait_cnt >= slow_if_wait);
+	wire        berr_delay_ok  = (cyc_wait_cnt >= berr_delay_wait);
 
 	always @(posedge clk_40) begin
 		if (mem_ext_we) begin
@@ -265,14 +285,24 @@ module tb_cpu_fault_adv (
 			inj_fault_cnt   <= 32'd0;
 			inj_last_addr   <= 32'd0;
 			inj_last_info   <= 32'd0;
+			slow_if_addr    <= 32'd0;
+			slow_if_mask    <= 32'd0;
+			slow_if_wait    <= 32'd0;
+			berr_delay_wait <= 32'd0;
+			cyc_wait_cnt    <= 32'd0;
 			inj_in_cyc      <= 1'b0;
 			inj_berr_active <= 1'b0;
 		end else begin
 			if (cpu_as_n) begin
 				mem_ack         <= 1'b0;
+				cyc_wait_cnt    <= 32'd0;
 				inj_in_cyc      <= 1'b0;
 				inj_berr_active <= 1'b0;
 			end else begin
+				if (cyc_wait_cnt != 32'hFFFF_FFFF) begin
+					cyc_wait_cnt <= cyc_wait_cnt + 32'd1;
+				end
+
 				// Detect start of bus cycle for Nth-cycle fault injector
 				if (!inj_in_cyc) begin
 					inj_in_cyc <= 1'b1;
@@ -293,7 +323,7 @@ module tb_cpu_fault_adv (
 				end
 
 				// Normal DSACK completion when not injecting BERR on this cycle
-				if (is_valid_cs && !cpu_ds_n && !mem_ack && !inj_berr_active) begin
+				if (is_valid_cs && !cpu_ds_n && !mem_ack && !inj_berr_active && if_wait_ok) begin
 					mem_ack <= 1'b1;
 					if (cpu_rw) begin
 						if (is_ram) mem_rdata <= ram[cpu_a[17:2]];
@@ -303,6 +333,10 @@ module tb_cpu_fault_adv (
 						else if (is_inj_ocnt)  mem_rdata <= inj_obs_cnt;
 						else if (is_inj_faddr) mem_rdata <= inj_last_addr;
 						else if (is_inj_finfo) mem_rdata <= inj_last_info;
+						else if (is_slow_addr) mem_rdata <= slow_if_addr;
+						else if (is_slow_mask) mem_rdata <= slow_if_mask;
+						else if (is_slow_wait) mem_rdata <= slow_if_wait;
+						else if (is_berr_wait) mem_rdata <= berr_delay_wait;
 						else mem_rdata <= 32'd0;
 					end else begin
 						if (is_done) begin
@@ -315,6 +349,14 @@ module tb_cpu_fault_adv (
 							inj_mode <= cpu_do;
 						end else if (is_inj_ocnt) begin
 							inj_obs_cnt <= cpu_do;
+						end else if (is_slow_addr) begin
+							slow_if_addr <= cpu_do;
+						end else if (is_slow_mask) begin
+							slow_if_mask <= cpu_do;
+						end else if (is_slow_wait) begin
+							slow_if_wait <= cpu_do;
+						end else if (is_berr_wait) begin
+							berr_delay_wait <= cpu_do;
 						end else if (is_ram) begin
 							if (be32[3]) ram[cpu_a[17:2]][31:24] <= cpu_do[31:24];
 							if (be32[2]) ram[cpu_a[17:2]][23:16] <= cpu_do[23:16];
@@ -331,7 +373,7 @@ module tb_cpu_fault_adv (
 	assign cpu_di       = mem_rdata;
 	assign cpu_dsack0_n = !dsack_fire;
 	assign cpu_dsack1_n = !dsack_fire;
-	assign cpu_berr_n   = !(!cpu_as_n && (is_bad_cpu || is_unmapped || inj_berr_active));
+	assign cpu_berr_n   = !(!cpu_as_n && (is_bad_cpu || ((is_unmapped || inj_berr_active) && berr_delay_ok)));
 	assign cpu_avec_n   = !(is_iack && !cpu_as_n);
 
 endmodule
