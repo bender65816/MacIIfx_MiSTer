@@ -117,9 +117,8 @@ module mc68030_top
 	logic  [4:0] bf_w_q;
 
 	// Divide overflow & /0 silicon flag context latched at EU_DIV_START
-	logic        div_word_q, div_sgn_q, div_64_q;
+	logic        div_sgn_q, div_64_q;
 	logic        div_dq_msb_q, div_dq_zero_q, div_dr_msb_q, div_dr_zero_q, div_dr_gt_src_q;
-	logic        div_neg_q_w_q;
 
 	// PMMU table-walk transparent datapath shadow
 	logic        walk_save_dmem_q, walk_save_rmw_q, walk_save_df_rerun_q, walk_save_cross_p2_q;
@@ -206,7 +205,6 @@ module mc68030_top
 		chk_trap_q        = 1'b0;
 		bf_off_q          = 32'd0;
 		bf_w_q            = 5'd0;
-		div_word_q        = 1'b0;
 		div_sgn_q         = 1'b0;
 		div_64_q          = 1'b0;
 		div_dq_msb_q      = 1'b0;
@@ -214,7 +212,6 @@ module mc68030_top
 		div_dr_msb_q      = 1'b0;
 		div_dr_zero_q     = 1'b0;
 		div_dr_gt_src_q   = 1'b0;
-		div_neg_q_w_q     = 1'b0;
 		walk_save_dmem_q  = 1'b0;
 		walk_save_rmw_q   = 1'b0;
 		walk_save_df_rerun_q = 1'b0;
@@ -1209,37 +1206,22 @@ module mc68030_top
 	                    (uword.d_dst == SEL_TMP3)) ? SZ_LONG : eff_size;
 
 	// -----------------------------------------------------------------------
-	// MC68030 Silicon Divide-Overflow & Divide-by-Zero CCR Calculation
+	// MC68030 Silicon Divide-Overflow CCR Calculation (32-bit divider datapath)
 	// -----------------------------------------------------------------------
 	logic [4:0] silicon_div_ccr;
 	always_comb begin
-		logic [7:0] aquot8;
-		aquot8          = 8'd0;
 		silicon_div_ccr = eu_ccr_out;
 		if (eu_div_ovf) begin
-			if (div_word_q) begin
-				if (!div_sgn_q) begin
-					// DIVU.W overflow: V=1, Z and C unchanged, N |= dvd[31]
-					silicon_div_ccr = {sr_q[4], sr_q[3] | div_dq_msb_q, sr_q[2], 1'b1, sr_q[0]};
-				end else begin
-					// DIVS.W overflow: N, Z from low byte of |quot| when |quot| < 65536
-					aquot8 = div_neg_q_w_q ? (8'd0 - eu_div_quot8) : eu_div_quot8;
-					silicon_div_ccr = {sr_q[4], !eu_div_u16_ovf && aquot8[7],
-					                   !eu_div_u16_ovf && (aquot8 == 8'd0), 1'b1, 1'b0};
-				end
+			if (!div_sgn_q) begin
+				silicon_div_ccr = {sr_q[4], div_dq_msb_q, div_dq_zero_q, 1'b1, 1'b0};
+			end else if (div_64_q && div_dr_zero_q) begin
+				silicon_div_ccr = {sr_q[4], 1'b0, 1'b1, 1'b1, 1'b0};
+			end else if (div_64_q && div_dr_msb_q && div_dr_gt_src_q) begin
+				silicon_div_ccr = {sr_q[4], 1'b0, 1'b0, 1'b1, 1'b0};
+			end else if (div_dq_zero_q) begin
+				silicon_div_ccr = {sr_q[4], 1'b0, 1'b1, 1'b1, 1'b0};
 			end else begin
-				// DIVU.L / DIVS.L overflow
-				if (!div_sgn_q) begin
-					silicon_div_ccr = {sr_q[4], div_dq_msb_q, div_dq_zero_q, 1'b1, 1'b0};
-				end else if (div_64_q && div_dr_zero_q) begin
-					silicon_div_ccr = {sr_q[4], 1'b0, 1'b1, 1'b1, 1'b0};
-				end else if (div_64_q && div_dr_msb_q && div_dr_gt_src_q) begin
-					silicon_div_ccr = {sr_q[4], 1'b0, 1'b0, 1'b1, 1'b0};
-				end else if (div_dq_zero_q) begin
-					silicon_div_ccr = {sr_q[4], 1'b0, 1'b1, 1'b1, 1'b0};
-				end else begin
-					silicon_div_ccr = {sr_q[4], div_dq_msb_q ^ (div_64_q & div_dr_msb_q), 1'b0, 1'b1, 1'b0};
-				end
+				silicon_div_ccr = {sr_q[4], div_dq_msb_q ^ (div_64_q & div_dr_msb_q), 1'b0, 1'b1, 1'b0};
 			end
 		end
 	end
@@ -1788,7 +1770,6 @@ module mc68030_top
 
 			// Latched divide operand context at EU_DIV_START
 			if (!stall_seq && !any_walk_enter && (uword.eu_op == EU_DIV_START)) begin
-				div_word_q      <= (eff_size == SZ_WORD);
 				div_sgn_q       <= (eff_size == SZ_WORD) ? uword.imm16[11] : ctrl_ext_q[11];
 				div_64_q        <= (eff_size != SZ_WORD) && ctrl_ext_q[10];
 				div_dq_msb_q    <= a_bus[31];
@@ -1796,7 +1777,6 @@ module mc68030_top
 				div_dr_msb_q    <= mdr_hi_q[31];
 				div_dr_zero_q   <= (mdr_hi_q == 32'd0);
 				div_dr_gt_src_q <= b_bus[31] && ($signed(mdr_hi_q) > $signed(b_bus));
-				div_neg_q_w_q   <= a_bus[31] ^ b_bus[15];
 			end
 
 			// Automatic PMMU table-walk shadow save/restore of MAR
@@ -2325,7 +2305,7 @@ module mc68030_top
 `endif
 
 	wire _unused_ok = &{1'b0, upc_cur, dec_entry, eu_res_hi, cir_resp_q[13],
-		eu_movem_idx_unused, eu_movem_nz_unused,
+		eu_movem_idx_unused, eu_movem_nz_unused, eu_div_quot8, eu_div_u16_ovf,
 		a_is_areg, d_is_a7, pmmu_tc_enable,
 		fault_ssw_out[15:9], wpb_save_state, uword.priv_req};
 

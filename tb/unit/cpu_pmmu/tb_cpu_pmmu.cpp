@@ -911,12 +911,13 @@ static void test_table_walks_and_ptest(PmmuHarness &h) {
 	CHECK(w_berr.fault, "BERR walk must fault");
 	CHECK(h.lookup(la_berr, 5, true, false).berr, "BERR ATC entry must raise lu_fault_berr");
 
-	// Case 6: PTEST 0 and PTEST 7 with overlapping TT0 -> T bit set!
+	// Case 6: PTEST #0 sets T on TT0 hit; PTEST #1..7 walks memory tables ignoring TT0 (T=0)
 	h.reg_wr(REG_TT0, make_tt(0x01, 0x00, true, true, true, true, 5, 0)); // 0x01xx_xxxx FC=5
 	CHECK(h.ptest0(la_sv, 5, true) == MMUSR_T, "PTEST0 TT hit must return 0x0040");
 	auto pt_tt = h.run_walk(la_sv, 5, true, false, true, 7, false);
-	CHECK(!pt_tt.fault && pt_tt.mmusr == (MMUSR_W | MMUSR_M | MMUSR_T | 2u),
-	      "PTEST7 TT overlap MMUSR=%04x exp=%04x", pt_tt.mmusr, MMUSR_W | MMUSR_M | MMUSR_T | 2u);
+	CHECK(!pt_tt.fault && pt_tt.mmusr == (MMUSR_W | MMUSR_M | 2u),
+	      "PTEST7 TT overlap must walk tables with T=0: MMUSR=%04x exp=%04x",
+	      pt_tt.mmusr, MMUSR_W | MMUSR_M | 2u);
 }
 
 int main(int argc, char **argv) {

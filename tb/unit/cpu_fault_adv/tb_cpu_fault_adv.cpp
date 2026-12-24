@@ -1485,6 +1485,87 @@ bool run_part6_cross_page_unaligned(FaultHarness &h) {
 	return true;
 }
 
+bool run_part7_silicon_accuracy(FaultHarness &h) {
+	h.clear_ram();
+
+	// Set up 1-level CRP ($7FFF_0002, base $0001_8000), TC ($00C0_8840, E=0), TT0 match-all ($00FF_8777)
+	h.wr32(MMU_SCRATCH + 0x00u, 0x00C08840u); // TC (E=0, 4K geometry)
+	h.wr32(MMU_SCRATCH + 0x04u, 0x00FF8777u); // TT0 enabled, match-all
+	h.wr32(MMU_SCRATCH + 0x08u, 0x7FFF0002u); // CRP limit $7FFF, DT=2
+	h.wr32(MMU_SCRATCH + 0x0Cu, 0x00018000u); // CRP base $0001_8000
+	h.wr32(MMU_SCRATCH + 0x10u, 0xFFFF0000u); // MMUSR all-ones write probe
+	h.wr32(0x00018000u, 0x00000001u);         // ROOT[0] early-termination identity page
+
+	Asm68k cb(CODE_BASE);
+	cb.move_w_imm_sr(0x2700u);
+	cb.moveq(5, 5);
+	cb.w16(0x4E7Bu); cb.w16(0x5000u); // MOVEC D5, SFC
+	cb.w16(0x4E7Bu); cb.w16(0x5001u); // MOVEC D5, DFC
+
+	// 1) MMUSR writable-bit mask ($EE47 on real MC68030 silicon)
+	cb.pmove_absl_to_reg(MMU_SCRATCH + 0x10u, 0x6000u);
+	cb.pmove_mmusr_to_absl(MMU_SCRATCH + 0x20u);
+
+	// 2) PTEST #0 vs PTEST #7 with match-all TT0 enabled:
+	//    PTEST #0 returns MMUSR = $0040 (T=1); PTEST #7 walks table ignoring TT0 -> MMUSR = $0001 (T=0, N=1)
+	cb.pmove_absl_to_reg(MMU_SCRATCH + 0x00u, 0x4000u); // TC
+	cb.pmove_absl_to_reg(MMU_SCRATCH + 0x04u, 0x0800u); // TT0
+	cb.pmove_absl_to_reg(MMU_SCRATCH + 0x08u, 0x4C00u); // CRP
+	cb.pflusha();
+	cb.movea_l_imm(0, 0x00001800u);
+	cb.w16(0xF010u); cb.w16(0x8215u);                   // PTESTR #5,(A0),#0
+	cb.pmove_mmusr_to_absl(MMU_SCRATCH + 0x24u);
+	cb.w16(0xF010u); cb.w16(0x9E15u);                   // PTESTR #5,(A0),#7
+	cb.pmove_mmusr_to_absl(MMU_SCRATCH + 0x28u);
+
+	// 3) DIVU.W $FFFFFFFF / $0002 overflow starting from CCR=$04 (Z=1) -> CCR=$0A (N=1, Z=0, V=1, C=0)
+	cb.move_l_imm_dn(0, 0xFFFFFFFFu);
+	cb.move_l_imm_dn(1, 0x00000002u);
+	cb.w16(0x44FCu); cb.w16(0x0004u);                   // MOVE #4, CCR
+	cb.w16(0x80C1u);                                    // DIVU.W D1, D0
+	cb.w16(0x42F9u); cb.w32(MMU_SCRATCH + 0x2Cu);       // MOVE CCR, (abs).L
+
+	// 4) DIVS.W $0000FFFF / $FFFF (+65535 / -1) overflow -> CCR=$02 (N=0, Z=0, V=1, C=0)
+	cb.move_l_imm_dn(0, 0x0000FFFFu);
+	cb.move_l_imm_dn(1, 0x0000FFFFu);
+	cb.w16(0x44FCu); cb.w16(0x0004u);                   // MOVE #4, CCR
+	cb.w16(0x81C1u);                                    // DIVS.W D1, D0
+	cb.w16(0x42F9u); cb.w32(MMU_SCRATCH + 0x30u);       // MOVE CCR, (abs).L
+
+	// 5) MOVEM.L D4-D6/A0-A2,-(A1) stores initial A1 - 4 on MC68030
+	cb.movea_l_imm(0, 0x00001800u);
+	cb.movea_l_imm(1, 0x00001820u);
+	cb.movea_l_imm(2, 0x00001810u);
+	cb.w16(0x48E1u); cb.w16(0x0EE0u);                   // MOVEM.L D4-D6/A0-A2,-(A1)
+
+	cb.finish_ok();
+	h.load_code(cb);
+	h.reset_cpu(CODE_BASE);
+	if (!h.run_until_done()) {
+		std::fprintf(stderr, "FAIL: Part 7 silicon accuracy execution failed\n");
+		return false;
+	}
+
+	uint16_t mmusr_mask = static_cast<uint16_t>(h.rd32(MMU_SCRATCH + 0x20u) >> 16);
+	uint16_t mmusr_pt0  = static_cast<uint16_t>(h.rd32(MMU_SCRATCH + 0x24u) >> 16);
+	uint16_t mmusr_pt7  = static_cast<uint16_t>(h.rd32(MMU_SCRATCH + 0x28u) >> 16);
+	uint16_t ccr_divu   = static_cast<uint16_t>((h.rd32(MMU_SCRATCH + 0x2Cu) >> 16) & 0xFFu);
+	uint16_t ccr_divs   = static_cast<uint16_t>((h.rd32(MMU_SCRATCH + 0x30u) >> 16) & 0xFFu);
+	uint32_t movem_a1   = h.rd32(0x00001818u);
+
+	if (mmusr_mask != 0xEE47u || mmusr_pt0 != 0x0040u || mmusr_pt7 != 0x0001u ||
+	    ccr_divu != 0x000Au || ccr_divs != 0x0002u || movem_a1 != 0x0000181Cu) {
+		std::fprintf(stderr,
+			"FAIL: Part 7 mismatch: mmusr_mask=0x%04X(exp EE47) pt0=0x%04X(exp 0040) "
+			"pt7=0x%04X(exp 0001) divu_ccr=0x%02X(exp 0A) divs_ccr=0x%02X(exp 02) movem_a1=0x%08X(exp 0000181C)\n",
+			mmusr_mask, mmusr_pt0, mmusr_pt7, ccr_divu, ccr_divs, movem_a1);
+		return false;
+	}
+
+	std::printf("PASS [part7-silicon]: MMUSR $EE47, PTEST #0 ($0040) vs #7 ($0001) TT0, DIVU.W/DIVS.W ovf CCR, MOVEM -(An) verified\n");
+	return true;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1497,6 +1578,7 @@ int main(int argc, char **argv) {
 	if (!run_part4_nested_rte_df00_fault(h)) return 1;
 	if (!run_part5_slow_ssw(h)) return 1;
 	if (!run_part6_cross_page_unaligned(h)) return 1;
+	if (!run_part7_silicon_accuracy(h)) return 1;
 
 	std::printf("\nPASS [cpu_fault_adv]: All Format $A/$B /BERR & PMMU RTE torture tests passed\n");
 	return 0;

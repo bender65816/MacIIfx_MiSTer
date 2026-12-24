@@ -63,22 +63,22 @@ Place the firmware in `/media/fat/games/MacIIfx/boot.rom`:
 
 ## Cyclone V (`5CSEBA6U23I7`) Resource Utilization & 4-Corner STA
 
-I synthesized and fitted the design with Quartus Prime 17.0.2 Lite Edition (`SEED = 15`, `PLACEMENT_EFFORT_MULTIPLIER = 2.5`, `TIMEQUEST_MULTICORNER_ANALYSIS = ON`):
+I synthesized and fitted the design with Quartus Prime 17.0.2 Lite Edition (`SEED = 2`, `PLACEMENT_EFFORT_MULTIPLIER = 2.5`, `TIMEQUEST_MULTICORNER_ANALYSIS = ON`):
 
 ### Device Utilization (`MacIIfx.fit.summary` / `MacIIfx.fit.rpt`)
 
 | Resource | Used | Available | Utilization |
 |---|---:|---:|---:|
-| **Logic Utilization (ALMs)** | **25,991** | **41,910** | **62.02%** |
-| **Total Registers** | **25,557** | — | — |
+| **Logic Utilization (ALMs)** | **26,014** | **41,910** | **62.07%** |
+| **Total Registers** | **25,502** | — | — |
 | **M10K RAM Blocks** | **311** | **553** | **56.24%** |
 | **Total Block Memory Bits** | **2,460,468** | **5,662,720** | **43.45%** |
 | **DSP Blocks** | **24** | **112** | **21.43%** |
 | **PLLs** | **3** | **6** | **50.00%** |
 
 Clean-sheet processor breakdown (`MacIIfx.fit.rpt`):
-- **`mc68030_top`** (`rtl/cpu/mc68030/`): **6,728.2 ALMs**, **27 M10Ks** (`225,280` bits), **0 DSPs**.
-- **`mc68882_top`** (`rtl/fpu/mc68882/`): **3,137.0 ALMs**, **81 M10Ks** (`717,400` bits), **0 DSPs**.
+- **`mc68030_top`** (`rtl/cpu/mc68030/`): **6,722.2 ALMs**, **27 M10Ks** (`225,280` bits), **0 DSPs**.
+- **`mc68882_top`** (`rtl/fpu/mc68882/`): **3,143.0 ALMs**, **81 M10Ks** (`717,400` bits), **0 DSPs**.
 
 ### 4-Corner TimeQuest Timing Closure (`MacIIfx.sta.summary` Multicorner Summary)
 
@@ -86,14 +86,14 @@ Closed across all 4 Slow/Fast voltage-temperature corners (`Slow 1100mV 100C`, `
 
 | Clock Domain | Frequency | Worst Setup Slack | Worst Hold Slack | Setup TNS | Hold TNS |
 |---|---:|---:|---:|---:|---:|
-| **`clk_40`** (`emu\|pll[0]`, CPU/FPU/FMC/NuBus/IO) | `40.000 MHz` | **`+0.572 ns`** | **`+0.121 ns`** | `0.000 ns` | `0.000 ns` |
-| **`clk_80`** (`emu\|pll[1]`, SDRAM/L2/DDR3 Arb/RPU) | `80.000 MHz` | **`+0.275 ns`** | **`+0.163 ns`** | `0.000 ns` | `0.000 ns` |
-| **`clk_vid_100`** (`emu\|pll[3]`, Video Pixel Mux) | `100.000 MHz` | **`+1.211 ns`** | **`+0.076 ns`** | `0.000 ns` | `0.000 ns` |
-| **`pll_hdmi`** (`1080p60` `ascal` HDMI Scaler) | `148.500 MHz` | **`+0.197 ns`** | **`+0.085 ns`** | `0.000 ns` | `0.000 ns` |
-| **`h2f_user0_clk`** (`sysmem` HPS Interface) | `100.000 MHz` | **`+3.257 ns`** | **`+0.159 ns`** | `0.000 ns` | `0.000 ns` |
-| **`pll_audio`** (`24.576 MHz` Audio Out) | `24.576 MHz` | **`+14.341 ns`** | **`+0.123 ns`** | `0.000 ns` | `0.000 ns` |
-| **`FPGA_CLK1_50` / `FPGA_CLK2_50`** | `50.000 MHz` | **`+7.289 ns`** | **`+0.165 ns`** | `0.000 ns` | `0.000 ns` |
-| **Design-Wide Worst-Case / Total TNS** | — | **`+0.197 ns`** | **`+0.076 ns`** | **`0.000 ns`** | **`0.000 ns`** |
+| **`clk_40`** (`emu\|pll[0]`, CPU/FPU/FMC/NuBus/IO) | `40.000 MHz` | **`+0.557 ns`** | **`+0.122 ns`** | `0.000 ns` | `0.000 ns` |
+| **`clk_80`** (`emu\|pll[1]`, SDRAM/L2/DDR3 Arb/RPU) | `80.000 MHz` | **`+0.746 ns`** | **`+0.164 ns`** | `0.000 ns` | `0.000 ns` |
+| **`clk_vid_100`** (`emu\|pll[3]`, Video Pixel Mux) | `100.000 MHz` | **`+0.498 ns`** | **`+0.108 ns`** | `0.000 ns` | `0.000 ns` |
+| **`pll_hdmi`** (`1080p60` `ascal` HDMI Scaler) | `148.500 MHz` | **`+0.043 ns`** | **`+0.091 ns`** | `0.000 ns` | `0.000 ns` |
+| **`h2f_user0_clk`** (`sysmem` HPS Interface) | `100.000 MHz` | **`+3.034 ns`** | **`+0.153 ns`** | `0.000 ns` | `0.000 ns` |
+| **`pll_audio`** (`24.576 MHz` Audio Out) | `24.576 MHz` | **`+14.599 ns`** | **`+0.121 ns`** | `0.000 ns` | `0.000 ns` |
+| **`FPGA_CLK1_50` / `FPGA_CLK2_50`** | `50.000 MHz` | **`+7.524 ns`** | **`+0.133 ns`** | `0.000 ns` | `0.000 ns` |
+| **Design-Wide Worst-Case / Total TNS** | — | **`+0.043 ns`** | **`+0.091 ns`** | **`0.000 ns`** | **`0.000 ns`** |
 
 ---
 

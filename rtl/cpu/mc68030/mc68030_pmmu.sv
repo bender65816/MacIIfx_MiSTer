@@ -298,7 +298,7 @@ module mc68030_pmmu
 				mlab_m    = mlab_data[0];
 			end
 
-			// Single shared TT0/TT1 comparator pair (lookup, PTEST0, PTEST_FIN)
+			// Single shared TT0/TT1 comparator pair (lookup and PTEST #0; PTEST #1..7 walks tables ignoring TT)
 			logic [7:0] tt_la_hi;
 			logic [2:0] tt_fc;
 			logic       tt_rw, tt_rmw, tt_in_ptest;
@@ -315,12 +315,6 @@ module mc68030_pmmu
 					tt_la_hi    = pmmu_din_lo[31:24];
 					tt_fc       = pmmu_fc_arg;
 					tt_rw       = pmmu_ptest_rw;
-					tt_rmw      = 1'b0;
-				end else if (pmmu_op == PMMU_PTEST_FIN) begin
-					tt_in_ptest = 1'b1;
-					tt_la_hi    = walk_la_hi_q[23:16];
-					tt_fc       = walk_fc_q;
-					tt_rw       = !walk_write_q;
 					tt_rmw      = 1'b0;
 				end
 
@@ -488,7 +482,7 @@ module mc68030_pmmu
 			wire [31:0] step_um_word      = desc_ctrl | 32'h0000_0008 |
 			                                ((d_dt == 2'b01 && step_page_set_m) ? 32'h0000_0010 : 32'd0);
 
-			// PTEST0 and PTEST_FIN MMUSR builders (using shared tt_any_hit)
+			// PTEST0 and PTEST_FIN MMUSR builders (MC68030UM Section 9.7: only PTEST #0 sets T)
 			wire [15:0] pt0_mmusr =
 				tt_any_hit ? 16'h0040 :
 				!cam_hit   ? 16'h0400 :
@@ -496,7 +490,7 @@ module mc68030_pmmu
 
 			wire [15:0] ptf_mmusr =
 				{walk_b_q, walk_l_q, walk_s_q, 1'b0, walk_wp_q, walk_i_q, walk_m_q,
-				 2'b00, tt_any_hit, 3'b000, walk_n_q};
+				 6'b000000, walk_n_q};
 
 			// Architectural register read mux
 			logic [31:0] reg_rd_lo, reg_rd_hi;
