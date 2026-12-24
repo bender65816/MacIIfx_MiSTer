@@ -38,9 +38,9 @@ I built this core from original Apple hardware documentation, schematics, ASIC b
 
 ---
 
-## ROM & Disk Setup
+## Installation, ROM & Disk Setup
 
-Place the firmware in `/media/fat/games/MacIIfx/boot.rom`:
+Copy `MacIIfx_YYYYMMDD.rbf` from `releases/` into `/media/fat/_Computer/`, and place the firmware in `/media/fat/games/MacIIfx/boot.rom`:
 
 1. **Combined `boot.rom` (Recommended)**: Concatenate the unmodified **512 KB Macintosh IIfx System ROM** (`524,288` bytes, ROM Version `$067C`, checksum `$4147DD77`) followed immediately by the **Macintosh Display Card 8•24 Declaration ROM** (`341-0868`, `16,384` or `32,768` bytes, yielding a `540,672` or `557,056`-byte `boot.rom`):
    ```sh

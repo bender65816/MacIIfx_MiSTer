@@ -12,7 +12,7 @@ tb/**/sim_*
 !tb/**/*.v
 !tb/**/*.cpp
 !tb/**/*.h
-*.rbf
+/*.rbf
 *.sof
 *.pof
 *.rpt
