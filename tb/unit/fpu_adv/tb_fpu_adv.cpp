@@ -103,6 +103,11 @@ public:
 		return dut->ram_rd_data;
 	}
 
+	uint8_t ram_read8(uint32_t addr) {
+		uint32_t w = ram_read32(addr & ~3u);
+		return static_cast<uint8_t>((w >> (24 - 8 * (addr & 3u))) & 0xFFu);
+	}
+
 	Ext80 ram_read_ext96(uint32_t addr) {
 		uint32_t w0 = ram_read32(addr);
 		uint32_t w1 = ram_read32(addr + 4);
@@ -144,6 +149,7 @@ public:
 		};
 		install_vec(11); // F-Line / Coprocessor Protocol
 		install_vec(14); // Format Error (FRESTORE)
+		install_vec(48); // FP Branch or Set on Unordered Condition (BSUN)
 		install_vec(50); // FP Divide-by-Zero
 	}
 
@@ -456,6 +462,202 @@ int main(int argc, char **argv) {
 		tb.check(preempt == 0 ? "FREM_8D_unpreempt"
 		       : (preempt == 1 ? "FREM_8D_preempt_fsave_frestore" : "FREM_8D_mid_fmod_fsave_frestore"),
 		         match);
+	}
+
+	// 7. Exhaustive IEEE conditional predicates ($00..$1F) across <, ==, >, NaN + BSUN ($0B/$1B/$0C/$1C)
+	{
+		auto expected_cond = [](uint8_t c, int state) -> bool {
+			bool n   = (state == 0);
+			bool z   = (state == 1);
+			bool gt  = (state == 2);
+			bool nan = (state == 3);
+			switch (c & 0x0F) {
+				case 0x0: return false;
+				case 0x1: return z;
+				case 0x2: return gt;
+				case 0x3: return z || gt;
+				case 0x4: return n;
+				case 0x5: return z || n;
+				case 0x6: return gt || n;
+				case 0x7: return !nan;
+				case 0x8: return nan;
+				case 0x9: return nan || z;
+				case 0xA: return nan || gt;
+				case 0xB: return nan || z || gt; // UGE ($0B) / NLT ($1B)
+				case 0xC: return nan || n;       // ULT ($0C) / NGE ($1C)
+				case 0xD: return nan || z || n;
+				case 0xE: return !z;
+				case 0xF: return true;
+			}
+			return false;
+		};
+
+		const char *state_names[4] = {"LT", "EQ", "GT", "NAN"};
+		for (int s = 0; s < 4; s++) {
+			std::vector<uint16_t> p;
+			emit_fmove_imm_to_ctrl(p, 4 /* FPCR */, 0x00000000u);
+			if (s == 0) {
+				emit_moveq(p, 0, -1);
+				// FMOVE.L D0, FP0: 0xF200, 0x4000
+				p.push_back(0xF200); p.push_back(0x4000);
+			} else if (s == 1) {
+				emit_fmovecr(p, 0x0F, 0); // 0.0
+			} else if (s == 2) {
+				emit_fmovecr(p, 0x32, 0); // 1.0
+			} else {
+				// FMOVE.S #$7FC00000, FP0 (QNaN)
+				p.push_back(0xF23C); p.push_back(0x4400);
+				p.push_back(0x7FC0); p.push_back(0x0000);
+			}
+
+			emit_lea_abs(p, 0, DATA_BASE);
+			emit_lea_abs(p, 1, DATA_BASE + 0x20);
+			for (uint8_t c = 0; c < 32; c++) {
+				// FScc D0 ; MOVE.B D0, (A0)+
+				p.push_back(0xF240); p.push_back(c);
+				p.push_back(0x10C0);
+				// FBcc.W +6 -> MOVEQ #0,D1 ; BRA.S +2 ; MOVEQ #1,D1 ; MOVE.B D1, (A1)+
+				p.push_back(static_cast<uint16_t>(0xF280 | c)); p.push_back(0x0006);
+				p.push_back(0x7200);
+				p.push_back(0x6002);
+				p.push_back(0x7201);
+				p.push_back(0x12C1);
+			}
+
+			bool ok = tb.run_program(p, 100000);
+			bool all_fscc = ok && (tb.ram_read32(MAILBOX_EXC) == 0);
+			bool all_fbcc = all_fscc;
+			for (uint8_t c = 0; c < 32; c++) {
+				bool exp = expected_cond(c, s);
+				uint8_t fs_got = tb.ram_read8(DATA_BASE + c);
+				uint8_t fb_got = tb.ram_read8(DATA_BASE + 0x20 + c);
+				if (fs_got != (exp ? 0xFFu : 0x00u)) {
+					std::printf("FScc mismatch state=%s cond=$%02X got=0x%02X exp=0x%02X\n",
+					            state_names[s], c, fs_got, exp ? 0xFFu : 0x00u);
+					all_fscc = false;
+				}
+				if (fb_got != (exp ? 0x01u : 0x00u)) {
+					std::printf("FBcc mismatch state=%s cond=$%02X got=0x%02X exp=0x%02X\n",
+					            state_names[s], c, fb_got, exp ? 0x01u : 0x00u);
+					all_fbcc = false;
+				}
+			}
+			tb.check(s == 0 ? "COND_all32_FScc_LT" : (s == 1 ? "COND_all32_FScc_EQ" : (s == 2 ? "COND_all32_FScc_GT" : "COND_all32_FScc_NAN")), all_fscc);
+			tb.check(s == 0 ? "COND_all32_FBcc_LT" : (s == 1 ? "COND_all32_FBcc_EQ" : (s == 2 ? "COND_all32_FBcc_GT" : "COND_all32_FBcc_NAN")), all_fbcc);
+		}
+
+		// Verify FPCR.BSUN=1: $0B (UGE) & $0C (ULT) do NOT trap on NaN; $1B (NLT) & $1C (NGE) trap to Vector 48
+		{
+			std::vector<uint16_t> p;
+			emit_fmove_imm_to_ctrl(p, 4 /* FPCR */, 0x00008000u); // Enable BSUN
+			p.push_back(0xF23C); p.push_back(0x4400); p.push_back(0x7FC0); p.push_back(0x0000); // QNaN
+			emit_lea_abs(p, 0, DATA_BASE);
+			p.push_back(0xF240); p.push_back(0x0B); p.push_back(0x10C0); // FSUGE -> $FF, no trap
+			p.push_back(0xF240); p.push_back(0x0C); p.push_back(0x10C0); // FSULT -> $FF, no trap
+			bool ok = tb.run_program(p);
+			tb.check("COND_BSUN_nonaware_0B_0C_no_trap",
+			         ok && tb.ram_read32(MAILBOX_EXC) == 0 &&
+			         tb.ram_read8(DATA_BASE) == 0xFFu && tb.ram_read8(DATA_BASE + 1) == 0xFFu);
+		}
+		for (uint8_t c : {uint8_t(0x1B), uint8_t(0x1C)}) {
+			std::vector<uint16_t> p;
+			emit_fmove_imm_to_ctrl(p, 4 /* FPCR */, 0x00008000u);
+			p.push_back(0xF23C); p.push_back(0x4400); p.push_back(0x7FC0); p.push_back(0x0000);
+			p.push_back(static_cast<uint16_t>(0xF280 | c)); p.push_back(0x0004);
+			bool ok = tb.run_program(p);
+			tb.check(c == 0x1B ? "COND_BSUN_1B_NLT_vec48" : "COND_BSUN_1C_NGE_vec48",
+			         ok && tb.ram_read32(MAILBOX_EXC) == 48);
+		}
+	}
+
+	// 8. CPU+FPU coprocessor memory-indirect full-format EA round-trip (FMOVE.D)
+	{
+		// Exact 64-bit IEEE-754 double (-123.456789012345)
+		const uint32_t dbl_hi = 0xC05EDD3Cu;
+		const uint32_t dbl_lo = 0x07FB4C99u;
+
+		std::vector<uint16_t> p;
+		auto emit_movel_imm_absl = [&](uint32_t val, uint32_t addr) {
+			// MOVE.L #val, (addr).L : 0x23FC
+			p.push_back(0x23FC);
+			p.push_back(static_cast<uint16_t>(val >> 16));
+			p.push_back(static_cast<uint16_t>(val & 0xFFFF));
+			p.push_back(static_cast<uint16_t>(addr >> 16));
+			p.push_back(static_cast<uint16_t>(addr & 0xFFFF));
+		};
+
+		// Source double at DATA_BASE + 0x000
+		emit_movel_imm_absl(dbl_hi, DATA_BASE + 0x000);
+		emit_movel_imm_absl(dbl_lo, DATA_BASE + 0x004);
+
+		// Pointer table relative to A6 = DATA_BASE + 0x100:
+		//   [A6 + 0x10]      -> DATA_BASE + 0x200 (pure memory-indirect)
+		//   [A6 + 0x20 + 12] -> DATA_BASE + 0x240 (pre-indexed: D1=3, D1.L*4=12, +od=8 -> 0x248)
+		//   [A6 + 0x30]      -> DATA_BASE + 0x280 (post-indexed: D2=4, D2.W*2=8, +od=4 -> 0x28C)
+		emit_movel_imm_absl(DATA_BASE + 0x200, DATA_BASE + 0x110);
+		emit_movel_imm_absl(DATA_BASE + 0x240, DATA_BASE + 0x12C);
+		emit_movel_imm_absl(DATA_BASE + 0x280, DATA_BASE + 0x130);
+
+		emit_lea_abs(p, 0, DATA_BASE + 0x000);
+		emit_lea_abs(p, 6, DATA_BASE + 0x100);
+		emit_moveq(p, 1, 3); // D1 = 3
+		emit_moveq(p, 2, 4); // D2 = 4
+
+		// Load FP0 from (A0)
+		emit_fmove_mem_to_fp(p, 5 /* FMT_DOUBLE */, 0, 0);
+
+		// 1) Pure memory-indirect: FMOVE.D FP0, ([0x10, A6])  (ext=0x0161, bd=0x0010)
+		p.push_back(0xF236); p.push_back(0x7400); p.push_back(0x0161); p.push_back(0x0010);
+		emit_fmovecr(p, 0x0F, 1); // Clear FP1
+		// FMOVE.D ([0x10, A6]), FP1
+		p.push_back(0xF236); p.push_back(0x5480); p.push_back(0x0161); p.push_back(0x0010);
+		emit_lea_abs(p, 1, DATA_BASE + 0x220);
+		emit_fmove_fp_to_mem(p, 5, 1, 1);
+
+		// 2) Pre-indexed memory-indirect: FMOVE.D FP0, ([0x20, A6, D1.L*4], 0x0008) (ext=0x1D22)
+		p.push_back(0xF236); p.push_back(0x7400); p.push_back(0x1D22); p.push_back(0x0020); p.push_back(0x0008);
+		emit_fmovecr(p, 0x0F, 2); // Clear FP2
+		// FMOVE.D ([0x20, A6, D1.L*4], 0x0008), FP2
+		p.push_back(0xF236); p.push_back(0x5500); p.push_back(0x1D22); p.push_back(0x0020); p.push_back(0x0008);
+		emit_lea_abs(p, 1, DATA_BASE + 0x260);
+		emit_fmove_fp_to_mem(p, 5, 2, 1);
+
+		// 3) Post-indexed memory-indirect: FMOVE.D FP0, ([0x30, A6], D2.W*2, 0x0004) (ext=0x2326)
+		p.push_back(0xF236); p.push_back(0x7400); p.push_back(0x2326); p.push_back(0x0030); p.push_back(0x0004);
+		emit_fmovecr(p, 0x0F, 3); // Clear FP3
+		// FMOVE.D ([0x30, A6], D2.W*2, 0x0004), FP3
+		p.push_back(0xF236); p.push_back(0x5580); p.push_back(0x2326); p.push_back(0x0030); p.push_back(0x0004);
+		emit_lea_abs(p, 1, DATA_BASE + 0x2A0);
+		emit_fmove_fp_to_mem(p, 5, 3, 1);
+
+		// 4) PC-relative memory-indirect: FMOVE.D ([bd16, PC]), FP4 -> pointer at DATA_BASE + 0x110
+		emit_fmovecr(p, 0x0F, 4); // Clear FP4
+		p.push_back(0xF23B); p.push_back(0x5600);
+		uint32_t ext_pc = PROG_BASE + static_cast<uint32_t>(p.size()) * 2u;
+		int16_t pc_bd16 = static_cast<int16_t>(static_cast<int32_t>(DATA_BASE + 0x110) - static_cast<int32_t>(ext_pc));
+		p.push_back(0x0161);
+		p.push_back(static_cast<uint16_t>(pc_bd16));
+		emit_lea_abs(p, 1, DATA_BASE + 0x2C0);
+		emit_fmove_fp_to_mem(p, 5, 4, 1);
+
+		bool ok = tb.run_program(p, 100000);
+		auto chk_dbl = [&](const char *name, uint32_t addr) {
+			uint32_t hi = tb.ram_read32(addr);
+			uint32_t lo = tb.ram_read32(addr + 4);
+			bool match = ok && (tb.ram_read32(MAILBOX_EXC) == 0) && (hi == dbl_hi) && (lo == dbl_lo);
+			if (!match) {
+				std::printf("%s @0x%04X got=%08X_%08X exp=%08X_%08X\n",
+				            name, addr, hi, lo, dbl_hi, dbl_lo);
+			}
+			tb.check(name, match);
+		};
+		chk_dbl("FMOVE_D_mem_ind_store",      DATA_BASE + 0x200);
+		chk_dbl("FMOVE_D_mem_ind_load",       DATA_BASE + 0x220);
+		chk_dbl("FMOVE_D_pre_idx_ind_store",  DATA_BASE + 0x248);
+		chk_dbl("FMOVE_D_pre_idx_ind_load",   DATA_BASE + 0x260);
+		chk_dbl("FMOVE_D_post_idx_ind_store", DATA_BASE + 0x28C);
+		chk_dbl("FMOVE_D_post_idx_ind_load",  DATA_BASE + 0x2A0);
+		chk_dbl("FMOVE_D_pc_mem_ind_load",    DATA_BASE + 0x2C0);
 	}
 
 	std::printf("fpu_adv: %d passed, %d failed\n", tb.pass_cnt, tb.fail_cnt);

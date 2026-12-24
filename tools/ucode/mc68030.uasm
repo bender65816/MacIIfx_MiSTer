@@ -239,10 +239,10 @@ u_ea_full_sub:
     cond=COND_EU_Z, goto=u_ea_full_bd_chk
     a=SEL_NONE, d=SEL_TMP2, eu=EU_PASS_A
 u_ea_full_bd_chk:
-    a=SEL_TMP4, b=SEL_UIMM16_ZX, imm=0x0030, d=SEL_TMP5, eu=EU_AND, cc=CC_KEEP
-    a=SEL_TMP5, b=SEL_UIMM16_ZX, imm=0x0020, eu=EU_CMP, cc=CC_KEEP
+    a=SEL_TMP4, b=SEL_UIMM16_ZX, imm=0x0030, d=SEL_TMP6, eu=EU_AND, cc=CC_KEEP
+    a=SEL_TMP6, b=SEL_UIMM16_ZX, imm=0x0020, eu=EU_CMP, cc=CC_KEEP
     cond=COND_EU_Z, goto=u_ea_full_bd16
-    a=SEL_TMP5, b=SEL_UIMM16_ZX, imm=0x0030, eu=EU_CMP, cc=CC_KEEP
+    a=SEL_TMP6, b=SEL_UIMM16_ZX, imm=0x0030, eu=EU_CMP, cc=CC_KEEP
     cond=COND_EU_Z, goto=u_ea_full_bd32
     cond=COND_ALWAYS, goto=u_ea_full_pre_idx
 u_ea_full_bd16:
@@ -261,16 +261,16 @@ u_ea_full_ind_chk:
     a=SEL_TMP2, au=AU_LOAD_MAR_A
     mem=MEM_RD_DATA, sz=SZ_LONG, wait=1, mdr=1
     a=SEL_MDR, d=SEL_TMP2, eu=EU_PASS_A
-    a=SEL_TMP4, b=SEL_UIMM16_ZX, imm=0x0044, d=SEL_TMP5, eu=EU_AND, cc=CC_KEEP
-    a=SEL_TMP5, b=SEL_UIMM16_ZX, imm=0x0004, eu=EU_CMP, cc=CC_KEEP
+    a=SEL_TMP4, b=SEL_UIMM16_ZX, imm=0x0044, d=SEL_TMP6, eu=EU_AND, cc=CC_KEEP
+    a=SEL_TMP6, b=SEL_UIMM16_ZX, imm=0x0004, eu=EU_CMP, cc=CC_KEEP
     cond=COND_EU_NZ, goto=u_ea_full_od_chk
     a=SEL_TMP2, b=SEL_EXT_RN_15_12, au=AU_ADD_INDEX
     a=SEL_AU_OUT, d=SEL_TMP2, eu=EU_PASS_A
 u_ea_full_od_chk:
-    a=SEL_TMP4, b=SEL_UIMM16_ZX, imm=0x0003, d=SEL_TMP5, eu=EU_AND, cc=CC_KEEP
-    a=SEL_TMP5, b=SEL_UIMM16_ZX, imm=0x0002, eu=EU_CMP, cc=CC_KEEP
+    a=SEL_TMP4, b=SEL_UIMM16_ZX, imm=0x0003, d=SEL_TMP6, eu=EU_AND, cc=CC_KEEP
+    a=SEL_TMP6, b=SEL_UIMM16_ZX, imm=0x0002, eu=EU_CMP, cc=CC_KEEP
     cond=COND_EU_Z, goto=u_ea_full_od16
-    a=SEL_TMP5, b=SEL_UIMM16_ZX, imm=0x0003, eu=EU_CMP, cc=CC_KEEP
+    a=SEL_TMP6, b=SEL_UIMM16_ZX, imm=0x0003, eu=EU_CMP, cc=CC_KEEP
     cond=COND_EU_Z, goto=u_ea_full_od32
     cond=COND_ALWAYS, goto=u_ea_full_done
 u_ea_full_od16:

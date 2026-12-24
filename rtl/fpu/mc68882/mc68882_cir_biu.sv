@@ -119,10 +119,10 @@ module mc68882_cir_biu
 		else                        exc_to_vec = 8'd0;
 	endfunction
 
-	// MC68881UM Table 4-5 32 IEEE conditional predicates (bits [4:0] select test; bit [4] swaps $1B/$1C & enables BSUN)
-	function automatic logic eval_fp_cond(input logic [4:0] cond, input logic n, input logic z, input logic nan);
+	// MC68881UM/AD Table 4-5: 32 IEEE conditional predicates (bits [3:0] select test; bit [4] enables BSUN)
+	function automatic logic eval_fp_cond(input logic [3:0] cond, input logic n, input logic z, input logic nan);
 		begin
-			case (cond[3:0])
+			case (cond)
 				4'h0: eval_fp_cond = 1'b0;              // F / SF
 				4'h1: eval_fp_cond = z;                 // EQ / SEQ
 				4'h2: eval_fp_cond = ~(nan | z | n);    // OGT / GT
@@ -134,8 +134,8 @@ module mc68882_cir_biu
 				4'h8: eval_fp_cond = nan;               // UN / NGLE
 				4'h9: eval_fp_cond = nan | z;           // UEQ / NGL
 				4'hA: eval_fp_cond = nan | ~(n | z);    // UGT / NLE
-				4'hB: eval_fp_cond = cond[4] ? (nan | (n & ~z)) : (nan | z | ~n); // UGE ($0B) / NGE ($1B)
-				4'hC: eval_fp_cond = cond[4] ? (nan | z | ~n)   : (nan | (n & ~z)); // ULT ($0C) / NLT ($1C)
+				4'hB: eval_fp_cond = nan | z | ~n;      // UGE ($0B) / NLT ($1B)
+				4'hC: eval_fp_cond = nan | (n & ~z);    // ULT ($0C) / NGE ($1C)
 				4'hD: eval_fp_cond = nan | z | n;       // ULE / NGT
 				4'hE: eval_fp_cond = ~z;                // NE / SNE
 				4'hF: eval_fp_cond = 1'b1;              // T / ST
@@ -1286,7 +1286,7 @@ module mc68882_cir_biu
 						cond_bsun_trap_q   <= 1'b1;
 						biu_state_q        <= BIU_EXC_HOLD;
 					end else begin
-						cond_res_true_q <= eval_fp_cond(cur_cond_q[4:0], fpsr_q[27], fpsr_q[26], fpsr_q[24]);
+						cond_res_true_q <= eval_fp_cond(cur_cond_q[3:0], fpsr_q[27], fpsr_q[26], fpsr_q[24]);
 						biu_state_q     <= BIU_IDLE;
 					end
 				end
