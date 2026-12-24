@@ -28,7 +28,13 @@ module iifx_via1_rtc (
 	input  wire        nvram_ext_we,
 	input  wire  [7:0] nvram_ext_wdata,
 	output wire  [7:0] nvram_ext_rdata,
+	input  wire        nvram_dirty_clr
+`ifdef VERILATOR
+	                                   = 1'b0
+`endif
+	,
 	output wire        nvram_dirty,
+	output wire        nvram_we_stb,
 
 	// Outputs
 	output wire        snd_mute,         // VIA1 PB7 (vSndEnb: 1 = mute)
@@ -150,6 +156,7 @@ module iifx_via1_rtc (
 	reg  [7:0] xpram_ext_q;
 	reg        rtc_load_tx_q;
 	reg        dirty_r;
+	reg        we_stb_r;
 	reg        cfg_addr32_prev;
 
 	reg  [2:0] rtc_state;
@@ -190,6 +197,7 @@ module iifx_via1_rtc (
 		test_reg       = 8'h00;
 		write_protect  = 1'b1;
 		dirty_r        = 1'b0;
+		we_stb_r       = 1'b0;
 		cfg_addr32_prev = 1'b0;
 		rtc_state      = RTC_CMD;
 		rtc_bit_cnt    = 3'd0;
@@ -247,6 +255,7 @@ module iifx_via1_rtc (
 		rtc_sck_prev  <= rtc_sck;
 		xpram_pend_we <= 1'b0;
 		rtc_load_tx_q <= 1'b0;
+		we_stb_r      <= 1'b0;
 		if (rtc_load_tx_q)
 			rtc_tx_shift <= xpram_rtc_q;
 
@@ -255,6 +264,7 @@ module iifx_via1_rtc (
 			test_reg       <= 8'h00;
 			write_protect  <= 1'b1;
 			dirty_r        <= 1'b0;
+			we_stb_r       <= 1'b0;
 			rtc_state      <= RTC_CMD;
 			rtc_bit_cnt    <= 3'd0;
 			rtc_rx_shift   <= 8'h00;
@@ -271,6 +281,9 @@ module iifx_via1_rtc (
 			xpram_pend_data <= cfg_addr32_en ? 8'h05 : 8'h00;
 			cfg_addr32_prev <= cfg_addr32_en;
 		end else begin
+			if (nvram_dirty_clr)
+				dirty_r <= 1'b0;
+
 			if (sec_tick)
 				seconds <= seconds + 32'd1;
 
@@ -283,6 +296,8 @@ module iifx_via1_rtc (
 				xpram_pend_addr <= 8'h8A;
 				xpram_pend_data <= cfg_addr32_en ? 8'h05 : 8'h00;
 				cfg_addr32_prev <= cfg_addr32_en;
+				dirty_r         <= 1'b1;
+				we_stb_r        <= 1'b1;
 			end
 
 			if (rtc_ce_n) begin
@@ -412,6 +427,7 @@ module iifx_via1_rtc (
 											xpram_pend_addr <= rtc_xpram_addr;
 											xpram_pend_data <= rx_byte;
 											dirty_r         <= 1'b1;
+											we_stb_r        <= 1'b1;
 										end
 									end
 								endcase
@@ -429,6 +445,7 @@ module iifx_via1_rtc (
 
 	assign nvram_ext_rdata = xpram_ext_q;
 	assign nvram_dirty     = dirty_r;
+	assign nvram_we_stb    = we_stb_r;
 
 	wire _unused_ok = &{1'b0, host_timestamp[32], via_pb_out[6:3], via_ddrb[6:3],
 		test_reg[5:0], rtc_rx_shift[7], via_pa_out_nc, via_ddra_nc,

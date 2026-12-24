@@ -54,7 +54,8 @@ localparam CONF_STR = {
 	"O[122:121],Aspect Ratio,Original,Full Screen,[ARC1],[ARC2];",
 	"-;",
 	"F1,ROM,Load 8-24 Video ROM;",
-	"S6,NVR,XPRAM NVRAM;",
+	"SC6,NVRSAV,XPRAM NVRAM;",
+	"R[10],Save XPRAM NVRAM;",
 	"-;",
 	"T[0],Reset;",
 	"R[0],Reset and close OSD;",
@@ -159,6 +160,7 @@ always_comb begin
 end
 
 wire cold_reset_raw = RESET | ~pll_locked;
+wire nvram_load_busy;
 reg  cold_reset;
 reg  reset;
 initial begin
@@ -167,7 +169,7 @@ initial begin
 end
 always @(posedge clk_40) begin
 	cold_reset <= cold_reset_raw;
-	reset      <= cold_reset_raw | status[0] | buttons[1] | (ioctl_download && (ioctl_index[5:0] == 6'd0));
+	reset      <= cold_reset_raw | status[0] | buttons[1] | nvram_load_busy | (ioctl_download && (ioctl_index[5:0] == 6'd0));
 end
 wire power_off_req;
 
@@ -188,6 +190,8 @@ iifx_machine machine (
 	.cfg_monitor_sense (status[7:5]),
 	.cfg_rpu_enable    (status[8]),
 	.cfg_addr32_en     (status[9]),
+	.nvram_save_req    (status[10]),
+	.nvram_load_busy   (nvram_load_busy),
 	.host_timestamp    (host_timestamp),
 
 	.ioctl_download    (ioctl_download),

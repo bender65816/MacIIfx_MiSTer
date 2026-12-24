@@ -111,6 +111,8 @@ module sim_iifx_top
 	wire        SDRAM_CKE;
 	wire        SDRAM_CLK;
 
+	wire        nvram_load_busy_nc;
+
 	iifx_machine u_machine (
 		.clk_80            (clk_80),
 		.clk_40            (clk_40),
@@ -121,6 +123,9 @@ module sim_iifx_top
 		.cfg_ram_size_sel  (cfg_ram_size_sel),
 		.cfg_monitor_sense (cfg_monitor_sense),
 		.cfg_rpu_enable    (cfg_rpu_enable),
+		.cfg_addr32_en     (1'b0),
+		.nvram_save_req    (1'b0),
+		.nvram_load_busy   (nvram_load_busy_nc),
 		.host_timestamp    (host_timestamp),
 		.ioctl_download    (ioctl_download),
 		.ioctl_index       (ioctl_index),
@@ -224,5 +229,7 @@ module sim_iifx_top
 		.dq_oe        (r1_dq_oe),
 		.proto_errors (r1_errs)
 	);
+
+	wire _unused_ok = &{1'b0, nvram_load_busy_nc};
 
 endmodule

@@ -26,7 +26,8 @@ Built from original Apple and Motorola hardware documentation, schematics, ASIC 
 | Monitor (8-24) | 640x480 to 1152x870, Portrait, NTSC, PAL | Apple monitor sense strap on JMFB; cold-reset after changing |
 | RAM Parity (RPU) | Off, On | Optional parity ASIC at 0x50F1E000; cold-reset after changing |
 | 32-Bit Addressing | Off, On | Sets XPRAM 0x8A; enable for System 7.1/7.5.5 with RPU On and >= 16 MB RAM, disable for System 6.0.7 |
-| XPRAM NVRAM | .nvr | Load or save 256-byte persistent parameter RAM |
+| XPRAM NVRAM | .nvr, .sav | Auto-mounts `/media/fat/saves/MacIIfx/MacIIfx.nvr` and auto-saves XPRAM writes after 0.5 s |
+| Save XPRAM NVRAM | Trigger | Immediately flushes the 256-byte XPRAM to the mounted save file |
 
 ## Hardware Architecture
 
@@ -52,22 +53,22 @@ Built from original Apple and Motorola hardware documentation, schematics, ASIC 
 
 ## Cyclone V Fit and 4-Corner Timing
 
-Synthesized and fitted with Quartus Prime 17.0.2 Lite Edition for Cyclone V SE 5CSEBA6U23I7 (SEED 2, placement effort 2.5, multicorner TimeQuest analysis enabled).
+Synthesized and fitted with Quartus Prime 17.0.2 Lite Edition for Cyclone V SE 5CSEBA6U23I7 (SEED 1, placement effort 2.5, multicorner TimeQuest analysis enabled).
 
 ### Resource Utilization
 
 | Resource | Used | Available | Utilization |
 | --- | ---: | ---: | ---: |
-| Logic Utilization (ALMs) | 26,014 | 41,910 | 62.07% |
-| Total Registers | 25,502 | — | — |
+| Logic Utilization (ALMs) | 25,829 | 41,910 | 61.63% |
+| Total Registers | 25,489 | — | — |
 | M10K RAM Blocks | 311 | 553 | 56.24% |
 | Block Memory Bits | 2,460,468 | 5,662,720 | 43.45% |
 | DSP Blocks | 24 | 112 | 21.43% |
 | PLLs | 3 | 6 | 50.00% |
 
 Processor subsystem breakdown:
-- `mc68030_top` (`rtl/cpu/mc68030/`): 6,722.2 ALMs, 27 M10Ks (225,280 bits), 0 DSPs.
-- `mc68882_top` (`rtl/fpu/mc68882/`): 3,143.0 ALMs, 81 M10Ks (717,400 bits), 0 DSPs.
+- `mc68030_top` (`rtl/cpu/mc68030/`): 6,640.1 ALMs, 27 M10Ks (225,280 bits), 0 DSPs.
+- `mc68882_top` (`rtl/fpu/mc68882/`): 3,171.0 ALMs, 81 M10Ks (717,400 bits), 0 DSPs.
 
 ### 4-Corner TimeQuest Timing Summary (0.000 ns TNS)
 
@@ -75,14 +76,14 @@ Closed across all four industrial voltage-temperature corners (Slow 1100mV 100C,
 
 | Clock Domain | Frequency | Worst Setup Slack | Worst Hold Slack | Setup TNS | Hold TNS |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| clk_40 (CPU, FPU, FMC, NuBus, I/O) | 40.000 MHz | +0.557 ns | +0.122 ns | 0.000 ns | 0.000 ns |
-| clk_80 (SDRAM, L2, DDR3 Arb, RPU) | 80.000 MHz | +0.746 ns | +0.164 ns | 0.000 ns | 0.000 ns |
-| clk_vid_100 (Video Pixel Mux) | 100.000 MHz | +0.498 ns | +0.108 ns | 0.000 ns | 0.000 ns |
-| pll_hdmi (1080p60 HDMI Scaler) | 148.500 MHz | +0.043 ns | +0.091 ns | 0.000 ns | 0.000 ns |
-| h2f_user0_clk (HPS sysmem) | 100.000 MHz | +3.034 ns | +0.153 ns | 0.000 ns | 0.000 ns |
-| pll_audio (Audio Out) | 24.576 MHz | +14.599 ns | +0.121 ns | 0.000 ns | 0.000 ns |
-| FPGA_CLK1_50 / FPGA_CLK2_50 | 50.000 MHz | +7.524 ns | +0.133 ns | 0.000 ns | 0.000 ns |
-| Design-Wide Worst-Case | — | +0.043 ns | +0.091 ns | 0.000 ns | 0.000 ns |
+| clk_40 (CPU, FPU, FMC, NuBus, I/O) | 40.000 MHz | +0.233 ns | +0.123 ns | 0.000 ns | 0.000 ns |
+| clk_80 (SDRAM, L2, DDR3 Arb, RPU) | 80.000 MHz | +0.580 ns | +0.117 ns | 0.000 ns | 0.000 ns |
+| clk_vid_100 (Video Pixel Mux) | 100.000 MHz | +0.178 ns | +0.078 ns | 0.000 ns | 0.000 ns |
+| pll_hdmi (1080p60 HDMI Scaler) | 148.500 MHz | +0.027 ns | +0.114 ns | 0.000 ns | 0.000 ns |
+| h2f_user0_clk (HPS sysmem) | 100.000 MHz | +4.318 ns | +0.138 ns | 0.000 ns | 0.000 ns |
+| pll_audio (Audio Out) | 24.576 MHz | +13.980 ns | +0.123 ns | 0.000 ns | 0.000 ns |
+| FPGA_CLK1_50 / FPGA_CLK2_50 | 50.000 MHz | +6.628 ns | +0.062 ns | 0.000 ns | 0.000 ns |
+| Design-Wide Worst-Case | — | +0.027 ns | +0.062 ns | 0.000 ns | 0.000 ns |
 
 ## Verification
 

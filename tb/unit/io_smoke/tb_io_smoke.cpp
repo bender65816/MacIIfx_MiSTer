@@ -431,6 +431,16 @@ static void test_via1_and_rtc(Sim& sim) {
     check(sim.rtc_read_1byte(0xC9) == 0x3C, "RTC legacy $02 readback matches");
     check(sim.dut->nvram_dirty == 1, "RTC nvram_dirty == 1 after PRAM write");
 
+    // Verify nvram_dirty_clr handshake clears nvram_dirty and subsequent write re-arms it
+    sim.dut->nvram_dirty_clr = 1;
+    sim.tick();
+    sim.dut->nvram_dirty_clr = 0;
+    sim.tick();
+    check(sim.dut->nvram_dirty == 0, "RTC nvram_dirty_clr clears nvram_dirty");
+    sim.rtc_write_1byte(0x49, 0x3D);
+    check(sim.dut->nvram_dirty == 1, "RTC nvram_dirty re-arms after clear");
+    sim.rtc_write_1byte(0x49, 0x3C);
+
     // 9. POST #8A PramTest: all 256 XPRAM bytes via extended commands + nvram_ext readback
     bool xpram_ok = true;
     for (int a = 0; a < 256; a++) {

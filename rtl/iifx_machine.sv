@@ -1,6 +1,9 @@
 // Macintosh IIfx (820-0318-A) top-level logic board interconnect.
 module iifx_machine
 	import iifx_pkg::*;
+#(
+	parameter [24:0] NVR_COALESCE_CLKS = 25'd20_000_000
+)
 (
 	input  wire               clk_80,
 	input  wire               clk_40,
@@ -18,6 +21,12 @@ module iifx_machine
 	                                        = 1'b0
 `endif
 	,
+	input  wire               nvram_save_req
+`ifdef VERILATOR
+	                                         = 1'b0
+`endif
+	,
+	output wire               nvram_load_busy,
 	input  wire        [32:0] host_timestamp,
 
 	// ROM loader (clk_40 domain: boot0.rom 512 KB System ROM + boot1.rom 16/32 KB 8-24 DeclROM)
@@ -229,111 +238,147 @@ module iifx_machine
 		NVR_IDLE     = 3'd0,
 		NVR_RD_REQ   = 3'd1,
 		NVR_RD_WAIT  = 3'd2,
-		NVR_WR_FILL  = 3'd3,
-		NVR_WR_FLUSH = 3'd4,
-		NVR_WR_REQ   = 3'd5,
-		NVR_WR_WAIT  = 3'd6
+		NVR_RD_APPLY = 3'd3,
+		NVR_WR_FILL  = 3'd4,
+		NVR_WR_FLUSH = 3'd5,
+		NVR_WR_REQ   = 3'd6,
+		NVR_WR_WAIT  = 3'd7
 	} nvr_state_t;
 
 	nvr_state_t  nvr_state;
 	logic        nvr_mounted;
 	logic        nvr_ro;
 	logic        nvr_img_prev;
+	logic        nvr_save_req_prev;
 	logic        nvr_pend_save;
 	logic [24:0] nvr_save_timer;
+	logic [23:0] nvr_load_tmo;
+	logic        nvr_rd_nonempty;
+	logic        nvr_apply_valid;
 	logic  [7:0] nvr_scan_idx;
 	logic        nvr_fill_valid;
 	logic  [7:0] nvr_fill_idx;
 	logic        nvr_ext_we;
 	logic  [7:0] nvr_ext_addr;
 	logic  [7:0] nvr_ext_wdata;
+	logic        nvr_dirty_clr;
 	wire   [7:0] nvr_ext_rdata;
 	wire         nvram_dirty;
-	logic        nvr_hi_pend;
-	logic  [6:0] nvr_hi_word;
-	logic  [7:0] nvr_hi_data;
+	wire         nvram_we_stb;
 	(* ramstyle = "M10K" *) logic [7:0] nvr_buf_lo [0:127];
 	(* ramstyle = "M10K" *) logic [7:0] nvr_buf_hi [0:127];
 	logic  [7:0] nvr_q_lo, nvr_q_hi;
 	logic        sd_rd_6, sd_wr_6;
 
 	initial begin
-		nvr_state      = NVR_IDLE;
-		nvr_mounted    = 1'b0;
-		nvr_ro         = 1'b1;
-		nvr_img_prev   = 1'b0;
-		nvr_pend_save  = 1'b0;
-		nvr_save_timer = 25'd0;
-		nvr_scan_idx   = 8'd0;
-		nvr_fill_valid = 1'b0;
-		nvr_fill_idx   = 8'd0;
-		nvr_ext_we     = 1'b0;
-		nvr_ext_addr   = 8'd0;
-		nvr_ext_wdata  = 8'h00;
-		nvr_hi_pend    = 1'b0;
-		nvr_hi_word    = 7'd0;
-		nvr_hi_data    = 8'h00;
-		sd_rd_6        = 1'b0;
-		sd_wr_6        = 1'b0;
+		nvr_state         = NVR_IDLE;
+		nvr_mounted       = 1'b0;
+		nvr_ro            = 1'b1;
+		nvr_img_prev      = 1'b0;
+		nvr_save_req_prev = 1'b0;
+		nvr_pend_save     = 1'b0;
+		nvr_save_timer    = 25'd0;
+		nvr_load_tmo      = 24'd0;
+		nvr_rd_nonempty   = 1'b0;
+		nvr_apply_valid   = 1'b0;
+		nvr_scan_idx      = 8'd0;
+		nvr_fill_valid    = 1'b0;
+		nvr_fill_idx      = 8'd0;
+		nvr_ext_we        = 1'b0;
+		nvr_ext_addr      = 8'd0;
+		nvr_ext_wdata     = 8'h00;
+		nvr_dirty_clr     = 1'b0;
+		sd_rd_6           = 1'b0;
+		sd_wr_6           = 1'b0;
+	end
+
+	wire       nvr_rd_word_we = (nvr_state == NVR_RD_WAIT) && sd_buff_wr && (sd_buff_addr < 13'd128);
+	wire       nvr_buf_lo_we  = nvr_rd_word_we || (nvr_fill_valid && !nvr_fill_idx[0]);
+	wire       nvr_buf_hi_we  = nvr_rd_word_we || (nvr_fill_valid &&  nvr_fill_idx[0]);
+	wire [6:0] nvr_buf_waddr  = (nvr_state == NVR_RD_WAIT) ? sd_buff_addr[6:0] : nvr_fill_idx[7:1];
+	wire [7:0] nvr_buf_lo_w   = (nvr_state == NVR_RD_WAIT) ? sd_buff_dout[7:0]  : nvr_ext_rdata;
+	wire [7:0] nvr_buf_hi_w   = (nvr_state == NVR_RD_WAIT) ? sd_buff_dout[15:8] : nvr_ext_rdata;
+	wire [6:0] nvr_buf_raddr  = (nvr_state == NVR_RD_APPLY) ? nvr_scan_idx[7:1] : sd_buff_addr[6:0];
+
+	always @(posedge clk_40) begin
+		if (nvr_buf_lo_we)
+			nvr_buf_lo[nvr_buf_waddr] <= nvr_buf_lo_w;
+		nvr_q_lo <= nvr_buf_lo[nvr_buf_raddr];
 	end
 
 	always @(posedge clk_40) begin
-		if (nvr_fill_valid && !nvr_fill_idx[0])
-			nvr_buf_lo[nvr_fill_idx[7:1]] <= nvr_ext_rdata;
-		nvr_q_lo <= nvr_buf_lo[sd_buff_addr[6:0]];
+		if (nvr_buf_hi_we)
+			nvr_buf_hi[nvr_buf_waddr] <= nvr_buf_hi_w;
+		nvr_q_hi <= nvr_buf_hi[nvr_buf_raddr];
 	end
 
-	always @(posedge clk_40) begin
-		if (nvr_fill_valid && nvr_fill_idx[0])
-			nvr_buf_hi[nvr_fill_idx[7:1]] <= nvr_ext_rdata;
-		nvr_q_hi <= nvr_buf_hi[sd_buff_addr[6:0]];
-	end
-
-	assign sd_lba[6]      = 32'd0;
-	assign sd_blk_cnt[6]  = 6'd0;
-	assign sd_rd[6]       = sd_rd_6;
-	assign sd_wr[6]       = sd_wr_6;
-	assign sd_buff_din[6] = (sd_buff_addr < 13'd128) ? {nvr_q_hi, nvr_q_lo} : 16'h0000;
+	assign sd_lba[6]       = 32'd0;
+	assign sd_blk_cnt[6]   = 6'd0;
+	assign sd_rd[6]        = sd_rd_6;
+	assign sd_wr[6]        = sd_wr_6;
+	assign sd_buff_din[6]  = (sd_buff_addr < 13'd128) ? {nvr_q_hi, nvr_q_lo} : 16'h0000;
+	assign nvram_load_busy = (nvr_load_tmo != 24'd0) &&
+	                         ((nvr_state == NVR_RD_REQ) || (nvr_state == NVR_RD_WAIT) ||
+	                          (nvr_state == NVR_RD_APPLY) || nvr_apply_valid || nvr_ext_we);
 
 	always @(posedge clk_40) begin
-		nvr_ext_we     <= 1'b0;
-		nvr_fill_valid <= 1'b0;
-		nvr_img_prev   <= img_mounted[6];
+		nvr_ext_we        <= 1'b0;
+		nvr_fill_valid    <= 1'b0;
+		nvr_apply_valid   <= 1'b0;
+		nvr_dirty_clr     <= 1'b0;
+		nvr_img_prev      <= img_mounted[6];
+		nvr_save_req_prev <= nvram_save_req;
 
 		if (cold_reset) begin
-			nvr_state      <= NVR_IDLE;
-			nvr_pend_save  <= 1'b0;
-			nvr_save_timer <= 25'd0;
-			nvr_hi_pend    <= 1'b0;
-			nvr_fill_valid <= 1'b0;
-			sd_rd_6        <= 1'b0;
-			sd_wr_6        <= 1'b0;
+			nvr_state       <= NVR_IDLE;
+			nvr_pend_save   <= 1'b0;
+			nvr_save_timer  <= 25'd0;
+			nvr_load_tmo    <= 24'd0;
+			nvr_rd_nonempty <= 1'b0;
+			nvr_apply_valid <= 1'b0;
+			nvr_fill_valid  <= 1'b0;
+			nvr_dirty_clr   <= 1'b0;
+			sd_rd_6         <= 1'b0;
+			sd_wr_6         <= 1'b0;
 		end else begin
-			if (nvr_hi_pend) begin
+			if (nvr_load_tmo != 24'd0)
+				nvr_load_tmo <= nvr_load_tmo - 24'd1;
+
+			if (nvr_apply_valid) begin
 				nvr_ext_we    <= 1'b1;
-				nvr_ext_addr  <= {nvr_hi_word, 1'b1};
-				nvr_ext_wdata <= nvr_hi_data;
-				nvr_hi_pend   <= 1'b0;
+				nvr_ext_addr  <= nvr_fill_idx;
+				nvr_ext_wdata <= nvr_fill_idx[0] ? nvr_q_hi : nvr_q_lo;
 			end
 
-			if (nvram_dirty && nvr_mounted && !nvr_ro) begin
+			if (nvram_save_req && !nvr_save_req_prev && nvr_mounted && !nvr_ro) begin
 				nvr_pend_save  <= 1'b1;
-				nvr_save_timer <= 25'd20_000_000; // 0.5s write-coalescing delay @ 40 MHz
+				nvr_save_timer <= 25'd0;
+			end else if (nvram_we_stb && nvr_mounted && !nvr_ro) begin
+				nvr_pend_save  <= 1'b1;
+				nvr_save_timer <= NVR_COALESCE_CLKS;
 			end else if (nvr_save_timer != 25'd0) begin
 				nvr_save_timer <= nvr_save_timer - 25'd1;
 			end
 
 			case (nvr_state)
 				NVR_IDLE: begin
+					nvr_load_tmo <= 24'd0;
 					if (img_mounted[6] && !nvr_img_prev) begin
-						nvr_mounted <= (img_size >= 64'd256);
+						nvr_mounted <= !img_readonly || (img_size >= 64'd256);
 						nvr_ro      <= img_readonly;
 						if (img_size >= 64'd256) begin
-							sd_rd_6   <= 1'b1;
-							nvr_state <= NVR_RD_REQ;
+							sd_rd_6         <= 1'b1;
+							nvr_rd_nonempty <= 1'b0;
+							nvr_load_tmo    <= 24'd10_000_000;
+							nvr_state       <= NVR_RD_REQ;
+						end else if (!img_readonly) begin
+							nvr_pend_save  <= 1'b1;
+							nvr_save_timer <= NVR_COALESCE_CLKS;
 						end
-					end else if (nvr_pend_save && (nvr_save_timer == 25'd0) && !reset) begin
+					end else if ((nvr_pend_save || (nvram_dirty && nvr_mounted && !nvr_ro)) &&
+					             (nvr_save_timer == 25'd0) && !reset && !nvr_apply_valid) begin
 						nvr_pend_save <= 1'b0;
+						nvr_dirty_clr <= 1'b1;
 						nvr_scan_idx  <= 8'd0;
 						nvr_ext_addr  <= 8'd0;
 						nvr_state     <= NVR_WR_FILL;
@@ -344,20 +389,36 @@ module iifx_machine
 					if (sd_ack[6]) begin
 						sd_rd_6   <= 1'b0;
 						nvr_state <= NVR_RD_WAIT;
+					end else if (nvr_load_tmo == 24'd0) begin
+						sd_rd_6   <= 1'b0;
+						nvr_state <= NVR_IDLE;
 					end
 				end
 
 				NVR_RD_WAIT: begin
-					if (sd_buff_wr && (sd_buff_addr < 13'd128)) begin
-						nvr_ext_we    <= 1'b1;
-						nvr_ext_addr  <= {sd_buff_addr[6:0], 1'b0};
-						nvr_ext_wdata <= sd_buff_dout[7:0];
-						nvr_hi_pend   <= 1'b1;
-						nvr_hi_word   <= sd_buff_addr[6:0];
-						nvr_hi_data   <= sd_buff_dout[15:8];
-					end
+					if (nvr_rd_word_we && (sd_buff_dout != 16'h0000))
+						nvr_rd_nonempty <= 1'b1;
 					if (!sd_ack[6]) begin
+						if (nvr_rd_nonempty) begin
+							nvr_scan_idx <= 8'd0;
+							nvr_state    <= NVR_RD_APPLY;
+						end else begin
+							if (!nvr_ro) begin
+								nvr_pend_save  <= 1'b1;
+								nvr_save_timer <= NVR_COALESCE_CLKS;
+							end
+							nvr_state <= NVR_IDLE;
+						end
+					end
+				end
+
+				NVR_RD_APPLY: begin
+					nvr_apply_valid <= 1'b1;
+					nvr_fill_idx    <= nvr_scan_idx;
+					if (nvr_scan_idx == 8'd255) begin
 						nvr_state <= NVR_IDLE;
+					end else begin
+						nvr_scan_idx <= nvr_scan_idx + 8'd1;
 					end
 				end
 
@@ -1007,7 +1068,9 @@ module iifx_machine
 		.nvram_ext_we    (nvr_ext_we),
 		.nvram_ext_wdata (nvr_ext_wdata),
 		.nvram_ext_rdata (nvr_ext_rdata),
+		.nvram_dirty_clr (nvr_dirty_clr),
 		.nvram_dirty     (nvram_dirty),
+		.nvram_we_stb    (nvram_we_stb),
 		.snd_mute        (snd_mute),
 		.via1_irq        (via1_irq),
 		.rtc_1hz_irq     (rtc_1hz_irq)
