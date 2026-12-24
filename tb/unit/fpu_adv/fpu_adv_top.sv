@@ -105,88 +105,6 @@ module fpu_adv_top (
 	wire        dsack1_n = fpu_cs ? fpu_dsack1_n : (ram_sel ? 1'b0 : 1'b1);
 	wire        berr_n   = cpu_space_unmapped ? 1'b0 : 1'b1;
 
-`ifdef USE_ORACLE_CPU
-	ap030_top #(
-		.PCREL_PROGRAM_SPACE(1),
-		.FAST_PORT(0),
-		.USE_CE(0)
-	) u_cpu (
-		.clk        (clk_40),
-		.ce         (1'b1),
-		.a          (a),
-		.fc         (fc),
-		.siz        (siz),
-		.rw         (rw),
-		.rmc_n      (),
-		.as_n       (as_n),
-		.ds_n       (ds_n),
-		.dben_n     (),
-		.ecs_n      (),
-		.ocs_n      (),
-		.ciout_n    (),
-		.cbreq_n    (),
-		.bus_oe     (),
-		.d_o        (d_o),
-		.d_oe       (d_oe),
-		.d_i        (d_i),
-		.dsack0_n   (dsack0_n),
-		.dsack1_n   (dsack1_n),
-		.sterm_n    (1'b1),
-		.berr_n     (berr_n),
-		.halt_n     (1'b1),
-		.avec_n     (1'b1),
-		.ciin_n     (1'b1),
-		.cback_n    (1'b1),
-		.br_n       (1'b1),
-		.bg_n       (),
-		.bgack_n    (1'b1),
-		.ipl_n      (3'b111),
-		.ipend_n    (),
-		.reset_n_i  (~reset),
-		.reset_n_oe (),
-		.cdis_n     (1'b1),
-		.mmudis_n   (1'b1),
-		.refill_n   (),
-		.status_n   (),
-		.fast_req   (),
-		.fast_addr  (),
-		.fast_fc    (),
-		.fast_rw    (),
-		.fast_ci    (),
-		.fast_burst (),
-		.fast_be    (),
-		.fast_wdata (),
-		.fast_match (1'b0),
-		.fast_ready (1'b0),
-		.fast_valid (1'b0),
-		.fast_last  (1'b0),
-		.fast_word  (2'b00),
-		.fast_rdata (32'h0),
-		.dbg_pc     (dbg_pc),
-		.dbg_sr     (dbg_sr),
-		.dbg_state  (dbg_state),
-		.dbg_inst   (dbg_inst),
-		.dbg_halted (),
-		.dbg_vbr    (),
-		.dbg_cacr   (),
-		.dbg_cache_clear (),
-		.snoop_we   (1'b0),
-		.snoop_addr (32'h0),
-		.nmi_vec_nocache (1'b0),
-		.tm_pop     (),
-		.tm_md      (),
-		.tm_ir      (),
-		.tm_q       (),
-		.tm_qn      (),
-		.tm_scan    (),
-		.tm_flush   (),
-		.fetch_lazy   (1'b0),
-		.fetch_stop_v (1'b0),
-		.fetch_stop   (32'h0),
-		.fetch_scan_v (1'b0),
-		.fetch_scan_to(32'h0)
-	);
-`else
 	assign dbg_state = 8'd0;
 
 	mc68030_top #(
@@ -244,7 +162,6 @@ module fpu_adv_top (
 		.retire_sr    (),
 		.retire_regs  ()
 	);
-`endif
 
 	mc68882_top u_fpu (
 		.clk_80       (clk_80),

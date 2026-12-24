@@ -1,5 +1,4 @@
-// Unit testbench harness pairing MC68030 (mc68030_top, or ap030_top under USE_ORACLE_CPU=1)
-// + MC68882 (mc68882_top) + 64 KB 32-bit RAM.
+// Unit testbench harness pairing MC68030 (mc68030_top) + MC68882 (mc68882_top) + 64 KB 32-bit RAM.
 module tb_fpu_smoke (
 	input  wire        clk_80,
 	input  wire        clk_40,
@@ -47,103 +46,6 @@ module tb_fpu_smoke (
 	wire        fpu_dsack0_n;
 	wire        fpu_dsack1_n;
 
-`ifdef USE_ORACLE_CPU
-	wire        u_fast_req, u_fast_rw, u_fast_ci, u_fast_burst;
-	wire [31:0] u_fast_addr, u_fast_wdata, u_tm_scan, u_dbg_vbr, u_dbg_cacr;
-	wire  [2:0] u_fast_fc, u_tm_qn;
-	wire  [3:0] u_fast_be;
-	wire [15:0] u_tm_ir;
-	wire  [7:0] u_dbg_state;
-	wire        u_dbg_inst, u_tm_flush, u_dbg_cclr;
-	wire  [1:0] u_tm_pop, u_tm_md;
-	wire [95:0] u_tm_q;
-
-	ap030_top #(
-		.PCREL_PROGRAM_SPACE(1),
-		.FAST_PORT(0),
-		.USE_CE(0)
-	) u_cpu (
-		.clk             (clk_40),
-		.ce              (1'b1),
-		.a               (cpu_a),
-		.fc              (cpu_fc),
-		.siz             (cpu_siz),
-		.rw              (cpu_rw),
-		.rmc_n           (u_rmc_n),
-		.as_n            (cpu_as_n),
-		.ds_n            (cpu_ds_n),
-		.dben_n          (u_dben_n),
-		.ecs_n           (u_ecs_n),
-		.ocs_n           (u_ocs_n),
-		.ciout_n         (u_ciout_n),
-		.cbreq_n         (u_cbreq_n),
-		.bus_oe          (u_bus_oe),
-		.d_o             (cpu_do),
-		.d_oe            (u_d_oe),
-		.d_i             (cpu_di),
-		.dsack0_n        (cpu_dsack0_n),
-		.dsack1_n        (cpu_dsack1_n),
-		.sterm_n         (1'b1),
-		.berr_n          (cpu_berr_n),
-		.halt_n          (1'b1),
-		.avec_n          (cpu_avec_n),
-		.ciin_n          (1'b1),
-		.cback_n         (1'b1),
-		.br_n            (1'b1),
-		.bg_n            (u_bg_n),
-		.bgack_n         (1'b1),
-		.ipl_n           (ext_ipl_n),
-		.ipend_n         (u_ipend_n),
-		.reset_n_i       (~reset),
-		.reset_n_oe      (u_rst_oe),
-		.cdis_n          (1'b1),
-		.mmudis_n        (1'b1),
-		.refill_n        (u_refill_n),
-		.status_n        (u_status_n),
-		.fast_req        (u_fast_req),
-		.fast_addr       (u_fast_addr),
-		.fast_fc         (u_fast_fc),
-		.fast_rw         (u_fast_rw),
-		.fast_ci         (u_fast_ci),
-		.fast_burst      (u_fast_burst),
-		.fast_be         (u_fast_be),
-		.fast_wdata      (u_fast_wdata),
-		.fast_match      (1'b0),
-		.fast_ready      (1'b0),
-		.fast_valid      (1'b0),
-		.fast_last       (1'b0),
-		.fast_word       (2'b00),
-		.fast_rdata      (32'h0),
-		.dbg_pc          (dbg_pc),
-		.dbg_sr          (u_dbg_sr),
-		.dbg_state       (u_dbg_state),
-		.dbg_inst        (u_dbg_inst),
-		.tm_pop          (u_tm_pop),
-		.tm_md           (u_tm_md),
-		.tm_ir           (u_tm_ir),
-		.tm_q            (u_tm_q),
-		.tm_qn           (u_tm_qn),
-		.tm_scan         (u_tm_scan),
-		.tm_flush        (u_tm_flush),
-		.fetch_stop_v    (1'b0),
-		.fetch_stop      (32'h0),
-		.fetch_scan_v    (1'b0),
-		.fetch_scan_to   (32'h0),
-		.dbg_halted      (dbg_halted),
-		.dbg_vbr         (u_dbg_vbr),
-		.dbg_cacr        (u_dbg_cacr),
-		.dbg_cache_clear (u_dbg_cclr),
-		.snoop_we        (1'b0),
-		.snoop_addr      (32'h0),
-		.nmi_vec_nocache (1'b0),
-		.fetch_lazy      (1'b0)
-	);
-
-	wire _unused_cpu_ok = &{1'b0, u_fast_req, u_fast_rw, u_fast_ci, u_fast_burst,
-		u_fast_addr, u_fast_wdata, u_fast_fc, u_fast_be, u_dbg_state, u_dbg_inst,
-		u_tm_pop, u_tm_md, u_tm_ir, u_tm_q, u_tm_qn, u_tm_scan, u_tm_flush,
-		u_dbg_vbr, u_dbg_cacr, u_dbg_cclr};
-`else
 	wire             u_ret_v;
 	wire      [31:0] u_ret_pc;
 	wire      [15:0] u_ret_ir, u_ret_sr;
@@ -206,7 +108,6 @@ module tb_fpu_smoke (
 	);
 
 	wire _unused_cpu_ok = &{1'b0, u_ret_v, u_ret_pc, u_ret_ir, u_ret_sr, u_ret_regs};
-`endif
 
 	mc68882_top u_fpu (
 		.clk_80       (clk_80),

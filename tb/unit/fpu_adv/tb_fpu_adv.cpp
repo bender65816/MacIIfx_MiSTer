@@ -153,10 +153,22 @@ public:
 		install_vec(50); // FP Divide-by-Zero
 	}
 
-	bool run_program(const std::vector<uint16_t> &words, int max_cycles = 50000) {
+	void install_handler(uint32_t vec, uint32_t addr, const std::vector<uint16_t> &words) {
+		ram_write32(vec * 4, addr);
+		for (uint16_t w : words) {
+			ram_write16(addr, w);
+			addr += 2;
+		}
+	}
+
+	bool run_program(const std::vector<uint16_t> &words, int max_cycles = 50000,
+	                 const std::vector<std::pair<uint32_t, std::vector<uint16_t>>> &extra_vecs = {}) {
 		dut->reset = 1;
 		clear_ram();
 		setup_vectors();
+		for (size_t i = 0; i < extra_vecs.size(); i++) {
+			install_handler(extra_vecs[i].first, 0x0C00u + static_cast<uint32_t>(i) * 0x100u, extra_vecs[i].second);
+		}
 
 		uint32_t addr = PROG_BASE;
 		for (uint16_t w : words) {
@@ -658,6 +670,131 @@ int main(int argc, char **argv) {
 		chk_dbl("FMOVE_D_post_idx_ind_store", DATA_BASE + 0x28C);
 		chk_dbl("FMOVE_D_post_idx_ind_load",  DATA_BASE + 0x2A0);
 		chk_dbl("FMOVE_D_pc_mem_ind_load",    DATA_BASE + 0x2C0);
+	}
+
+	// 9. FPU trap handler FSAVE/FRESTORE/RTE recovery (XA=1 clears BIU_EXC_HOLD -> BIU_IDLE)
+	{
+		auto emit_movew_sp_absl = [](std::vector<uint16_t> &v, uint32_t addr) {
+			// MOVE.W (SP), (addr).L : 0x33D7
+			v.push_back(0x33D7);
+			v.push_back(static_cast<uint16_t>(addr >> 16));
+			v.push_back(static_cast<uint16_t>(addr & 0xFFFF));
+		};
+		auto emit_addql1_absl = [](std::vector<uint16_t> &v, uint32_t addr) {
+			// ADDQ.L #1, (addr).L : 0x52B9
+			v.push_back(0x52B9);
+			v.push_back(static_cast<uint16_t>(addr >> 16));
+			v.push_back(static_cast<uint16_t>(addr & 0xFFFF));
+		};
+
+		// Case A: Mid-instruction DZ trap (Vector 50) -> FSAVE -(SP) first must save $1F38 (IDLE), FRESTORE, clear FPSR/FPCR, RTE
+		{
+			std::vector<uint16_t> h50;
+			emit_fsave_predec(h50, 7);                   // FSAVE -(SP)
+			emit_movew_sp_absl(h50, DATA_BASE + 0x00);   // Record saved format word
+			emit_addql1_absl(h50, DATA_BASE + 0x04);     // Increment trap counter
+			emit_frestore_postinc(h50, 7);               // FRESTORE (SP)+
+			emit_fmove_imm_to_ctrl(h50, 2 /* FPSR */, 0);
+			emit_fmove_imm_to_ctrl(h50, 4 /* FPCR */, 0);
+			h50.push_back(0x4E73);                       // RTE
+
+			std::vector<uint16_t> p;
+			emit_fmove_imm_to_ctrl(p, 4 /* FPCR */, 0x00000400u); // Enable DZ
+			emit_fmovecr(p, 0x32, 0);                    // FP0 = 1.0
+			emit_fmovecr(p, 0x0F, 1);                    // FP1 = 0.0
+			emit_fop_fp_fp(p, 0x20, 1, 0);               // FDIV FP1, FP0 -> Vec 50
+			emit_fmovecr(p, 0x32, 2);                    // FP2 = 1.0
+			emit_fmovecr(p, 0x33, 3);                    // FP3 = 10.0
+			emit_fop_fp_fp(p, 0x22, 2, 3);               // FADD FP2, FP3 -> 11.0
+			emit_lea_abs(p, 0, DATA_BASE + 0x20);
+			emit_fmove_fp_to_mem(p, 2 /* .X */, 3, 0);
+
+			bool ok = tb.run_program(p, 50000, {{50, h50}});
+			uint16_t fsave_fmt = static_cast<uint16_t>(tb.ram_read32(DATA_BASE + 0x00) >> 16);
+			uint32_t traps = tb.ram_read32(DATA_BASE + 0x04);
+			Ext80 got = tb.ram_read_ext96(DATA_BASE + 0x20);
+			tb.check("TRAP_DZ_FSAVE_idle_1F38",
+			         ok && tb.ram_read32(MAILBOX_EXC) == 0 && fsave_fmt == 0x1F38u && traps == 1);
+			tb.check("TRAP_DZ_post_RTE_fpu_ok",
+			         ok && ext80_approx_eq(got, ld_to_ext80(11.0L), 4));
+		}
+
+		// Case B: Pre-instruction BSUN trap (Vector 48, FPCR.BSUN=1, FBGT on NaN) -> FSAVE saves $1F38, RTE + next FPU op succeeds
+		{
+			std::vector<uint16_t> h48;
+			emit_fsave_predec(h48, 7);                   // FSAVE -(SP)
+			emit_movew_sp_absl(h48, DATA_BASE + 0x00);   // Record saved format word
+			emit_addql1_absl(h48, DATA_BASE + 0x04);     // Increment trap counter
+			emit_frestore_postinc(h48, 7);               // FRESTORE (SP)+
+			emit_fmove_imm_to_ctrl(h48, 4 /* FPCR */, 0); // Clear BSUN before RTE re-executes FBGT
+			h48.push_back(0x4E73);                       // RTE
+
+			std::vector<uint16_t> p;
+			emit_fmove_imm_to_ctrl(p, 4 /* FPCR */, 0x00008000u); // Enable BSUN
+			p.push_back(0xF23C); p.push_back(0x4400); p.push_back(0x7FC0); p.push_back(0x0000); // QNaN -> FPSR.NAN=1
+			p.push_back(0xF292); p.push_back(0x0004);    // FBGT.W +4 (IEEE GT cond=$12 -> Vec 48)
+			emit_fmovecr(p, 0x00, 1);                    // FP1 = pi
+			emit_lea_abs(p, 0, DATA_BASE + 0x20);
+			emit_fmove_fp_to_mem(p, 2 /* .X */, 1, 0);
+			emit_lea_abs(p, 1, DATA_BASE + 0x40);
+			emit_fsave_an(p, 1);                         // Verify post-RTE state is idle ($1F38)
+
+			bool ok = tb.run_program(p, 50000, {{48, h48}});
+			uint16_t h_fmt = static_cast<uint16_t>(tb.ram_read32(DATA_BASE + 0x00) >> 16);
+			uint16_t p_fmt = static_cast<uint16_t>(tb.ram_read32(DATA_BASE + 0x40) >> 16);
+			uint32_t traps = tb.ram_read32(DATA_BASE + 0x04);
+			Ext80 got = tb.ram_read_ext96(DATA_BASE + 0x20);
+			tb.check("TRAP_BSUN_FSAVE_idle_1F38",
+			         ok && tb.ram_read32(MAILBOX_EXC) == 0 && h_fmt == 0x1F38u && p_fmt == 0x1F38u && traps == 1);
+			tb.check("TRAP_BSUN_post_RTE_no_retrap",
+			         ok && ext80_approx_eq(got, ld_to_ext80(3.14159265358979323846264338327950288L), 4));
+		}
+
+		// Case C: Direct RTE without any FPU op inside trap handler (DZ Vec 50 & BSUN Vec 48), followed by another FPU op
+		{
+			std::vector<uint16_t> h50;
+			emit_addql1_absl(h50, DATA_BASE + 0x04);
+			h50.push_back(0x4E73);                       // Direct RTE (Format $9 resumes u_cp_poll -> reads CIR_RESPONSE)
+
+			std::vector<uint16_t> p;
+			emit_fmove_imm_to_ctrl(p, 4 /* FPCR */, 0x00000400u); // Enable DZ
+			emit_fmovecr(p, 0x32, 0);                    // FP0 = 1.0
+			emit_fmovecr(p, 0x0F, 1);                    // FP1 = 0.0
+			emit_fop_fp_fp(p, 0x20, 1, 0);               // FDIV -> Vec 50
+			emit_fmove_imm_to_ctrl(p, 4 /* FPCR */, 0);
+			emit_fmovecr(p, 0x32, 2);                    // FP2 = 1.0
+			emit_fop_fp_fp(p, 0x22, 2, 2);               // FADD FP2, FP2 -> 2.0
+			emit_lea_abs(p, 0, DATA_BASE + 0x20);
+			emit_fmove_fp_to_mem(p, 2 /* .X */, 2, 0);
+
+			bool ok = tb.run_program(p, 50000, {{50, h50}});
+			uint32_t traps = tb.ram_read32(DATA_BASE + 0x04);
+			Ext80 got = tb.ram_read_ext96(DATA_BASE + 0x20);
+			tb.check("TRAP_DZ_direct_RTE_fpu_ok",
+			         ok && tb.ram_read32(MAILBOX_EXC) == 0 && traps == 1 &&
+			         ext80_approx_eq(got, ld_to_ext80(2.0L), 4));
+		}
+		{
+			std::vector<uint16_t> h48;
+			emit_addql1_absl(h48, DATA_BASE + 0x04);
+			h48.push_back(0x58AF); h48.push_back(0x0002); // ADDQ.L #4, 2(SP) (skip 4-byte FBGT.W)
+			h48.push_back(0x4E73);                       // Direct RTE without any FPU op
+
+			std::vector<uint16_t> p;
+			emit_fmove_imm_to_ctrl(p, 4 /* FPCR */, 0x00008000u); // Enable BSUN
+			p.push_back(0xF23C); p.push_back(0x4400); p.push_back(0x7FC0); p.push_back(0x0000); // QNaN
+			p.push_back(0xF292); p.push_back(0x0004);    // FBGT.W +4 -> Vec 48
+			emit_fmovecr(p, 0x0C, 1);                    // FP1 = e
+			emit_lea_abs(p, 0, DATA_BASE + 0x20);
+			emit_fmove_fp_to_mem(p, 2 /* .X */, 1, 0);
+
+			bool ok = tb.run_program(p, 50000, {{48, h48}});
+			uint32_t traps = tb.ram_read32(DATA_BASE + 0x04);
+			Ext80 got = tb.ram_read_ext96(DATA_BASE + 0x20);
+			tb.check("TRAP_BSUN_direct_RTE_fpu_ok",
+			         ok && tb.ram_read32(MAILBOX_EXC) == 0 && traps == 1 &&
+			         ext80_approx_eq(got, ld_to_ext80(2.71828182845904523536028747135266250L), 4));
+		}
 	}
 
 	std::printf("fpu_adv: %d passed, %d failed\n", tb.pass_cnt, tb.fail_cnt);

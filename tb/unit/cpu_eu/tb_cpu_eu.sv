@@ -1,5 +1,4 @@
-// Unit test wrapper instantiating mc68030_regfile, mc68030_eu,
-// and black-box differential references ap030_alu and ap030_muldiv.
+// Unit test wrapper instantiating mc68030_regfile and mc68030_eu.
 
 module tb_cpu_eu
 	import mc68030_pkg::*;
@@ -48,29 +47,7 @@ module tb_cpu_eu
 	output wire               eu_div_zero,
 	output wire               eu_div_ovf,
 	output wire               eu_chk_trap,
-	output wire               eu_ir_cc_true,
-
-	// Differential oracle ap030_alu ports
-	input  wire         [5:0] ref_alu_op,
-	input  wire         [1:0] ref_alu_size,
-	input  wire         [5:0] ref_alu_shcnt,
-	input  wire        [31:0] ref_alu_a,
-	input  wire        [31:0] ref_alu_b,
-	input  wire         [4:0] ref_alu_flags_in,
-	output wire        [31:0] ref_alu_result,
-	output wire         [4:0] ref_alu_flags_out,
-
-	// Differential oracle ap030_muldiv ports
-	input  wire               ref_md_start,
-	input  wire               ref_md_is_div,
-	input  wire               ref_md_sign,
-	input  wire        [31:0] ref_md_op_a,
-	input  wire        [31:0] ref_md_op_hi,
-	input  wire        [31:0] ref_md_op_lo,
-	output wire               ref_md_done,
-	output wire        [31:0] ref_md_res_hi,
-	output wire        [31:0] ref_md_res_lo,
-	output wire               ref_md_ovf
+	output wire               eu_ir_cc_true
 );
 
 	wire [5:0] u_sh_dn_lo6;
@@ -137,34 +114,5 @@ module tb_cpu_eu
 		.div_u16_ovf_out  (u_div_u16_ovf)
 	);
 	wire _unused_eu_tb = &{1'b0, u_raw_nzvc, u_div_quot8, u_div_u16_ovf, u_sh_dn_lo6, u_fc_dn_lo3};
-
-	ap030_alu u_ref_alu (
-		.clk       (clk),
-		.ce        (ce),
-		.op        (ref_alu_op),
-		.size      (ref_alu_size),
-		.shcnt     (ref_alu_shcnt),
-		.a         (ref_alu_a),
-		.b         (ref_alu_b),
-		.flags_in  (ref_alu_flags_in),
-		.result    (ref_alu_result),
-		.flags_out (ref_alu_flags_out)
-	);
-
-	ap030_muldiv u_ref_md (
-		.clk     (clk),
-		.ce      (ce),
-		.rst     (reset),
-		.start   (ref_md_start),
-		.is_div  (ref_md_is_div),
-		.sign_op (ref_md_sign),
-		.op_a    (ref_md_op_a),
-		.op_hi   (ref_md_op_hi),
-		.op_lo   (ref_md_op_lo),
-		.done    (ref_md_done),
-		.res_hi  (ref_md_res_hi),
-		.res_lo  (ref_md_res_lo),
-		.ovf     (ref_md_ovf)
-	);
 
 endmodule

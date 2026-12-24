@@ -302,7 +302,7 @@ public:
 		return b;
 	}
 
-	// Execute an authentic MC68030 bus transfer via ap030_bus
+	// Execute an MC68030 synchronous bus transfer via the BFM
 	CpuCycleResult cpu_xfer(uint32_t addr, uint8_t nbytes, bool is_read, uint32_t wdata,
 	                        bool cacheable, bool allow_burst, bool ciout = false) {
 		CpuCycleResult res{};
@@ -324,7 +324,7 @@ public:
 			guard++;
 		}
 		if (!dut.cpu_req_ack) {
-			check(false, "ap030_bus failed to acknowledge cpu_req");
+			check(false, "Bus BFM failed to acknowledge cpu_req");
 			dut.cpu_req = 0;
 			return res;
 		}
@@ -365,7 +365,7 @@ public:
 			tick40++;
 		}
 		if (!got_done) {
-			check(false, "ap030_bus transfer timed out");
+			check(false, "Bus BFM transfer timed out");
 		}
 		return res;
 	}
@@ -902,7 +902,7 @@ void test_ddram_arb_concurrency(MemSmokeHarness& h) {
 	h.dut.rom_wr_data      = 0xCAFEBABE11111111ull;
 	h.ddr3_mem[DDR3_ROM_WORD_BASE + 0x0050u] = 0x0000000022222222ull;
 
-	// Kick an uncached ROM read via ap030_bus at $4000_0100 (line_addr = 0x010 -> DDR3_ROM_WORD_BASE + 0x0020)
+	// Kick an uncached ROM read via the bus BFM at $4000_0100 (line_addr = 0x010 -> DDR3_ROM_WORD_BASE + 0x0020)
 	h.dut.cpu_req        = 1;
 	h.dut.cpu_req_addr   = 0x40000100u;
 	h.dut.cpu_req_nbytes = 4;

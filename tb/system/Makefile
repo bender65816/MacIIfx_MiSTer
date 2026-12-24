@@ -1,21 +1,7 @@
-VERILATOR      ?= verilator
-TOP_DIR        := ../..
-RTL_DIR        := $(TOP_DIR)/rtl
-USE_ORACLE_CPU ?= 0
+VERILATOR ?= verilator
+TOP_DIR   := ../..
+RTL_DIR   := $(TOP_DIR)/rtl
 
-ifeq ($(USE_ORACLE_CPU),1)
-CPU_SRCS := \
-	$(TOP_DIR)/tb/oracle/ap68030/ap030_alu.v \
-	$(TOP_DIR)/tb/oracle/ap68030/ap030_bus.v \
-	$(TOP_DIR)/tb/oracle/ap68030/ap030_cache.v \
-	$(TOP_DIR)/tb/oracle/ap68030/ap030_core.v \
-	$(TOP_DIR)/tb/oracle/ap68030/ap030_memsys.v \
-	$(TOP_DIR)/tb/oracle/ap68030/ap030_mmu.v \
-	$(TOP_DIR)/tb/oracle/ap68030/ap030_muldiv.v \
-	$(TOP_DIR)/tb/oracle/ap68030/ap030_regfile.v \
-	$(TOP_DIR)/tb/oracle/ap68030/ap030_top.v
-CPU_VFLAGS := -DIIFX_USE_ORACLE_CPU -I$(TOP_DIR)/tb/oracle/ap68030 -I$(TOP_DIR)/tb/oracle/ap68030/core
-else
 CPU_SRCS := \
 	$(RTL_DIR)/cpu/mc68030/mc68030_pkg.sv \
 	$(RTL_DIR)/cpu/mc68030/mc68030_ucode_rom.sv \
@@ -26,7 +12,6 @@ CPU_SRCS := \
 	$(RTL_DIR)/cpu/mc68030/mc68030_cache_biu.sv \
 	$(RTL_DIR)/cpu/mc68030/mc68030_top.sv
 CPU_VFLAGS := -I$(RTL_DIR)/cpu/mc68030
-endif
 
 FPU_SRCS := \
 	$(RTL_DIR)/fpu/mc68882/mc68882_pkg.sv \

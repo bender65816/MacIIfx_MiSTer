@@ -8,8 +8,8 @@ I built this core from original Apple hardware documentation, schematics, ASIC b
 
 ## Implemented Hardware Architecture
 
-- **CPU & PMMU (`40.0000 MHz`)**: Motorola **MC68030** with integrated Paged Memory Management Unit (`PMMU`), 256-byte instruction and data caches (4-longword burst fill), dynamic bus sizing, and Format `$B` bus-error continuation / retry (`/BERR` + `/HALT`).
-- **Floating-Point Coprocessor (`40.0000 MHz`)**: Motorola **MC68882** on the 68030 `FC=7` (`CpID=001`) coprocessor bus, implementing all `.B/.W/.L/.S/.D/.X` and Packed-Decimal `.P` formats, 22 `FMOVECR` ROM constants, 19 CORDIC transcendental functions, and Null / `$1F38` Idle (`56B`) / `$1FD4` Busy (`212B`) `FSAVE`/`FRESTORE` state frames for A/UX preemptive FPU context switching and `POST #8D Float_Test`.
+- **CPU & PMMU (`40.0000 MHz`, `rtl/cpu/mc68030/`)**: Clean-sheet M10K-microcoded Motorola **MC68030** (`2048×36b` entry decode table + `2048×80b` horizontal microROM in Cyclone V M10Ks, 3-stage pipeline with address unit, zero DSPs) with on-die Paged Memory Management Unit (`PMMU`: architectural `TC`/`SRP`/`CRP`/`TT0`/`TT1`/`MMUSR`, 22-entry fully-associative CAM ATC with pseudo-LRU replacement, and hardware table-walk assist), 256-byte instruction and data caches (4-longword burst fill), dynamic bus sizing, and Format `$B` bus-error continuation / retry (`/BERR` + `/HALT`).
+- **Floating-Point Coprocessor (`40.0000 MHz`, `rtl/fpu/mc68882/`)**: Clean-sheet M10K-microcoded Motorola **MC68882** on the 68030 `FC=7` (`CpID=001`) coprocessor bus, built around a shared 76-bit/88-bit mantissa ALU, single 86-bit bidirectional barrel shifter & LZC, 18-bit exponent ALU, IEEE-754 rounder, and M10K microcode/constant tables (zero DSPs), implementing all `.B/.W/.L/.S/.D/.X` and Packed-Decimal `.P` formats, 22 `FMOVECR` ROM constants, 19 CORDIC transcendental functions, and Null / `$1F38` Idle (`56B`) / `$1FD4` Busy (`212B`) `FSAVE`/`FRESTORE` state frames for A/UX preemptive FPU context switching and `POST #8D Float_Test`.
 - **Fast Memory Controller (`FMC`, `344S1028-A` @ `$50F1_C000`)**:
   - 16-bit `D24` LSB-first serial configuration shift register (`+$00`) and active configuration latch (`+$10`, `POST #8F`).
   - Dynamic Bank A / Bank B DRAM stitching supporting **4 MB, 8 MB, 16 MB, 32 MB, 64 MB, and 128 MB** configurations (`SizeMemory` + `Mod3Test`).
@@ -56,39 +56,44 @@ Place the firmware in `/media/fat/games/MacIIfx/boot.rom`:
   - *Note*: `128 MB` requires a **dual-rank 128 MB MiSTer SDRAM module**; on standard single-rank `32 MB` or `64 MB` SDRAM modules, select a Memory Size at or below your physical SDRAM capacity and reset.
 - **Monitor (8-24)**: Selects the Apple monitor sense code strapped onto `JMFB` (`640×480` through `1152×870`); trigger a cold reset after changing monitor sense or RAM parity so the System ROM and video driver re-probe hardware cleanly.
 - **RAM Parity (RPU)**: Enables or disables the optional `$50F1_E000` parity ASIC.
+- **32-Bit Addressing**: `Off` or `On` (sets XPRAM `$8A` to `$00` or `$05`). Set **`32-Bit Addressing: On`** when booting System 7.1 or System 7.5.5 with **`RAM Parity (RPU): On`** and **`>= 16 MB`** RAM, and set **`Off`** for System 6.0.7.
 - **XPRAM NVRAM**: Load/save the 256-byte persistent parameter RAM (`.nvr`).
 
 ---
 
 ## Cyclone V (`5CSEBA6U23I7`) Resource Utilization & 4-Corner STA
 
-Synthesized and fitted with Quartus Prime 17.0.2 Lite Edition (`SEED = 3`, `PLACEMENT_EFFORT_MULTIPLIER = 2.5`, `TIMEQUEST_MULTICORNER_ANALYSIS = ON`):
+I synthesized and fitted the design with Quartus Prime 17.0.2 Lite Edition (`SEED = 15`, `PLACEMENT_EFFORT_MULTIPLIER = 2.5`, `TIMEQUEST_MULTICORNER_ANALYSIS = ON`):
 
-### Device Utilization (`MacIIfx.fit.summary`)
+### Device Utilization (`MacIIfx.fit.summary` / `MacIIfx.fit.rpt`)
 
 | Resource | Used | Available | Utilization |
 |---|---:|---:|---:|
-| **Logic Utilization (ALMs)** | **38,667** | **41,910** | **92.26%** |
-| **Total Registers** | **31,055** | — | — |
-| **M10K RAM Blocks** | **215** | **553** | **38.88%** |
-| **Total Block Memory Bits** | **1,535,324** | **5,662,720** | **27.11%** |
-| **DSP Blocks** | **29** | **112** | **25.89%** |
+| **Logic Utilization (ALMs)** | **25,991** | **41,910** | **62.02%** |
+| **Total Registers** | **25,557** | — | — |
+| **M10K RAM Blocks** | **311** | **553** | **56.24%** |
+| **Total Block Memory Bits** | **2,460,468** | **5,662,720** | **43.45%** |
+| **DSP Blocks** | **24** | **112** | **21.43%** |
 | **PLLs** | **3** | **6** | **50.00%** |
 
-### 4-Corner TimeQuest Timing Closure (`MacIIfx.sta.rpt` Multicorner Summary)
+Clean-sheet processor breakdown (`MacIIfx.fit.rpt`):
+- **`mc68030_top`** (`rtl/cpu/mc68030/`): **6,728.2 ALMs**, **27 M10Ks** (`225,280` bits), **0 DSPs**.
+- **`mc68882_top`** (`rtl/fpu/mc68882/`): **3,137.0 ALMs**, **81 M10Ks** (`717,400` bits), **0 DSPs**.
+
+### 4-Corner TimeQuest Timing Closure (`MacIIfx.sta.summary` Multicorner Summary)
 
 Closed across all 4 Slow/Fast voltage-temperature corners (`Slow 1100mV 100C`, `Slow 1100mV -40C`, `Fast 1100mV 100C`, `Fast 1100mV -40C`) with **`0.000 ns` Total Negative Slack (`TNS`)**:
 
 | Clock Domain | Frequency | Worst Setup Slack | Worst Hold Slack | Setup TNS | Hold TNS |
 |---|---:|---:|---:|---:|---:|
-| **`clk_40`** (`emu\|pll[0]`, CPU/FPU/FMC/NuBus/IO) | `40.000 MHz` | **`+0.245 ns`** | **`+0.109 ns`** | `0.000 ns` | `0.000 ns` |
-| **`clk_80`** (`emu\|pll[1]`, SDRAM/L2/DDR3 Arb/RPU) | `80.000 MHz` | **`+0.369 ns`** | **`+0.007 ns`** | `0.000 ns` | `0.000 ns` |
-| **`clk_vid_100`** (`emu\|pll[3]`, Video Pixel Mux) | `100.000 MHz` | **`+0.984 ns`** | **`+0.118 ns`** | `0.000 ns` | `0.000 ns` |
-| **`pll_hdmi`** (`1080p60` `ascal` HDMI Scaler) | `148.500 MHz` | **`+0.001 ns`** | **`+0.093 ns`** | `0.000 ns` | `0.000 ns` |
-| **`h2f_user0_clk`** (`sysmem` HPS Interface) | `100.000 MHz` | **`+3.138 ns`** | **`+0.154 ns`** | `0.000 ns` | `0.000 ns` |
-| **`pll_audio`** (`24.576 MHz` Audio Out) | `24.576 MHz` | **`+13.630 ns`** | **`+0.124 ns`** | `0.000 ns` | `0.000 ns` |
-| **`FPGA_CLK1_50` / `FPGA_CLK2_50`** | `50.000 MHz` | **`+6.586 ns`** | **`+0.164 ns`** | `0.000 ns` | `0.000 ns` |
-| **Design-Wide Worst-Case / Total TNS** | — | **`+0.001 ns`** | **`+0.007 ns`** | **`0.000 ns`** | **`0.000 ns`** |
+| **`clk_40`** (`emu\|pll[0]`, CPU/FPU/FMC/NuBus/IO) | `40.000 MHz` | **`+0.572 ns`** | **`+0.121 ns`** | `0.000 ns` | `0.000 ns` |
+| **`clk_80`** (`emu\|pll[1]`, SDRAM/L2/DDR3 Arb/RPU) | `80.000 MHz` | **`+0.275 ns`** | **`+0.163 ns`** | `0.000 ns` | `0.000 ns` |
+| **`clk_vid_100`** (`emu\|pll[3]`, Video Pixel Mux) | `100.000 MHz` | **`+1.211 ns`** | **`+0.076 ns`** | `0.000 ns` | `0.000 ns` |
+| **`pll_hdmi`** (`1080p60` `ascal` HDMI Scaler) | `148.500 MHz` | **`+0.197 ns`** | **`+0.085 ns`** | `0.000 ns` | `0.000 ns` |
+| **`h2f_user0_clk`** (`sysmem` HPS Interface) | `100.000 MHz` | **`+3.257 ns`** | **`+0.159 ns`** | `0.000 ns` | `0.000 ns` |
+| **`pll_audio`** (`24.576 MHz` Audio Out) | `24.576 MHz` | **`+14.341 ns`** | **`+0.123 ns`** | `0.000 ns` | `0.000 ns` |
+| **`FPGA_CLK1_50` / `FPGA_CLK2_50`** | `50.000 MHz` | **`+7.289 ns`** | **`+0.165 ns`** | `0.000 ns` | `0.000 ns` |
+| **Design-Wide Worst-Case / Total TNS** | — | **`+0.197 ns`** | **`+0.076 ns`** | **`0.000 ns`** | **`0.000 ns`** |
 
 ---
 
@@ -104,18 +109,20 @@ Closed across all 4 Slow/Fast voltage-temperature corners (`Slow 1100mV 100C`, `
 
 ## Verification
 
-- **16 Verilator Unit & Adversarial Test Suites** (`tb/unit/*_smoke` and `tb/unit/*_adv`) covering FMC/L2/RPU/SDRAM/DDR3, MC68882 FPU, OSS/BIU30/Clocks, Dual 65C02 IOPs + ADB, VIA1/RTC/SCC/ASC, `344S0064-C` SCSI-DMA + SCSI-2 Targets, SWIM + Dual FDHD GCR/MFM, and NuBus `8•24` `JMFB` Video.
+I verified the core across clean-sheet Verilator unit/adversarial testbenches, full-system Verilator simulation, and real Cyclone V MiSTer hardware:
+
+- **Clean-Sheet Verilator Unit & Adversarial Test Suites** (`tb/unit/*_smoke`, `tb/unit/*_adv`, `tb/unit/cpu_*`, `tb/unit/fpu_*`) covering MC68030 microcode/EU/BIU/PMMU/faults, MC68882 FPU IEEE-754/CORDIC/BCD/`FSAVE`/`FRESTORE`, FMC/L2/RPU/SDRAM/DDR3, OSS/BIU30/Clocks, Dual 65C02 IOPs + ADB, VIA1/RTC/SCC/ASC, `344S0064-C` SCSI-DMA + SCSI-2 Targets, SWIM + Dual FDHD GCR/MFM, and NuBus `8•24` `JMFB` Video.
 - **Full-System Verilator & Real-Hardware MiSTer Verification**:
   - 100% pass across all Critical and Non-Critical `Mac-IIfx.rom` POST diagnostics (`#84..#93`) and 48 kHz 4-voice ASC `BootBeep` chord.
-  - **System 6.0.7**, **System 7.1**, and **System 7.5.5** (`1, 2, 4, 8, 24 bpp`, `640×480` through `1152×870`, up to `128 MB` dual-rank SDRAM, RPU parity On/Off, dual 800 KB GCR + 1.44 MB MFM floppy boot & read/write, AppleCD 300 CD-ROM mount, *IIfx Serial Switch* Faster/Compatible toggle).
-  - **Apple A/UX 3.0.1bc (`SVR2 mc68030`)** booted via `344S0064-C` 32-bit Bus-Master SCSI-DMA and 68030 PMMU demand paging into multi-user root `CommandShell` and 32-bit Mac OS Finder environment.
+  - **System 6.0.7**, **System 7.1**, and **System 7.5.5** (`1, 2, 4, 8, 24 bpp`, `640×480` through `1152×870`, up to `128 MB` dual-rank SDRAM, RPU parity On/Off, 24-bit/32-bit addressing, dual 800 KB GCR + 1.44 MB MFM floppy boot & read/write, AppleCD 300 CD-ROM mount, *IIfx Serial Switch* Faster/Compatible toggle).
+  - **Apple A/UX 3.0.1bc (`SVR2 mc68030`)** booted via `344S0064-C` 32-bit Bus-Master SCSI-DMA and 68030 PMMU demand paging into multi-user root `CommandShell` and 32-bit Mac OS Finder environment, verified with C `libm`/`libc` floating-point tests and `fork()` `FSAVE`/`FRESTORE` context switching alongside PMMU page faults.
 
 ---
 
 ## License & Attribution
 
-This core is licensed under the **GNU General Public License v2.0 or later (`GPL-2.0-or-later`)**; see [`LICENSE`](LICENSE).
+This core is licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**; see [`LICENSE`](LICENSE).
 
-- **MC68030 CPU & PMMU (`rtl/cpu/ap68030/`)**: Adapted from Adrian Polkosnik's `GPL-2.0` [`AP68030`](https://github.com/apolkosnik/AP68030) core, with MLAB cache tag refactoring and collapsed sequential commit tasks for Cyclone V fit and 4-corner STA closure.
-- **VIA 6522 (`rtl/io/via6522.sv`) & Z8530 SCC (`rtl/io/z8530_scc.sv`)**: Adapted from Gideon Zweijtzer's `GPL-2.0` 6522 VIA implementation and open-source `GPL-2.0` Z8530 SCC RTL.
+- **MC68030 CPU & PMMU (`rtl/cpu/mc68030/`) & MC68882 FPU (`rtl/fpu/mc68882/`)**: Original clean-sheet SystemVerilog (`GPL-3.0-or-later`) written from Motorola `MC68030UM/AD`, `M68000PM/AD`, `MC68881UM/AD`, and IEEE-754 hardware documentation.
+- **VIA 6522 (`rtl/io/via6522.sv`) & Z8530 SCC (`rtl/io/z8530_scc.sv`)**: Adapted from Gideon Zweijtzer's `GPL-2.0-or-later` 6522 VIA implementation and open-source `GPL-2.0-or-later` Z8530 SCC RTL.
 - **MiSTer Framework (`sys/*`)**: Verbatim [`Template_MiSTer`](https://github.com/MiSTer-devel/Template_MiSTer) framework by Alexey Melnikov (Sorgelig) and MiSTer contributors.

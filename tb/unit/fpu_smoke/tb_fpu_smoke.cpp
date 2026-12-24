@@ -1,4 +1,4 @@
-// Comprehensive Verilator C++ testbench for MC68030 (ap030_top) + MC68882 (mc68882_top).
+// Comprehensive Verilator C++ testbench for MC68030 (mc68030_top) + MC68882 (mc68882_top).
 // Exercises real MC68030 + MC68882 machine-code programs across:
 //   1. FSAVE/FRESTORE Null ($0000), MC68882 Idle ($1F38, 56B), Busy ($1FD4, 212B) + Format Error
 //   2. FADD/FSUB/FMUL/FDIV/FSQRT/FABS/FNEG/FCMP/FTST/FSGLMUL/FSGLDIV across B/W/L/S/D/X/P + denormals
@@ -1160,7 +1160,7 @@ void run_suite5_conditionals_exceptions(FpuHarness &h) {
 	cb.fop_absl_to_fp(0x4004u, FMT_L, 0, 0x04); // FSQRT.L -9, FP0
 	cb.fmove_fp_to_absl(0, FMT_X, 0x5130u);     // FP0 must still be pi!
 
-	// Load QNaN into FP1 -> sets FPSR.NAN = 1; verify non-aware FUGT ($0A) & signaling FNGE ($1B) / BSUN trap!
+	// Load QNaN into FP1 -> sets FPSR.NAN = 1; verify non-aware FUGT ($0A) & signaling FBGT ($12) / BSUN trap (FNLT=$1B, FNGE=$1C)
 	cb.fop_absl_to_fp(0x4010u, FMT_X, 1, 0x00); // FMOVE.X QNaN, FP1 (NAN=1)
 	cb.moveq(4, 0);
 	cb.fscc(EA_DN(4), 0x0A);                    // FSUGT D4 (non-aware, NAN=1 -> true $FF, NO BSUN!)

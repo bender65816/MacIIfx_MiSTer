@@ -455,88 +455,6 @@ module iifx_machine
 			cpu_ipl_n_q <= cpu_ipl_n;
 	end
 
-`ifdef IIFX_USE_ORACLE_CPU
-	ap030_top #(
-		.PCREL_PROGRAM_SPACE(1),
-		.FAST_PORT(0),
-		.USE_CE(0)
-	) cpu (
-		.clk             (clk_40),
-		.ce              (1'b1),
-		.a               (cpu_a),
-		.fc              (cpu_fc),
-		.siz             (cpu_siz),
-		.rw              (cpu_rw),
-		.rmc_n           (cpu_rmc_n),
-		.as_n            (cpu_as_n),
-		.ds_n            (cpu_ds_n),
-		.dben_n          (),
-		.ecs_n           (),
-		.ocs_n           (),
-		.ciout_n         (cpu_ciout_n),
-		.cbreq_n         (cpu_cbreq_n),
-		.bus_oe          (),
-		.d_o             (cpu_do),
-		.d_oe            (),
-		.d_i             (cpu_di),
-		.dsack0_n        (cpu_dsack0_n),
-		.dsack1_n        (cpu_dsack1_n),
-		.sterm_n         (cpu_sterm_n),
-		.berr_n          (cpu_berr_n),
-		.halt_n          (cpu_halt_n),
-		.avec_n          (cpu_avec_n),
-		.ciin_n          (1'b1),
-		.cback_n         (cpu_cback_n),
-		.br_n            (1'b1),
-		.bg_n            (),
-		.bgack_n         (1'b1),
-		.ipl_n           (cpu_ipl_n_q),
-		.ipend_n         (),
-		.reset_n_i       (~reset),
-		.reset_n_oe      (cpu_reset_oe),
-		.cdis_n          (1'b1),
-		.mmudis_n        (1'b1),
-		.refill_n        (),
-		.status_n        (),
-		.fast_req        (),
-		.fast_addr       (),
-		.fast_fc         (),
-		.fast_rw         (),
-		.fast_ci         (),
-		.fast_burst      (),
-		.fast_be         (),
-		.fast_wdata      (),
-		.fast_match      (1'b0),
-		.fast_ready      (1'b0),
-		.fast_valid      (1'b0),
-		.fast_last       (1'b0),
-		.fast_word       (2'b00),
-		.fast_rdata      (32'h0),
-		.dbg_pc          (dbg_pc),
-		.dbg_sr          (),
-		.dbg_state       (),
-		.dbg_inst        (),
-		.tm_pop          (),
-		.tm_md           (),
-		.tm_ir           (),
-		.tm_q            (),
-		.tm_qn           (),
-		.tm_scan         (),
-		.tm_flush        (),
-		.fetch_stop_v    (1'b0),
-		.fetch_stop      (32'h0),
-		.fetch_scan_v    (1'b0),
-		.fetch_scan_to   (32'h0),
-		.dbg_halted      (),
-		.dbg_vbr         (),
-		.dbg_cacr        (),
-		.dbg_cache_clear (),
-		.snoop_we        (1'b0),
-		.snoop_addr      (32'h0),
-		.nmi_vec_nocache (1'b0),
-		.fetch_lazy      (1'b0)
-	);
-`else
 	mc68030_top #(
 		.CPU_MODEL           (2),
 		.ENABLE_PMMU         (1'b1),
@@ -592,7 +510,6 @@ module iifx_machine
 		.retire_sr    (),
 		.retire_regs  ()
 	);
-`endif
 
 	// CPU-Space & Aperture Decodes
 	wire is_cpu_space  = (cpu_fc == 3'b111);

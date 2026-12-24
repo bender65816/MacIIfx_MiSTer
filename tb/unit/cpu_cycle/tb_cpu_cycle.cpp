@@ -211,7 +211,6 @@ struct CycleExpect {
 	int iters;
 	double um_target;
 	double tol;
-	bool strict_oracle;
 };
 
 } // namespace
@@ -368,18 +367,18 @@ int main(int argc, char **argv) {
 	}
 
 	const CycleExpect tests[] = {
-		{"ADD.L D0,D1 (cached)",   0x14u, 32, 100, 2.0,  0.15, true},
-		{"MOVEQ #imm,D1 (cached)", 0x18u, 32, 100, 2.0,  0.15, true},
-		{"MULU.W D0,D1 (cached)",  0x1Cu,  8, 100, 28.0, 2.0,  false},
-		{"MULU.L D0,D1 (cached)",  0x20u,  8, 100, 44.0, 2.0,  false},
-		{"DIVU.W D0,D1 (cached)",  0x24u,  8, 100, 56.0, 12.0, false},
-		{"LSL.L #4,D1 (cached)",   0x28u, 32, 100, 4.0,  1.0,  false},
-		{"BFTST D1{4:8} (cached)", 0x2Cu, 16, 100, 6.0,  2.0,  false},
-		{"BFEXTU D1{4:8} (cached)",0x30u, 16, 100, 8.0,  2.0,  false},
-		{"DBT not-taken (cached)", 0x34u, 16, 100, 6.0,  2.0,  false},
-		{"MOVEM.L rd (D$ hit)",    0x3Cu,  8, 100, 12.0, 4.0,  false},
-		{"MOVEM.L rd (STERM)",     0x40u,  8, 100, 12.0, 4.0,  false},
-		{"MOVEM.L wr+ADD overlap", 0x44u,  8, 100, 12.0, 6.0,  false},
+		{"ADD.L D0,D1 (cached)",   0x14u, 32, 100, 2.0,  0.15},
+		{"MOVEQ #imm,D1 (cached)", 0x18u, 32, 100, 2.0,  0.15},
+		{"MULU.W D0,D1 (cached)",  0x1Cu,  8, 100, 28.0, 2.0},
+		{"MULU.L D0,D1 (cached)",  0x20u,  8, 100, 44.0, 2.0},
+		{"DIVU.W D0,D1 (cached)",  0x24u,  8, 100, 56.0, 12.0},
+		{"LSL.L #4,D1 (cached)",   0x28u, 32, 100, 4.0,  1.0},
+		{"BFTST D1{4:8} (cached)", 0x2Cu, 16, 100, 6.0,  2.0},
+		{"BFEXTU D1{4:8} (cached)",0x30u, 16, 100, 8.0,  2.0},
+		{"DBT not-taken (cached)", 0x34u, 16, 100, 6.0,  2.0},
+		{"MOVEM.L rd (D$ hit)",    0x3Cu,  8, 100, 12.0, 4.0},
+		{"MOVEM.L rd (STERM)",     0x40u,  8, 100, 12.0, 4.0},
+		{"MOVEM.L wr+ADD overlap", 0x44u,  8, 100, 12.0, 6.0},
 	};
 
 	std::printf("\nInstruction timing (net BCLKs/op after subtracting empty loop %u BCLKs):\n", base_total);
@@ -389,36 +388,21 @@ int main(int argc, char **argv) {
 			? static_cast<double>(raw - base_total) / static_cast<double>(t.unroll * t.iters)
 			: 0.0;
 		std::printf("  %-24s : %6.2f BCLKs  (MC68030UM ref ~%5.1f)\n", t.name, net, t.um_target);
-#ifdef DUT_CPU_ORACLE
-		if (t.strict_oracle && std::fabs(net - t.um_target) > t.tol) {
-			std::fprintf(stderr, "FAIL: %s = %.2f BCLKs (expected %.2f +- %.2f)\n",
-				t.name, net, t.um_target, t.tol);
-			failed = true;
-		}
-#else
 		if (std::fabs(net - t.um_target) > t.tol) {
 			std::fprintf(stderr, "FAIL: %s = %.2f BCLKs (MC68030UM target %.2f +- %.2f)\n",
 				t.name, net, t.um_target, t.tol);
 			failed = true;
 		}
-#endif
 	}
 
 	// DBRA taken measurement: total - (base_total + 100*MOVEQ(2)) / 3200
 	uint32_t db_raw = h.rd32(RESULTS_BASE + 0x38u);
 	double db_taken = static_cast<double>(db_raw - base_total - 200u) / 3200.0;
 	std::printf("  %-24s : %6.2f BCLKs  (MC68030UM ref ~  6.0)\n", "DBRA taken (cached)", db_taken);
-#ifdef DUT_CPU_ORACLE
-	if (db_taken <= 0.0 || db_taken > 20.0) {
-		std::fprintf(stderr, "FAIL: DBRA taken cycle count out of range: %.2f\n", db_taken);
-		failed = true;
-	}
-#else
 	if (std::fabs(db_taken - 6.0) > 2.0) {
 		std::fprintf(stderr, "FAIL: DBRA taken = %.2f BCLKs (MC68030UM target 6.0 +- 2.0)\n", db_taken);
 		failed = true;
 	}
-#endif
 
 	if (failed) return 1;
 	std::printf("\nPASS [cpu_cycle]: All Chapter 11 timing benchmarks completed\n");

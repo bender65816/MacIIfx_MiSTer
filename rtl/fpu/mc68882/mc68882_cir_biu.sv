@@ -1302,7 +1302,7 @@ module mc68882_cir_biu
 				if (cir_save_idle_go_w) pend_exc_valid_q <= 1'b0;
 			end
 
-			if (fsave_busy_end_rd_w || cir_rest_valid_hdr_w || (cir_ctrl_xab_w && !bus_wdata16_w[1])) begin
+			if (fsave_busy_end_rd_w || cir_rest_valid_hdr_w || (cir_ctrl_xab_w && (!bus_wdata16_w[1] || (biu_state_q == BIU_EXC_HOLD)))) begin
 				biu_state_q        <= BIU_IDLE;
 				exc_hold_is_post_q <= 1'b0;
 				exc_hold_is_mid_q  <= 1'b0;
@@ -1311,10 +1311,10 @@ module mc68882_cir_biu
 				xfer_to_buf_q      <= 1'b0;
 				post_exc_pend_q    <= 1'b0;
 				cond_bsun_trap_q   <= 1'b0;
+				pend_exc_valid_q   <= 1'b0;
 				if (fsave_busy_end_rd_w || cir_rest_valid_hdr_w) begin
 					cu_buf_valid_q   <= 1'b0;
 					commit_state_q   <= COMMIT_IDLE;
-					pend_exc_valid_q <= 1'b0;
 					in_null_q        <= cir_rest_valid_hdr_w ? frest_null_w : 1'b0;
 				end
 			end else if (cir_ctrl_xab_w) begin

@@ -42,18 +42,6 @@ enum CcMode : uint8_t {
 	CC_BF = 10, CC_MUL = 11, CC_DIV = 12, CC_CHK = 13, CC_CHK2 = 14
 };
 
-// Matches ap030_defs.svh ALU_*
-enum RefAluOp : uint8_t {
-	ALU_MOVE = 0, ALU_ADD = 1, ALU_ADDX = 2, ALU_SUB = 3, ALU_SUBX = 4,
-	ALU_CMP = 5, ALU_AND = 6, ALU_OR = 7, ALU_EOR = 8, ALU_NOT = 9,
-	ALU_NEG = 10, ALU_NEGX = 11, ALU_CLR = 12, ALU_TST = 13,
-	ALU_EXT = 14, ALU_EXTB = 15, ALU_SWAP = 16, ALU_TAS = 17,
-	ALU_ABCD = 18, ALU_SBCD = 19, ALU_NBCD = 20,
-	ALU_ASL = 21, ALU_ASR = 22, ALU_LSL = 23, ALU_LSR = 24,
-	ALU_ROL = 25, ALU_ROR = 26, ALU_ROXL = 27, ALU_ROXR = 28,
-	ALU_BTST = 29, ALU_BCHG = 30, ALU_BCLR = 31, ALU_BSET = 32
-};
-
 uint64_t g_checks = 0;
 uint64_t g_errors = 0;
 
@@ -83,7 +71,6 @@ void reset_dut(Vtb_cpu_eu* tb) {
 	tb->rf_d_we = 0;
 	tb->eu_op = EU_PASS_A;
 	tb->eu_cc_mode = CC_KEEP;
-	tb->ref_md_start = 0;
 	tick(tb);
 	tick(tb);
 	tb->reset = 0;
@@ -247,9 +234,9 @@ void test_regfile(Vtb_cpu_eu* tb, std::mt19937& rng) {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Integer ALU / Logic / Bit Ops vs ap030_alu oracle
+// 2. Integer ALU / Logic / Bit Ops vs MC68030 ISA reference
 // ---------------------------------------------------------------------------
-void test_alu_vs_oracle(Vtb_cpu_eu* tb, std::mt19937& rng) {
+void test_alu_ref(Vtb_cpu_eu* tb, std::mt19937& rng) {
 	reset_dut(tb);
 	const uint32_t edges[] = {
 		0x00000000u, 0x00000001u, 0x0000007Fu, 0x00000080u, 0x000000FFu,
@@ -257,34 +244,33 @@ void test_alu_vs_oracle(Vtb_cpu_eu* tb, std::mt19937& rng) {
 		0xFFFFFFFFu, 0x55555555u, 0xAAAAAAAAu, 0x12345678u, 0x89ABCDEFu
 	};
 
-	struct OpMap {
-		EuOp eu;
-		CcMode cc;
-		RefAluOp ref;
-		bool swap_ab; // ap030_alu computes b OP a; mc68030_eu computes a OP b
-		bool mask_ref_res;
-		const char* name;
+	auto msb_bit = [](uint32_t v, uint8_t sz) -> bool {
+		if (sz == SZ_BYTE) return ((v >> 7) & 1u) != 0;
+		if (sz == SZ_WORD) return ((v >> 15) & 1u) != 0;
+		return ((v >> 31) & 1u) != 0;
 	};
-	const OpMap ops[] = {
-		{EU_ADD,     CC_ADD,   ALU_ADD,  true,  true,  "ADD"},
-		{EU_ADDX,    CC_ADDX,  ALU_ADDX, true,  true,  "ADDX"},
-		{EU_SUB,     CC_SUB,   ALU_SUB,  true,  true,  "SUB"},
-		{EU_SUB_REV, CC_SUB,   ALU_SUB,  false, true,  "SUB_REV"},
-		{EU_SUBX,    CC_SUBX,  ALU_SUBX, true,  true,  "SUBX"},
-		{EU_CMP,     CC_CMP,   ALU_CMP,  true,  false, "CMP"},
-		{EU_NEG,     CC_SUB,   ALU_NEG,  true,  true,  "NEG"},
-		{EU_NEGX,    CC_SUBX,  ALU_NEGX, true,  true,  "NEGX"},
-		{EU_AND,     CC_LOGIC, ALU_AND,  true,  true,  "AND"},
-		{EU_OR,      CC_LOGIC, ALU_OR,   true,  true,  "OR"},
-		{EU_EOR,     CC_LOGIC, ALU_EOR,  true,  true,  "EOR"},
-		{EU_NOT,     CC_LOGIC, ALU_NOT,  true,  true,  "NOT"},
-		{EU_CLR,     CC_LOGIC, ALU_CLR,  true,  true,  "CLR"},
-		{EU_TST,     CC_LOGIC, ALU_TST,  false, false, "TST"},
-		{EU_PASS_A,  CC_LOGIC, ALU_MOVE, false, false, "PASS_A"},
+
+	const struct { EuOp eu; CcMode cc; const char* name; } ops[] = {
+		{EU_ADD,     CC_ADD,   "ADD"},
+		{EU_ADDX,    CC_ADDX,  "ADDX"},
+		{EU_SUB,     CC_SUB,   "SUB"},
+		{EU_SUB_REV, CC_SUB,   "SUB_REV"},
+		{EU_SUBX,    CC_SUBX,  "SUBX"},
+		{EU_CMP,     CC_CMP,   "CMP"},
+		{EU_NEG,     CC_SUB,   "NEG"},
+		{EU_NEGX,    CC_SUBX,  "NEGX"},
+		{EU_AND,     CC_LOGIC, "AND"},
+		{EU_OR,      CC_LOGIC, "OR"},
+		{EU_EOR,     CC_LOGIC, "EOR"},
+		{EU_NOT,     CC_LOGIC, "NOT"},
+		{EU_CLR,     CC_LOGIC, "CLR"},
+		{EU_TST,     CC_LOGIC, "TST"},
+		{EU_PASS_A,  CC_LOGIC, "PASS_A"},
 	};
 
 	for (const auto& om : ops) {
 		for (uint8_t sz = 0; sz <= 2; ++sz) {
+			uint32_t m = sz_mask(sz);
 			for (int i = 0; i < 400; ++i) {
 				uint32_t a = (i < 225) ? edges[i % 15] : rng();
 				uint32_t b = (i < 225) ? edges[(i / 15) % 15] : rng();
@@ -296,21 +282,63 @@ void test_alu_vs_oracle(Vtb_cpu_eu* tb, std::mt19937& rng) {
 				tb->eu_op_a = a;
 				tb->eu_op_b = b;
 				tb->eu_ccr_in = ccr;
-
-				tb->ref_alu_op = om.ref;
-				tb->ref_alu_size = sz;
-				tb->ref_alu_shcnt = 0;
-				tb->ref_alu_a = om.swap_ab ? b : a;
-				tb->ref_alu_b = om.swap_ab ? a : b;
-				tb->ref_alu_flags_in = ccr;
 				tb->eval();
 
-				if (om.mask_ref_res) {
-					check_eq(om.name, tb->eu_res_lo, tb->ref_alu_result);
-				} else {
-					check_eq(om.name, tb->eu_res_lo, a);
+				uint32_t am = a & m, bm = b & m;
+				uint32_t exp_res = a;
+				uint8_t exp_ccr = ccr;
+				bool x_in = (ccr & 0x10u) != 0;
+				bool z_in = (ccr & 0x04u) != 0;
+
+				auto calc_add = [&](uint32_t lhs, uint32_t rhs, bool cin, bool z_and) {
+					uint64_t sum = uint64_t(lhs) + uint64_t(rhs) + (cin ? 1ull : 0ull);
+					uint32_t r = uint32_t(sum) & m;
+					bool c = ((sum >> ((sz == SZ_BYTE) ? 8 : (sz == SZ_WORD) ? 16 : 32)) & 1ull) != 0;
+					bool n = msb_bit(r, sz);
+					bool z = (r == 0) && (!z_and || z_in);
+					bool v = (msb_bit(lhs, sz) == msb_bit(rhs, sz)) && (n != msb_bit(lhs, sz));
+					exp_res = r;
+					exp_ccr = (c ? 0x11u : 0u) | (n ? 8u : 0u) | (z ? 4u : 0u) | (v ? 2u : 0u);
+				};
+				auto calc_sub = [&](uint32_t lhs, uint32_t rhs, bool cin, bool z_and, bool keep_x, bool keep_a) {
+					uint64_t rhs_c = uint64_t(rhs) + (cin ? 1ull : 0ull);
+					uint32_t r = (lhs - uint32_t(rhs_c)) & m;
+					bool c = uint64_t(lhs) < rhs_c;
+					bool n = msb_bit(r, sz);
+					bool z = (r == 0) && (!z_and || z_in);
+					bool v = (msb_bit(lhs, sz) != msb_bit(rhs, sz)) && (n != msb_bit(lhs, sz));
+					exp_res = keep_a ? a : r;
+					uint8_t xbit = keep_x ? (ccr & 0x10u) : (c ? 0x10u : 0u);
+					exp_ccr = xbit | (n ? 8u : 0u) | (z ? 4u : 0u) | (v ? 2u : 0u) | (c ? 1u : 0u);
+				};
+				auto calc_logic = [&](uint32_t r, bool keep_a) {
+					exp_res = keep_a ? a : r;
+					bool n = msb_bit(r, sz);
+					bool z = (r == 0);
+					exp_ccr = (ccr & 0x10u) | (n ? 8u : 0u) | (z ? 4u : 0u);
+				};
+
+				switch (om.eu) {
+					case EU_ADD:     calc_add((sz == SZ_LONG) ? a : am, bm, false, false); break;
+					case EU_ADDX:    calc_add((sz == SZ_LONG) ? a : am, bm, x_in, true); break;
+					case EU_SUB:     calc_sub((sz == SZ_LONG) ? a : am, bm, false, false, false, false); break;
+					case EU_SUB_REV: calc_sub(bm, am, false, false, false, false); break;
+					case EU_SUBX:    calc_sub((sz == SZ_LONG) ? a : am, bm, x_in, true, false, false); break;
+					case EU_CMP:     calc_sub((sz == SZ_LONG) ? a : am, bm, false, false, true, true); break;
+					case EU_NEG:     calc_sub(0u, am, false, false, false, false); break;
+					case EU_NEGX:    calc_sub(0u, am, x_in, true, false, false); break;
+					case EU_AND:     calc_logic(am & bm, false); break;
+					case EU_OR:      calc_logic(am | bm, false); break;
+					case EU_EOR:     calc_logic(am ^ bm, false); break;
+					case EU_NOT:     calc_logic((~am) & m, false); break;
+					case EU_CLR:     calc_logic(0u, false); break;
+					case EU_TST:
+					case EU_PASS_A:  calc_logic(am, true); break;
+					default: break;
 				}
-				check_eq(om.name, tb->eu_ccr_out, tb->ref_alu_flags_out);
+
+				check_eq(om.name, tb->eu_res_lo, exp_res);
+				check_eq(om.name, tb->eu_ccr_out, exp_ccr);
 			}
 		}
 	}
@@ -320,42 +348,46 @@ void test_alu_vs_oracle(Vtb_cpu_eu* tb, std::mt19937& rng) {
 		uint32_t a = (i < 15) ? edges[i] : rng();
 		uint32_t b = rng();
 		uint8_t ccr = rng() & 0x1Fu;
+		uint8_t x = ccr & 0x10u;
 
 		// EXT.W
 		tb->eu_op = EU_EXT_W; tb->eu_op_size = SZ_WORD; tb->eu_cc_mode = CC_LOGIC;
 		tb->eu_op_a = a; tb->eu_ccr_in = ccr;
-		tb->ref_alu_op = ALU_EXT; tb->ref_alu_size = SZ_WORD; tb->ref_alu_b = a; tb->ref_alu_flags_in = ccr;
 		tb->eval();
-		check_eq("EXT_W_res", tb->eu_res_lo, tb->ref_alu_result);
-		check_eq("EXT_W_ccr", tb->eu_ccr_out, tb->ref_alu_flags_out);
+		uint32_t extw = (uint32_t)(uint16_t)(int16_t)(int8_t)(a & 0xFFu);
+		uint8_t extw_ccr = x | (((a >> 7) & 1u) ? 8u : 0u) | (((a & 0xFFu) == 0u) ? 4u : 0u);
+		check_eq("EXT_W_res", tb->eu_res_lo, extw);
+		check_eq("EXT_W_ccr", tb->eu_ccr_out, extw_ccr);
 
 		// EXT.L
 		tb->eu_op = EU_EXT_L; tb->eu_op_size = SZ_LONG; tb->eu_cc_mode = CC_LOGIC;
-		tb->ref_alu_op = ALU_EXT; tb->ref_alu_size = SZ_LONG;
 		tb->eval();
-		check_eq("EXT_L_res", tb->eu_res_lo, tb->ref_alu_result);
-		check_eq("EXT_L_ccr", tb->eu_ccr_out, tb->ref_alu_flags_out);
+		uint32_t extl = (uint32_t)(int32_t)(int16_t)(a & 0xFFFFu);
+		uint8_t extl_ccr = x | (((a >> 15) & 1u) ? 8u : 0u) | (((a & 0xFFFFu) == 0u) ? 4u : 0u);
+		check_eq("EXT_L_res", tb->eu_res_lo, extl);
+		check_eq("EXT_L_ccr", tb->eu_ccr_out, extl_ccr);
 
 		// EXTB.L
 		tb->eu_op = EU_EXTB_L; tb->eu_op_size = SZ_LONG; tb->eu_cc_mode = CC_LOGIC;
-		tb->ref_alu_op = ALU_EXTB; tb->ref_alu_size = SZ_LONG;
 		tb->eval();
-		check_eq("EXTB_L_res", tb->eu_res_lo, tb->ref_alu_result);
-		check_eq("EXTB_L_ccr", tb->eu_ccr_out, tb->ref_alu_flags_out);
+		uint32_t extbl = (uint32_t)(int32_t)(int8_t)(a & 0xFFu);
+		check_eq("EXTB_L_res", tb->eu_res_lo, extbl);
+		check_eq("EXTB_L_ccr", tb->eu_ccr_out, extw_ccr);
 
 		// SWAP
 		tb->eu_op = EU_SWAP; tb->eu_op_size = SZ_LONG; tb->eu_cc_mode = CC_LOGIC;
-		tb->ref_alu_op = ALU_SWAP; tb->ref_alu_size = SZ_LONG;
 		tb->eval();
-		check_eq("SWAP_res", tb->eu_res_lo, tb->ref_alu_result);
-		check_eq("SWAP_ccr", tb->eu_ccr_out, tb->ref_alu_flags_out);
+		uint32_t sw = ((a & 0xFFFFu) << 16) | (a >> 16);
+		uint8_t sw_ccr = x | (((sw >> 31) & 1u) ? 8u : 0u) | ((sw == 0u) ? 4u : 0u);
+		check_eq("SWAP_res", tb->eu_res_lo, sw);
+		check_eq("SWAP_ccr", tb->eu_ccr_out, sw_ccr);
 
 		// TAS
 		tb->eu_op = EU_TAS; tb->eu_op_size = SZ_BYTE; tb->eu_cc_mode = CC_LOGIC;
-		tb->ref_alu_op = ALU_TAS; tb->ref_alu_size = SZ_BYTE;
 		tb->eval();
-		check_eq("TAS_res", tb->eu_res_lo, tb->ref_alu_result);
-		check_eq("TAS_ccr", tb->eu_ccr_out, tb->ref_alu_flags_out);
+		uint32_t tas = (a & 0xFFu) | 0x80u;
+		check_eq("TAS_res", tb->eu_res_lo, tas);
+		check_eq("TAS_ccr", tb->eu_ccr_out, extw_ccr);
 
 		// PASS_B
 		tb->eu_op = EU_PASS_B; tb->eu_op_size = SZ_LONG; tb->eu_cc_mode = CC_KEEP;
@@ -366,86 +398,106 @@ void test_alu_vs_oracle(Vtb_cpu_eu* tb, std::mt19937& rng) {
 	}
 
 	// Single-bit ops: BTST, BSET, BCLR, BCHG (SZ_BYTE mod 8 and SZ_LONG mod 32)
-	const struct { EuOp eu; RefAluOp ref; const char* name; } bops[] = {
-		{EU_BTST, ALU_BTST, "BTST"},
-		{EU_BSET, ALU_BSET, "BSET"},
-		{EU_BCLR, ALU_BCLR, "BCLR"},
-		{EU_BCHG, ALU_BCHG, "BCHG"},
+	const struct { EuOp eu; const char* name; } bops[] = {
+		{EU_BTST, "BTST"},
+		{EU_BSET, "BSET"},
+		{EU_BCLR, "BCLR"},
+		{EU_BCHG, "BCHG"},
 	};
 	for (const auto& bo : bops) {
 		for (uint8_t sz : {SZ_BYTE, SZ_LONG}) {
+			uint32_t m = sz_mask(sz);
 			for (int bit = 0; bit < 64; ++bit) {
 				uint32_t a = rng();
 				uint8_t ccr = rng() & 0x1Fu;
 				tb->eu_op = bo.eu; tb->eu_op_size = sz; tb->eu_cc_mode = CC_BIT;
 				tb->eu_op_a = a; tb->eu_op_b = (uint32_t)bit; tb->eu_ccr_in = ccr;
-
-				tb->ref_alu_op = bo.ref; tb->ref_alu_size = sz;
-				tb->ref_alu_a = (sz == SZ_BYTE) ? (bit & 7) : (bit & 31);
-				tb->ref_alu_b = a; tb->ref_alu_flags_in = ccr;
 				tb->eval();
 
-				check_eq(bo.name, tb->eu_res_lo, tb->ref_alu_result);
-				check_eq(bo.name, tb->eu_ccr_out, tb->ref_alu_flags_out);
+				int bidx = (sz == SZ_BYTE) ? (bit & 7) : (bit & 31);
+				bool bval = ((a >> bidx) & 1u) != 0;
+				uint32_t bmask = 1u << bidx;
+				uint32_t exp_r = a & m;
+				if (bo.eu == EU_BSET) exp_r |= bmask;
+				else if (bo.eu == EU_BCLR) exp_r &= ~bmask;
+				else if (bo.eu == EU_BCHG) exp_r ^= bmask;
+				uint8_t exp_ccr = (ccr & ~0x04u) | (bval ? 0u : 0x04u);
+
+				check_eq(bo.name, tb->eu_res_lo, exp_r);
+				check_eq(bo.name, tb->eu_ccr_out, exp_ccr);
 			}
 		}
 	}
-	std::printf("[PASS] Integer ALU, logic, EXT/SWAP/TAS, single-bit ops vs oracle\n");
+	std::printf("[PASS] Integer ALU, logic, EXT/SWAP/TAS, single-bit ops vs MC68030 ISA\n");
 }
 
 // ---------------------------------------------------------------------------
 // 3. Exhaustive BCD (all 256 x 256 x 2 pairs) + PACK/UNPK
 // ---------------------------------------------------------------------------
 void test_bcd_pack_unpk(Vtb_cpu_eu* tb, std::mt19937& rng) {
+	auto ref_bcd = [](bool is_sub, uint8_t lhs, uint8_t rhs, uint8_t ccr, uint8_t& res_out) -> uint8_t {
+		uint8_t x = (ccr >> 4) & 1u;
+		uint8_t z_in = (ccr >> 2) & 1u;
+		uint32_t lo5 = (lhs & 0xFu) + (is_sub ? ((~rhs & 0xFu) + (1u - x)) : ((rhs & 0xFu) + x));
+		bool lo_adj = is_sub ? ((lo5 & 0x10u) == 0u) : (lo5 > 9u);
+		uint32_t raw10 = uint32_t(lhs) + (is_sub ? ((~uint32_t(rhs) & 0x3FFu) + (1u - x)) : (uint32_t(rhs) + x));
+		uint32_t cor10 = (raw10 + (lo_adj ? (is_sub ? 0x3FAu : 6u) : 0u)) & 0x3FFu;
+		bool abcd_c = ((cor10 >> 4) & 0x3Fu) > 9u;
+		bool hi_adj = is_sub ? (((raw10 >> 9) & 1u) != 0) : abcd_c;
+		uint8_t hi_fin = (((cor10 >> 4) & 0xFu) + (hi_adj ? (is_sub ? 0xAu : 6u) : 0u)) & 0xFu;
+		uint8_t res = uint8_t((hi_fin << 4) | (cor10 & 0xFu));
+		bool c = is_sub ? (((cor10 >> 9) & 1u) != 0) : abcd_c;
+		res_out = res;
+		return uint8_t((c ? 0x11u : 0u) | ((res & 0x80u) ? 8u : 0u) | ((z_in && (res == 0)) ? 4u : 0u));
+	};
+
 	tb->eu_op_size = SZ_BYTE;
 	tb->eu_cc_mode = CC_BCD;
-	tb->ref_alu_size = SZ_BYTE;
-	tb->ref_alu_shcnt = 0;
 
 	// ABCD: all 256 x 256 x 2
 	tb->eu_op = EU_ABCD;
-	tb->ref_alu_op = ALU_ABCD;
 	for (int x = 0; x < 2; ++x) {
 		for (int a = 0; a < 256; ++a) {
 			for (int b = 0; b < 256; ++b) {
 				uint8_t ccr = (x << 4) | (((a ^ b) & 1) << 2);
 				tb->eu_op_a = a; tb->eu_op_b = b; tb->eu_ccr_in = ccr;
-				tb->ref_alu_a = b; tb->ref_alu_b = a; tb->ref_alu_flags_in = ccr;
 				tb->eval();
-				check_eq("ABCD_res", tb->eu_res_lo, tb->ref_alu_result);
-				check_eq("ABCD_ccr", tb->eu_ccr_out, tb->ref_alu_flags_out);
+				uint8_t exp_r = 0;
+				uint8_t exp_c = ref_bcd(false, uint8_t(a), uint8_t(b), ccr, exp_r);
+				check_eq("ABCD_res", tb->eu_res_lo, exp_r);
+				check_eq("ABCD_ccr", tb->eu_ccr_out, exp_c);
 			}
 		}
 	}
 
 	// SBCD: all 256 x 256 x 2
 	tb->eu_op = EU_SBCD;
-	tb->ref_alu_op = ALU_SBCD;
 	for (int x = 0; x < 2; ++x) {
 		for (int a = 0; a < 256; ++a) {
 			for (int b = 0; b < 256; ++b) {
 				uint8_t ccr = (x << 4) | (((a + b) & 1) << 2);
 				tb->eu_op_a = a; tb->eu_op_b = b; tb->eu_ccr_in = ccr;
-				tb->ref_alu_a = b; tb->ref_alu_b = a; tb->ref_alu_flags_in = ccr;
 				tb->eval();
-				check_eq("SBCD_res", tb->eu_res_lo, tb->ref_alu_result);
-				check_eq("SBCD_ccr", tb->eu_ccr_out, tb->ref_alu_flags_out);
+				uint8_t exp_r = 0;
+				uint8_t exp_c = ref_bcd(true, uint8_t(a), uint8_t(b), ccr, exp_r);
+				check_eq("SBCD_res", tb->eu_res_lo, exp_r);
+				check_eq("SBCD_ccr", tb->eu_ccr_out, exp_c);
 			}
 		}
 	}
 
 	// NBCD: all 256 x 2 x 2
 	tb->eu_op = EU_NBCD;
-	tb->ref_alu_op = ALU_NBCD;
 	for (int x = 0; x < 2; ++x) {
 		for (int z = 0; z < 2; ++z) {
 			for (int a = 0; a < 256; ++a) {
 				uint8_t ccr = (x << 4) | (z << 2);
 				tb->eu_op_a = a; tb->eu_op_b = 0; tb->eu_ccr_in = ccr;
-				tb->ref_alu_a = 0; tb->ref_alu_b = a; tb->ref_alu_flags_in = ccr;
 				tb->eval();
-				check_eq("NBCD_res", tb->eu_res_lo, tb->ref_alu_result);
-				check_eq("NBCD_ccr", tb->eu_ccr_out, tb->ref_alu_flags_out);
+				uint8_t exp_r = 0;
+				uint8_t exp_c = ref_bcd(true, 0u, uint8_t(a), ccr, exp_r);
+				check_eq("NBCD_res", tb->eu_res_lo, exp_r);
+				check_eq("NBCD_ccr", tb->eu_ccr_out, exp_c);
 			}
 		}
 	}
@@ -476,29 +528,31 @@ void test_bcd_pack_unpk(Vtb_cpu_eu* tb, std::mt19937& rng) {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Shifts & Rotates across counts 0..63 and .B/.W/.L vs ap030_alu oracle
+// 4. Shifts & Rotates across counts 0..63 and .B/.W/.L vs MC68030 ISA reference
 // ---------------------------------------------------------------------------
-void test_shifts_vs_oracle(Vtb_cpu_eu* tb, std::mt19937& rng) {
+void test_shifts_ref(Vtb_cpu_eu* tb, std::mt19937& rng) {
 	const uint32_t samples[] = {
 		0x00000000u, 0x00000001u, 0x00000080u, 0x000000C0u, 0x000000FFu,
 		0x00007FFFu, 0x00008000u, 0x0000C000u, 0x0000FFFFu,
 		0x7FFFFFFFu, 0x80000000u, 0xC0000000u, 0xFFFFFFFFu,
 		0xA55AA55Au, 0x12345678u
 	};
-	const struct { EuOp eu; RefAluOp ref; const char* name; } sops[] = {
-		{EU_ASL,  ALU_ASL,  "ASL"},
-		{EU_ASR,  ALU_ASR,  "ASR"},
-		{EU_LSL,  ALU_LSL,  "LSL"},
-		{EU_LSR,  ALU_LSR,  "LSR"},
-		{EU_ROL,  ALU_ROL,  "ROL"},
-		{EU_ROR,  ALU_ROR,  "ROR"},
-		{EU_ROXL, ALU_ROXL, "ROXL"},
-		{EU_ROXR, ALU_ROXR, "ROXR"},
+	const struct { EuOp eu; const char* name; } sops[] = {
+		{EU_ASL,  "ASL"},
+		{EU_ASR,  "ASR"},
+		{EU_LSL,  "LSL"},
+		{EU_LSR,  "LSR"},
+		{EU_ROL,  "ROL"},
+		{EU_ROR,  "ROR"},
+		{EU_ROXL, "ROXL"},
+		{EU_ROXR, "ROXR"},
 	};
 
 	tb->eu_cc_mode = CC_SHIFT;
 	for (const auto& so : sops) {
 		for (uint8_t sz = 0; sz <= 2; ++sz) {
+			int w = (sz == SZ_BYTE) ? 8 : (sz == SZ_WORD) ? 16 : 32;
+			uint32_t m = sz_mask(sz);
 			for (int cnt = 0; cnt < 64; ++cnt) {
 				for (int si = 0; si < 16; ++si) {
 					uint32_t val = (si < 15) ? samples[si] : rng();
@@ -509,22 +563,76 @@ void test_shifts_vs_oracle(Vtb_cpu_eu* tb, std::mt19937& rng) {
 					tb->eu_op_a = val;
 					tb->eu_op_b = (uint32_t)cnt;
 					tb->eu_ccr_in = ccr;
-
-					tb->ref_alu_op = so.ref;
-					tb->ref_alu_size = sz;
-					tb->ref_alu_shcnt = (uint8_t)cnt;
-					tb->ref_alu_a = 0;
-					tb->ref_alu_b = val;
-					tb->ref_alu_flags_in = ccr;
 					tb->eval();
 
-					check_eq(so.name, tb->eu_res_lo, tb->ref_alu_result);
-					check_eq(so.name, tb->eu_ccr_out, tb->ref_alu_flags_out);
+					uint32_t v = val & m;
+					bool x_in = (ccr & 0x10u) != 0;
+					bool x_out = x_in, c_out = false, v_out = false;
+					uint32_t r = v;
+
+					if (so.eu == EU_ASL || so.eu == EU_LSL) {
+						bool orig_msb = ((v >> (w - 1)) & 1u) != 0;
+						for (int k = 0; k < cnt; ++k) {
+							c_out = ((r >> (w - 1)) & 1u) != 0;
+							r = (r << 1) & m;
+							if (((r >> (w - 1)) & 1u) != (orig_msb ? 1u : 0u)) v_out = true;
+						}
+						if (cnt == 0) { c_out = false; v_out = false; }
+						else { x_out = c_out; if (so.eu == EU_LSL) v_out = false; }
+					} else if (so.eu == EU_ASR || so.eu == EU_LSR) {
+						uint32_t fill = (so.eu == EU_ASR && ((v >> (w - 1)) & 1u)) ? (1u << (w - 1)) : 0u;
+						for (int k = 0; k < cnt; ++k) {
+							c_out = (r & 1u) != 0;
+							r = (r >> 1) | fill;
+						}
+						if (cnt == 0) c_out = false;
+						else x_out = c_out;
+					} else if (so.eu == EU_ROL) {
+						for (int k = 0; k < cnt; ++k) {
+							bool b = ((r >> (w - 1)) & 1u) != 0;
+							r = ((r << 1) | (b ? 1u : 0u)) & m;
+							c_out = b;
+						}
+						if (cnt == 0) c_out = false;
+					} else if (so.eu == EU_ROR) {
+						for (int k = 0; k < cnt; ++k) {
+							bool b = (r & 1u) != 0;
+							r = (r >> 1) | (b ? (1u << (w - 1)) : 0u);
+							c_out = b;
+						}
+						if (cnt == 0) c_out = false;
+					} else if (so.eu == EU_ROXL) {
+						bool xbit = x_in;
+						for (int k = 0; k < cnt; ++k) {
+							bool msb = ((r >> (w - 1)) & 1u) != 0;
+							r = ((r << 1) | (xbit ? 1u : 0u)) & m;
+							xbit = msb;
+						}
+						x_out = xbit;
+						c_out = xbit;
+					} else if (so.eu == EU_ROXR) {
+						bool xbit = x_in;
+						for (int k = 0; k < cnt; ++k) {
+							bool lsb = (r & 1u) != 0;
+							r = (r >> 1) | (xbit ? (1u << (w - 1)) : 0u);
+							xbit = lsb;
+						}
+						x_out = xbit;
+						c_out = xbit;
+					}
+
+					bool n_out = ((r >> (w - 1)) & 1u) != 0;
+					bool z_out = (r == 0);
+					uint8_t exp_ccr = (x_out ? 0x10u : 0u) | (n_out ? 8u : 0u) |
+					                  (z_out ? 4u : 0u) | (v_out ? 2u : 0u) | (c_out ? 1u : 0u);
+
+					check_eq(so.name, tb->eu_res_lo, r);
+					check_eq(so.name, tb->eu_ccr_out, exp_ccr);
 				}
 			}
 		}
 	}
-	std::printf("[PASS] All 8 shifts/rotates x 3 sizes x 64 counts (24,576 vectors) vs oracle\n");
+	std::printf("[PASS] All 8 shifts/rotates x 3 sizes x 64 counts (24,576 vectors) vs MC68030 ISA\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -848,18 +956,29 @@ void test_movem_and_cc(Vtb_cpu_eu* tb) {
 }
 
 // ---------------------------------------------------------------------------
-// 8. Iterative Radix-4 Booth MUL & Non-Restoring 64/32 DIV vs ap030_muldiv
+// 8. Iterative Radix-4 Booth MUL & Non-Restoring 64/32 DIV vs MC68030 ISA
 // ---------------------------------------------------------------------------
-void test_muldiv_vs_oracle(Vtb_cpu_eu* tb, std::mt19937& rng) {
+void test_muldiv_ref(Vtb_cpu_eu* tb, std::mt19937& rng) {
 	reset_dut(tb);
 
 	auto run_mul = [&](uint8_t sz, bool sgn, bool is64, bool hold_start,
 	                   uint32_t a, uint32_t b, uint8_t ccr) {
-		// Launch oracle ap030_muldiv
-		uint32_t oa = (sz == SZ_WORD) ? (sgn ? (uint32_t)(int32_t)(int16_t)b : (b & 0xFFFFu)) : b;
-		uint32_t ol = (sz == SZ_WORD) ? (sgn ? (uint32_t)(int32_t)(int16_t)a : (a & 0xFFFFu)) : a;
-		tb->ref_md_start = 1; tb->ref_md_is_div = 0; tb->ref_md_sign = sgn;
-		tb->ref_md_op_a = oa; tb->ref_md_op_lo = ol; tb->ref_md_op_hi = 0;
+		uint64_t prod64 = 0;
+		if (sz == SZ_WORD) {
+			if (sgn) {
+				int64_t sa = int16_t(a & 0xFFFFu);
+				int64_t sb = int16_t(b & 0xFFFFu);
+				prod64 = uint64_t(sa * sb);
+			} else {
+				prod64 = uint64_t(a & 0xFFFFu) * uint64_t(b & 0xFFFFu);
+			}
+		} else if (sgn) {
+			prod64 = uint64_t(int64_t(int32_t(a)) * int64_t(int32_t(b)));
+		} else {
+			prod64 = uint64_t(a) * uint64_t(b);
+		}
+		uint32_t ref_lo = uint32_t(prod64 & 0xFFFFFFFFull);
+		uint32_t ref_hi = uint32_t(prod64 >> 32);
 
 		// Launch DUT EU_MUL_START
 		tb->eu_op = EU_MUL_START; tb->eu_op_size = sz; tb->eu_cc_mode = CC_KEEP;
@@ -869,41 +988,28 @@ void test_muldiv_vs_oracle(Vtb_cpu_eu* tb, std::mt19937& rng) {
 		check_eq("MUL_start_busy", tb->eu_busy, 1u);
 
 		tick(tb);
-		tb->ref_md_start = 0;
-
 		int cycles = 1;
-		uint32_t ref_lo = 0, ref_hi = 0;
-		bool ref_done = false;
 		if (!hold_start) tb->eu_op = EU_MUL_DONE;
 
 		while (cycles < 64) {
-			if (tb->ref_md_done) { ref_done = true; ref_lo = tb->ref_md_res_lo; ref_hi = tb->ref_md_res_hi; }
 			if (!tb->eu_busy) break;
 			tick(tb);
 			++cycles;
 		}
 		if (hold_start) {
-			// Advance from MD_DONE_HOLD to EU_MUL_DONE (Pattern 2)
 			tick(tb);
 			tb->eu_op = EU_MUL_DONE;
 			tb->eval();
-			if (tb->ref_md_done) { ref_done = true; ref_lo = tb->ref_md_res_lo; ref_hi = tb->ref_md_res_hi; }
-		}
-		while (!ref_done) {
-			tick(tb);
-			if (tb->ref_md_done) { ref_done = true; ref_lo = tb->ref_md_res_lo; ref_hi = tb->ref_md_res_hi; }
 		}
 		tb->eu_cc_mode = CC_MUL;
 		tb->eval();
 
-		// Check cycle timing budget (17 iterations -> 17 cycles)
 		check_eq("MUL_cycles_ok", (cycles >= 14 && cycles <= 26) ? 1u : 0u, 1u);
 		check_eq("MUL_res_lo", tb->eu_res_lo, ref_lo);
 		if (sz == SZ_LONG) {
 			check_eq("MUL_res_hi", tb->eu_res_hi, ref_hi);
 		}
 
-		// Verify CCR flags
 		bool exp_n, exp_z, exp_v;
 		if (sz == SZ_LONG && is64) {
 			exp_n = (ref_hi >> 31) != 0;
@@ -921,7 +1027,6 @@ void test_muldiv_vs_oracle(Vtb_cpu_eu* tb, std::mt19937& rng) {
 		uint8_t exp_ccr = (ccr & 0x10u) | (exp_n ? 8u : 0u) | (exp_z ? 4u : 0u) | (exp_v ? 2u : 0u);
 		check_eq("MUL_ccr", tb->eu_ccr_out, exp_ccr);
 
-		// Verify EU_RES_HI routes high product
 		tb->eu_op = EU_RES_HI; tb->eu_cc_mode = CC_KEEP; tb->eval();
 		if (sz == SZ_LONG) check_eq("MUL_EU_RES_HI", tb->eu_res_lo, ref_hi);
 	};
@@ -946,26 +1051,48 @@ void test_muldiv_vs_oracle(Vtb_cpu_eu* tb, std::mt19937& rng) {
 		check_eq("DIV_nz_flag", tb->eu_div_zero, 0u);
 		check_eq("DIV_start_busy", tb->eu_busy, 1u);
 
-		// Launch oracle ap030_muldiv
-		uint32_t md_a  = (sz == SZ_WORD) ? (sgn ? (uint32_t)(int32_t)(int16_t)dvr : (dvr & 0xFFFFu)) : dvr;
-		uint32_t md_lo = lo;
-		uint32_t md_hi = (sz == SZ_WORD) ? (sgn && (lo >> 31) ? 0xFFFFFFFFu : 0u) :
-		                 (is64 ? hi : (sgn && (lo >> 31) ? 0xFFFFFFFFu : 0u));
-		tb->ref_md_start = 1; tb->ref_md_is_div = 1; tb->ref_md_sign = sgn;
-		tb->ref_md_op_a = md_a; tb->ref_md_op_lo = md_lo; tb->ref_md_op_hi = md_hi;
+		// Pure 64/32 reference division
+		uint32_t ref_q = 0, ref_r = 0;
+		bool exp_ovf = false;
+		if (sgn) {
+			int64_t dvd = (sz == SZ_WORD || !is64)
+				? int64_t(int32_t(lo))
+				: int64_t((uint64_t(hi) << 32) | lo);
+			int64_t dv = (sz == SZ_WORD) ? int64_t(int16_t(dvr & 0xFFFFu)) : int64_t(int32_t(dvr));
+			bool q_neg = (dvd < 0) ^ (dv < 0);
+			bool r_neg = (dvd < 0);
+			uint64_t udvd = (dvd < 0) ? (0ull - uint64_t(dvd)) : uint64_t(dvd);
+			uint64_t udv  = (dv < 0)  ? (0ull - uint64_t(dv))  : uint64_t(dv);
+			uint64_t uq = udvd / udv;
+			uint64_t ur = udvd % udv;
+			if (sz == SZ_WORD) {
+				if (q_neg ? (uq > 0x8000ull) : (uq > 0x7FFFull)) exp_ovf = true;
+			} else {
+				if (q_neg ? (uq > 0x80000000ull) : (uq > 0x7FFFFFFFull)) exp_ovf = true;
+			}
+			ref_q = q_neg ? uint32_t(0u - uint32_t(uq)) : uint32_t(uq);
+			ref_r = r_neg ? uint32_t(0u - uint32_t(ur)) : uint32_t(ur);
+		} else {
+			uint64_t udvd = (sz == SZ_WORD || !is64)
+				? uint64_t(lo)
+				: ((uint64_t(hi) << 32) | lo);
+			uint64_t udv = (sz == SZ_WORD) ? uint64_t(dvr & 0xFFFFu) : uint64_t(dvr);
+			uint64_t uq = udvd / udv;
+			uint64_t ur = udvd % udv;
+			if (sz == SZ_WORD) {
+				if (uq > 0xFFFFull) exp_ovf = true;
+			} else {
+				if (uq > 0xFFFFFFFFull) exp_ovf = true;
+			}
+			ref_q = uint32_t(uq);
+			ref_r = uint32_t(ur);
+		}
 
 		tick(tb);
-		tb->ref_md_start = 0;
-
 		int cycles = 1;
-		uint32_t ref_q = 0, ref_r = 0;
-		bool ref_ovf = false, ref_done = false;
 		if (!hold_start) tb->eu_op = EU_DIV_DONE;
 
 		while (cycles < 64) {
-			if (tb->ref_md_done) {
-				ref_done = true; ref_q = tb->ref_md_res_lo; ref_r = tb->ref_md_res_hi; ref_ovf = tb->ref_md_ovf;
-			}
 			if (!tb->eu_busy) break;
 			tick(tb);
 			++cycles;
@@ -974,28 +1101,10 @@ void test_muldiv_vs_oracle(Vtb_cpu_eu* tb, std::mt19937& rng) {
 			tick(tb);
 			tb->eu_op = EU_DIV_DONE;
 			tb->eval();
-			if (tb->ref_md_done) {
-				ref_done = true; ref_q = tb->ref_md_res_lo; ref_r = tb->ref_md_res_hi; ref_ovf = tb->ref_md_ovf;
-			}
-		}
-		while (!ref_done) {
-			tick(tb);
-			if (tb->ref_md_done) {
-				ref_done = true; ref_q = tb->ref_md_res_lo; ref_r = tb->ref_md_res_hi; ref_ovf = tb->ref_md_ovf;
-			}
 		}
 		tb->eu_cc_mode = CC_DIV;
 		tb->eval();
 
-		bool exp_ovf = ref_ovf;
-		if (sz == SZ_WORD) {
-			if (sgn) {
-				int32_t sq = (int32_t)ref_q;
-				if (sq < -32768 || sq > 32767) exp_ovf = true;
-			} else {
-				if ((ref_q >> 16) != 0) exp_ovf = true;
-			}
-		}
 		check_eq("DIV_ovf", tb->eu_div_ovf, exp_ovf ? 1u : 0u);
 		if (exp_ovf) {
 			uint8_t exp_ccr = (ccr & 0x10u) | 0x0Au; // N=1, Z=0, V=1, C=0
@@ -1093,7 +1202,7 @@ void test_muldiv_vs_oracle(Vtb_cpu_eu* tb, std::mt19937& rng) {
 		}
 		run_div(sz, sgn, is64, hold, hi, lo, dvr, rng() & 0x1Fu);
 	}
-	std::printf("[PASS] Iterative Radix-4 Booth MUL (2,864) & Non-Restoring 64/32 DIV (2,020) vs oracle\n");
+	std::printf("[PASS] Iterative Radix-4 Booth MUL (2,864) & Non-Restoring 64/32 DIV (2,020) vs MC68030 ISA\n");
 }
 
 } // namespace
@@ -1104,13 +1213,13 @@ int main(int argc, char** argv) {
 	std::mt19937 rng(0x68030202u);
 
 	test_regfile(tb, rng);
-	test_alu_vs_oracle(tb, rng);
+	test_alu_ref(tb, rng);
 	test_bcd_pack_unpk(tb, rng);
-	test_shifts_vs_oracle(tb, rng);
+	test_shifts_ref(tb, rng);
 	test_bitfields(tb, rng);
 	test_chk_chk2(tb, rng);
 	test_movem_and_cc(tb);
-	test_muldiv_vs_oracle(tb, rng);
+	test_muldiv_ref(tb, rng);
 
 	delete tb;
 

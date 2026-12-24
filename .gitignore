@@ -45,3 +45,6 @@ tb/**/sim_*
 .DS_Store
 tb/**/build/
 tb/system/obj_dir/
+.qnext/
+__pycache__/
+*.pyc
