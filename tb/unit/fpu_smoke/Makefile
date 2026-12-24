@@ -26,7 +26,11 @@ RTL_SRCS := \
 endif
 
 RTL_SRCS += \
-	$(ROOT)/rtl/fpu/mc68882_top.sv \
+	$(ROOT)/rtl/fpu/mc68882/mc68882_pkg.sv \
+	$(ROOT)/rtl/fpu/mc68882/mc68882_reg_rom.sv \
+	$(ROOT)/rtl/fpu/mc68882/mc68882_apu.sv \
+	$(ROOT)/rtl/fpu/mc68882/mc68882_cir_biu.sv \
+	$(ROOT)/rtl/fpu/mc68882/mc68882_top.sv \
 	tb_fpu_smoke.sv
 
 VFLAGS := -Wall --cc --exe --build -j 4 \
@@ -34,7 +38,7 @@ VFLAGS := -Wall --cc --exe --build -j 4 \
 	-I$(ROOT)/tb/oracle/ap68030 \
 	-I$(ROOT)/tb/oracle/ap68030/core \
 	-I$(ROOT)/rtl/cpu/mc68030 \
-	-I$(ROOT)/rtl/fpu \
+	-I$(ROOT)/rtl/fpu/mc68882 \
 	--top-module tb_fpu_smoke \
 	-CFLAGS "-O2 -std=c++17 -Wall -Wextra"
 
@@ -44,7 +48,7 @@ endif
 
 all: obj_dir/Vtb_fpu_smoke
 
-obj_dir/Vtb_fpu_smoke: $(RTL_SRCS) $(wildcard $(ROOT)/rtl/cpu/mc68030/rom/*.memh) tb_fpu_smoke.cpp $(ROOT)/rtl/fpu/mc68882_ext.svh
+obj_dir/Vtb_fpu_smoke: $(RTL_SRCS) $(wildcard $(ROOT)/rtl/cpu/mc68030/rom/*.memh) $(wildcard $(ROOT)/rtl/fpu/mc68882/rom/*.memh) tb_fpu_smoke.cpp
 	$(VERILATOR) $(VFLAGS) $(RTL_SRCS) tb_fpu_smoke.cpp
 
 run: obj_dir/Vtb_fpu_smoke

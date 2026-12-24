@@ -224,7 +224,7 @@ module tb_fpu_smoke (
 		.fpu_dsack1_n (fpu_dsack1_n)
 	);
 
-	assign fpu_busy_mon = (u_fpu.biu_state == 5'd11); // BIU_EXEC_EXT
+	assign fpu_busy_mon = u_fpu.apu_busy;
 
 	// 64 KB Behavioral 32-bit RAM ($0000_0000..$0000_FFFF)
 	reg [31:0] ram [0:16383];

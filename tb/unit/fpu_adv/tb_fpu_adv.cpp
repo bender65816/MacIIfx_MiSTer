@@ -207,9 +207,19 @@ static void emit_fsave_an(std::vector<uint16_t> &p, int an) {
 	p.push_back(static_cast<uint16_t>(0xF310 | an));
 }
 
+static void emit_fsave_predec(std::vector<uint16_t> &p, int an) {
+	// FSAVE -(An): 1111 001 100 100 An
+	p.push_back(static_cast<uint16_t>(0xF320 | an));
+}
+
 static void emit_frestore_an(std::vector<uint16_t> &p, int an) {
 	// FRESTORE (An): 1111 001 101 010 An
 	p.push_back(static_cast<uint16_t>(0xF350 | an));
+}
+
+static void emit_frestore_postinc(std::vector<uint16_t> &p, int an) {
+	// FRESTORE (An)+: 1111 001 101 011 An
+	p.push_back(static_cast<uint16_t>(0xF358 | an));
 }
 
 static void emit_fmovecr(std::vector<uint16_t> &p, uint8_t rom_idx, int fp_dst) {
@@ -230,10 +240,14 @@ static void emit_fsincos_fp(std::vector<uint16_t> &p, int fp_src, int fp_cos, in
 	p.push_back(static_cast<uint16_t>((fp_src << 10) | (fp_sin << 7) | 0x30 | (fp_cos & 7)));
 }
 
-static void emit_fmove_mem_to_fp(std::vector<uint16_t> &p, uint8_t fmt, int an, int fp_dst) {
-	// FMOVE.<fmt> (An), FPdst: 0xF210 | an, 0x4000 | (fmt << 10) | (fp_dst << 7)
+static void emit_fop_mem_to_fp(std::vector<uint16_t> &p, uint8_t op, uint8_t fmt, int an, int fp_dst) {
+	// F<op>.<fmt> (An), FPdst: 0xF210 | an, 0x4000 | (fmt << 10) | (fp_dst << 7) | op
 	p.push_back(static_cast<uint16_t>(0xF210 | an));
-	p.push_back(static_cast<uint16_t>(0x4000 | (fmt << 10) | (fp_dst << 7)));
+	p.push_back(static_cast<uint16_t>(0x4000 | (fmt << 10) | (fp_dst << 7) | (op & 0x7F)));
+}
+
+static void emit_fmove_mem_to_fp(std::vector<uint16_t> &p, uint8_t fmt, int an, int fp_dst) {
+	emit_fop_mem_to_fp(p, 0x00, fmt, an, fp_dst);
 }
 
 static void emit_fmove_fp_to_mem(std::vector<uint16_t> &p, uint8_t fmt, int fp_src, int an, uint8_t kfactor = 0) {
@@ -384,6 +398,64 @@ int main(int argc, char **argv) {
 		emit_fop_fp_fp(p, 0x20, 1, 0); // FDIV FP1, FP0 -> DZ trap
 		bool ok = tb.run_program(p);
 		tb.check("FDIV_zero_vec50", ok && tb.ram_read32(MAILBOX_EXC) == 50);
+	}
+
+	// 6. Large-exp-delta FREM.X (exp_delta = 28668) un-preempted & preempted by FSAVE/FRESTORE
+	for (int preempt = 0; preempt <= 2; preempt++) {
+		std::vector<uint16_t> p;
+		// Write operand A at DATA_BASE+0x00 and operand B at DATA_BASE+0x10
+		emit_lea_abs(p, 0, DATA_BASE);
+		// MOVE.L #imm, (A0)+ : 0x20FC
+		auto emit_movel_a0inc = [&](uint32_t v) {
+			p.push_back(0x20FC);
+			p.push_back(static_cast<uint16_t>(v >> 16));
+			p.push_back(static_cast<uint16_t>(v & 0xFFFF));
+		};
+		emit_movel_a0inc(0x7FFD0000u);
+		emit_movel_a0inc(0xE35FA931u);
+		emit_movel_a0inc(0xA0000000u);
+		emit_movel_a0inc(0x00000000u);
+		emit_movel_a0inc(0x90010000u);
+		emit_movel_a0inc(0xABCC7711u);
+		emit_movel_a0inc(0x8461CEFDu);
+
+		emit_lea_abs(p, 0, DATA_BASE + 0x00);
+		emit_lea_abs(p, 1, DATA_BASE + 0x10);
+		emit_lea_abs(p, 2, DATA_BASE + 0x400);
+		emit_lea_abs(p, 4, DATA_BASE + 0x20);
+		emit_lea_abs(p, 5, DATA_BASE + 0x30);
+
+		emit_fmove_mem_to_fp(p, 2 /* .X */, 0, 0);
+		emit_fop_mem_to_fp(p, 0x25 /* FREM */, 2 /* .X */, 1, 0);
+		if (preempt) {
+			if (preempt == 2) {
+				for (int n = 0; n < 60; n++) p.push_back(0x4E71); // NOP: enter fmod_fast_q loop
+			}
+			emit_fsave_predec(p, 2);
+			p.push_back(0x42A2); // CLR.L -(A2)
+			emit_frestore_postinc(p, 2);
+			emit_frestore_postinc(p, 2);
+		}
+		emit_fmove_fp_to_mem(p, 2 /* .X */, 0, 4);
+		emit_fmove_ctrl_to_mem(p, 2 /* FPSR */, 5);
+
+		bool ok = tb.run_program(p, 200000);
+		uint32_t w0 = tb.ram_read32(DATA_BASE + 0x20);
+		uint32_t w1 = tb.ram_read32(DATA_BASE + 0x24);
+		uint32_t w2 = tb.ram_read32(DATA_BASE + 0x28);
+		uint32_t fpsr = tb.ram_read32(DATA_BASE + 0x30);
+		bool busy_frame_ok = (preempt == 0) || ((tb.ram_read32(DATA_BASE + 0x400 - 216) >> 16) == 0x1FD4u);
+		static uint32_t exp_fpsr = 0;
+		if (preempt == 0) exp_fpsr = fpsr;
+		bool match = ok && busy_frame_ok && (w0 == 0x90000000u) && (w1 == 0xA0ACF842u) && (w2 == 0xFB636FFCu) &&
+		             ((fpsr & 0x0FFF00FFu) == (exp_fpsr & 0x0FFF00FFu)) && ((fpsr & 0x0F000000u) == 0x08000000u);
+		if (!match) {
+			std::printf("FREM_8D(%d) got=%08X_%08X_%08X FPSR=%08X exp_FPSR=%08X busy=%d\n",
+			            preempt, w0, w1, w2, fpsr, exp_fpsr, busy_frame_ok ? 1 : 0);
+		}
+		tb.check(preempt == 0 ? "FREM_8D_unpreempt"
+		       : (preempt == 1 ? "FREM_8D_preempt_fsave_frestore" : "FREM_8D_mid_fmod_fsave_frestore"),
+		         match);
 	}
 
 	std::printf("fpu_adv: %d passed, %d failed\n", tb.pass_cnt, tb.fail_cnt);

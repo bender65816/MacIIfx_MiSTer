@@ -13,7 +13,11 @@ module iifx_machine
 	input  wire         [2:0] cfg_ram_size_sel,
 	input  wire         [2:0] cfg_monitor_sense,
 	input  wire               cfg_rpu_enable,
-	input  wire               cfg_addr32_en = 1'b0,
+	input  wire               cfg_addr32_en
+`ifdef VERILATOR
+	                                        = 1'b0
+`endif
+	,
 	input  wire        [32:0] host_timestamp,
 
 	// ROM loader (clk_40 domain: boot0.rom 512 KB System ROM + boot1.rom 16/32 KB 8-24 DeclROM)

@@ -18,7 +18,14 @@ set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/mc68030/mc68030_cache_biu
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/mc68030/mc68030_top.sv
 
 # MC68882 FPU
-set_global_assignment -name SYSTEMVERILOG_FILE rtl/fpu/mc68882_top.sv
+set_global_assignment -name SOURCE_FILE        rtl/fpu/mc68882/rom/mc68882_ucode.memh
+set_global_assignment -name SOURCE_FILE        rtl/fpu/mc68882/rom/mc68882_ctrl.memh
+set_global_assignment -name SOURCE_FILE        rtl/fpu/mc68882/rom/mc68882_const.memh
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/fpu/mc68882/mc68882_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/fpu/mc68882/mc68882_reg_rom.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/fpu/mc68882/mc68882_apu.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/fpu/mc68882/mc68882_cir_biu.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/fpu/mc68882/mc68882_top.sv
 
 # Clocks, OSS & BIU30
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/bus/iifx_clocks.sv

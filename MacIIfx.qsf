@@ -52,7 +52,7 @@ set_global_assignment -name ALM_REGISTER_PACKING_EFFORT MEDIUM
 set_global_assignment -name STATE_MACHINE_PROCESSING "USER-ENCODED"
 set_global_assignment -name OPTIMIZE_HOLD_TIMING "ALL PATHS"
 set_global_assignment -name OPTIMIZE_MULTI_CORNER_TIMING ON
-set_global_assignment -name SEED 21
+set_global_assignment -name SEED 8
 
 set_global_assignment -name VERILOG_MACRO "MISTER_DISABLE_ADAPTIVE=1"
 set_global_assignment -name VERILOG_MACRO "MISTER_DISABLE_ALSA=1"
@@ -61,7 +61,7 @@ set_global_assignment -name VERILOG_MACRO "MISTER_DISABLE_VGA_OSD=1"
 set_global_assignment -name VERILOG_MACRO "MISTER_DOWNSCALE_NN=1"
 
 set_global_assignment -name SEARCH_PATH rtl/cpu/mc68030
-set_global_assignment -name SEARCH_PATH rtl/fpu
+set_global_assignment -name SEARCH_PATH rtl/fpu/mc68882
 
 source sys/sys.tcl
 source sys/sys_analog.tcl
@@ -86,6 +86,7 @@ set_instance_assignment -name OPTIMIZATION_TECHNIQUE BALANCED -to "emu:emu|iifx_
 set_instance_assignment -name AUTO_RESOURCE_SHARING OFF -to "emu:emu|iifx_machine:machine|mc68030_top:cpu"
 set_instance_assignment -name OPTIMIZATION_TECHNIQUE SPEED -to "emu:emu|iifx_machine:machine|mc68030_top:cpu|mc68030_cache_biu:u_cache_biu"
 set_instance_assignment -name OPTIMIZATION_TECHNIQUE BALANCED -to "emu:emu|iifx_machine:machine|mc68882_top:fpu"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING ON -to "emu:emu|iifx_machine:machine|mc68882_top:fpu"
 set_instance_assignment -name OPTIMIZATION_TECHNIQUE SPEED -to "emu:emu|iifx_machine:machine|nubus_jmfb_824:video_824"
 set_instance_assignment -name AUTO_RESOURCE_SHARING OFF -to "emu:emu|iifx_machine:machine|nubus_jmfb_824:video_824"
 set_global_assignment -name VHDL_INPUT_VERSION VHDL_2008

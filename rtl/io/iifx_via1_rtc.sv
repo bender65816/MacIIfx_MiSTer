@@ -7,7 +7,11 @@ module iifx_via1_rtc (
 	input  wire        ce_32k768,
 	input  wire        ce_1hz,
 	input  wire [32:0] host_timestamp,   // MiSTer UNIX seconds since 1970-01-01
-	input  wire        cfg_addr32_en = 1'b0, // Default XPRAM $8A: 1=32-bit ($05), 0=24-bit ($00)
+	input  wire        cfg_addr32_en
+`ifdef VERILATOR
+	                                 = 1'b0
+`endif
+	, // Default XPRAM $8A: 1=32-bit ($05), 0=24-bit ($00)
 
 	// 68030 Host Port ($50F0_0000..$50F0_1FFF, RS = A[12:9], 8-bit on D31:24)
 	input  wire        via_cs,

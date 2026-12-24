@@ -28,10 +28,17 @@ CPU_SRCS := \
 CPU_VFLAGS := -I$(RTL_DIR)/cpu/mc68030
 endif
 
+FPU_SRCS := \
+	$(RTL_DIR)/fpu/mc68882/mc68882_pkg.sv \
+	$(RTL_DIR)/fpu/mc68882/mc68882_reg_rom.sv \
+	$(RTL_DIR)/fpu/mc68882/mc68882_apu.sv \
+	$(RTL_DIR)/fpu/mc68882/mc68882_cir_biu.sv \
+	$(RTL_DIR)/fpu/mc68882/mc68882_top.sv
+
 RTL_SRCS := \
 	$(RTL_DIR)/pkg/iifx_pkg.sv \
 	$(CPU_SRCS) \
-	$(wildcard $(RTL_DIR)/fpu/*.sv) \
+	$(FPU_SRCS) \
 	$(RTL_DIR)/bus/iifx_clocks.sv \
 	$(RTL_DIR)/bus/iifx_oss.sv \
 	$(RTL_DIR)/bus/iifx_biu30.sv \
@@ -57,7 +64,7 @@ RTL_SRCS := \
 
 VFLAGS := --cc --exe --build -j 0 -O3 -Wall \
 	$(TOP_DIR)/tb/common/verilator_vendor.vlt \
-	$(CPU_VFLAGS) -I$(RTL_DIR)/fpu \
+	$(CPU_VFLAGS) -I$(RTL_DIR)/fpu/mc68882 \
 	--top-module sim_iifx_top \
 	-MAKEFLAGS "OPT_FAST=-O3" \
 	-CFLAGS "-O3 -std=c++17" \
@@ -69,7 +76,7 @@ all: build
 
 build: obj_dir/Vsim_iifx_top
 
-obj_dir/Vsim_iifx_top: $(RTL_SRCS) $(wildcard $(RTL_DIR)/cpu/mc68030/rom/*.memh) sim_iifx_top.cpp
+obj_dir/Vsim_iifx_top: $(RTL_SRCS) $(wildcard $(RTL_DIR)/cpu/mc68030/rom/*.memh) $(wildcard $(RTL_DIR)/fpu/mc68882/rom/*.memh) sim_iifx_top.cpp
 	$(VERILATOR) $(VFLAGS) $(RTL_SRCS) sim_iifx_top.cpp
 
 clean:
