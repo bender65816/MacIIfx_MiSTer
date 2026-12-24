@@ -431,6 +431,7 @@ int main(int argc, char** argv) {
 
 	std::string rom_path, vrom_path, hdd0_path, cdrom_path, flp0_path, wav_path, final_png, png_prefix;
 	uint64_t max_cycles = 40000000ULL; // 1.0s @ 40 MHz default
+	uint64_t warm_reset_at = 0;
 	int ram_cfg = 0; // 0 = 4 MB fast cold-boot Mod3Test default in sim, override with --ram-cfg 5 for 128 MB
 	int mon_cfg = 0;
 	int rpu_en  = 0;
@@ -448,6 +449,7 @@ int main(int argc, char** argv) {
 		else if (a == "--png"   && i + 1 < argc) final_png  = argv[++i];
 		else if (a == "--png-prefix" && i + 1 < argc) png_prefix = argv[++i];
 		else if (a == "--cycles" && i + 1 < argc) max_cycles = std::strtoull(argv[++i], nullptr, 0);
+		else if (a == "--warm-reset-at" && i + 1 < argc) warm_reset_at = std::strtoull(argv[++i], nullptr, 0);
 		else if (a == "--ram-cfg" && i + 1 < argc) ram_cfg = std::atoi(argv[++i]);
 		else if (a == "--mon"   && i + 1 < argc) mon_cfg = std::atoi(argv[++i]);
 		else if (a == "--rpu"   && i + 1 < argc) rpu_en  = std::atoi(argv[++i]);
@@ -519,6 +521,8 @@ int main(int argc, char** argv) {
 	bool seen_boot_drv    = false;
 	bool seen_sony_pre    = false;
 	bool seen_sony_post   = false;
+	bool fast_patched     = false;
+	uint64_t orig_ddr_m = 0, orig_ddr_b = 0, orig_ddr_s = 0, orig_ddr_r = 0;
 
 	struct NcEntry { uint32_t off; uint16_t id; const char* name; };
 	static const NcEntry nc_tests[] = {
@@ -546,6 +550,31 @@ int main(int argc, char** argv) {
 	uint8_t  prev_m202     = 0;
 	uint8_t  prev_m302     = 0;
 	for (uint64_t c = 0; c < max_cycles; ++c) {
+		if (warm_reset_at > 0 && c == warm_reset_at) {
+			std::printf("[WARM-RESET @ %8llu] Asserting 1024-cycle warm reset (PC=0x%08X)...\n",
+			            (unsigned long long)c, sim.dut.dbg_pc);
+			if (fast_patched) {
+				sim.ddr3[0x00100000u + (0x414F0u >> 3)] = orig_ddr_m;
+				sim.ddr3[0x00100000u + (0x070F0u >> 3)] = orig_ddr_b;
+				sim.ddr3[0x00100000u + (0x07860u >> 3)] = orig_ddr_s;
+				sim.ddr3[0x00100000u + (0x07A50u >> 3)] = orig_ddr_r;
+				fast_patched = false;
+			}
+			sim.dut.reset = 1;
+			seen_start_test1 = false;
+			seen_rom_test    = false;
+			seen_boot_beep   = false;
+			seen_size_mem    = false;
+			seen_size_done   = false;
+			seen_dyn_bus     = false;
+			seen_copy_vecs   = false;
+			seen_init_iop    = false;
+			seen_init_slots  = false;
+			seen_ram_code    = false;
+		} else if (warm_reset_at > 0 && c == warm_reset_at + 1024ULL) {
+			std::printf("[WARM-RESET @ %8llu] Releasing warm reset!\n", (unsigned long long)c);
+			sim.dut.reset = 0;
+		}
 		sim.step_clk40();
 		if (trace_swim && ((c & 15ULL) == 0)) {
 			auto* r = sim.dut.rootp;
@@ -626,19 +655,24 @@ int main(int argc, char** argv) {
 			} else if (!seen_boot_beep && rom_off == 0x07052u) {
 				seen_boot_beep = true;
 				std::printf("[POST @ %8llu] Reached BootBeep (512 KB ROM Checksum $4147DD77 PASSED!)\n", (unsigned long long)c);
-				if (fast_post) {
-					// Short-circuit Mod3Test at 0x408414F0 (4286 4ED6 = clr.l d6; jmp (fp)) across all RAM sizes
+				if (fast_post && !fast_patched) {
 					uint32_t midx = 0x00100000u + (0x414F0u >> 3);
+					uint32_t bidx = 0x00100000u + (0x070F0u >> 3);
+					uint32_t sidx = 0x00100000u + (0x07860u >> 3);
+					uint32_t ridx = 0x00100000u + (0x07A50u >> 3);
+					orig_ddr_m = sim.ddr3[midx];
+					orig_ddr_b = sim.ddr3[bidx];
+					orig_ddr_s = sim.ddr3[sidx];
+					orig_ddr_r = sim.ddr3[ridx];
+					// Short-circuit Mod3Test at 0x408414F0 (4286 4ED6 = clr.l d6; jmp (fp)) across all RAM sizes
 					sim.ddr3[midx] = (sim.ddr3[midx] & 0x00000000FFFFFFFFULL) | (0x42864ED6ULL << 32);
 					// After BootBeep initializes ASC regs, return early at 0x408070F0 (4ED6 = jmp (fp))
-					uint32_t bidx = 0x00100000u + (0x070F0u >> 3);
 					sim.ddr3[bidx] = (sim.ddr3[bidx] & 0x0000FFFFFFFFFFFFULL) | (0x4ED6ULL << 48);
 					// Shorten empty-ID SCSISelect 250ms loop at 0x40807860 (7240 4E71 = moveq #64,d1; nop)
-					uint32_t sidx = 0x00100000u + (0x07860u >> 3);
 					sim.ddr3[sidx] = (sim.ddr3[sidx] & 0x00000000FFFFFFFFULL) | (0x72404E71ULL << 32);
 					// Shorten 500ms SCSI reset delay at 0x40807A52 (muluw #500,d0 -> muluw #1,d0)
-					uint32_t ridx = 0x00100000u + (0x07A50u >> 3);
 					sim.ddr3[ridx] = (sim.ddr3[ridx] & 0xFFFFFFFF0000FFFFULL) | (0x0001ULL << 16);
+					fast_patched = true;
 					std::printf("[FAST-POST] Shortened Mod3Test, BootBeep wait, SCSI reset wait, and empty-SCSI timeout!\n");
 				}
 			} else if (!seen_size_mem && rom_off == 0x44180u) {
@@ -767,13 +801,16 @@ int main(int argc, char** argv) {
 	}
 	if (!wav_path.empty() && !sim.audio_pcm.empty()) {
 		int16_t peak = 0;
+		int64_t sum = 0;
 		for (int16_t s : sim.audio_pcm) {
 			int16_t a = (s < 0) ? int16_t(-s) : s;
 			if (a > peak) peak = a;
+			sum += s;
 		}
+		double dc_mean = double(sum) / double(sim.audio_pcm.size());
 		if (save_wav_48k(wav_path, sim.audio_pcm)) {
-			std::printf("[AUDIO] Saved %zu stereo 48kHz samples to %s (peak=%d)\n",
-			            sim.audio_pcm.size() / 2, wav_path.c_str(), int(peak));
+			std::printf("[AUDIO] Saved %zu stereo 48kHz samples to %s (peak=%d, dc_mean=%.1f)\n",
+			            sim.audio_pcm.size() / 2, wav_path.c_str(), int(peak), dc_mean);
 		}
 	}
 

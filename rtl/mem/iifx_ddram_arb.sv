@@ -8,6 +8,11 @@ module iifx_ddram_arb
 (
 	input  wire        clk_80,
 	input  wire        reset,
+	input  wire        soft_reset
+`ifdef VERILATOR
+	                              = 1'b0
+`endif
+	,
 
 	// MiSTer HPS DDR3 Avalon-MM master
 	output wire        DDRAM_CLK,
@@ -125,9 +130,10 @@ module iifx_ddram_arb
 	wire        rom_rd_want    = (rom_rd_req || rom_rd_pend) && !rom_rd_active;
 	wire [18:4] rom_line_sel   = rom_rd_pend ? rom_rd_pend_addr : rom_line_addr;
 
-	wire arb_ready   = !reset && (state == ST_IDLE);
+	wire arb_idle    = !reset && (state == ST_IDLE);
+	wire arb_ready   = arb_idle && !soft_reset;
 	wire grant_vscan = arb_ready && vscan_rd_req;
-	wire grant_romwr = arb_ready && !vscan_rd_req && rom_wr_req;
+	wire grant_romwr = arb_idle && (!vscan_rd_req || soft_reset) && rom_wr_req;
 	wire grant_romrd = arb_ready && !vscan_rd_req && !rom_wr_req && rom_rd_want;
 	wire grant_vcpu  = arb_ready && !vscan_rd_req && !rom_wr_req && !rom_rd_want && vcpu_req;
 	wire grant_flp   = arb_ready && !vscan_rd_req && !rom_wr_req && !rom_rd_want && !vcpu_req && flp_req;
@@ -185,13 +191,19 @@ module iifx_ddram_arb
 			vcpu_rvalid_r    <= 1'b0;
 			flp_rvalid_r     <= 1'b0;
 
-			if (rom_rd_valid_r && rom_rd_beat_r) begin
-				rom_rd_active <= 1'b0;
-			end
+			if (soft_reset) begin
+				rom_rd_pend <= 1'b0;
+				if (state == ST_IDLE)
+					rom_rd_active <= 1'b0;
+			end else begin
+				if (rom_rd_valid_r && rom_rd_beat_r) begin
+					rom_rd_active <= 1'b0;
+				end
 
-			if (rom_rd_req && !rom_rd_active && !rom_rd_pend && !grant_romrd) begin
-				rom_rd_pend      <= 1'b1;
-				rom_rd_pend_addr <= rom_line_addr;
+				if (rom_rd_req && !rom_rd_active && !rom_rd_pend && !grant_romrd) begin
+					rom_rd_pend      <= 1'b1;
+					rom_rd_pend_addr <= rom_line_addr;
+				end
 			end
 
 			case (state)
@@ -265,19 +277,23 @@ module iifx_ddram_arb
 				ST_READ: begin
 					if (DDRAM_DOUT_READY) begin
 						rd_data_r <= DDRAM_DOUT;
-						case (active_port)
-							PORT_VSCAN:  vscan_rd_valid_r <= 1'b1;
-							PORT_ROM_RD: begin
-								rom_rd_valid_r <= 1'b1;
-								rom_rd_beat_r  <= rom_beat_idx;
-								rom_beat_idx   <= 1'b1;
-							end
-							PORT_VCPU:   vcpu_rvalid_r <= 1'b1;
-							PORT_FLP:    flp_rvalid_r  <= 1'b1;
-							default:     ;
-						endcase
+						if (!soft_reset) begin
+							case (active_port)
+								PORT_VSCAN:  vscan_rd_valid_r <= 1'b1;
+								PORT_ROM_RD: begin
+									rom_rd_valid_r <= 1'b1;
+									rom_rd_beat_r  <= rom_beat_idx;
+									rom_beat_idx   <= 1'b1;
+								end
+								PORT_VCPU:   vcpu_rvalid_r <= 1'b1;
+								PORT_FLP:    flp_rvalid_r  <= 1'b1;
+								default:     ;
+							endcase
+						end
 						rd_rem <= rd_rem - 4'd1;
 						if (rd_rem == 4'd1) begin
+							if (soft_reset)
+								rom_rd_active <= 1'b0;
 							state <= ST_IDLE;
 						end
 					end

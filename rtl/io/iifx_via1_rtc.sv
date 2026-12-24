@@ -230,7 +230,7 @@ module iifx_via1_rtc (
 		xpram[8'h1E] = 8'h63; // SPKbd lo
 		xpram[8'h20] = 8'h13; // SPClikCaret hi
 		xpram[8'h21] = 8'h88; // SPClikCaret lo
-		xpram[8'h23] = 8'h4C; // SPVolCtl
+		xpram[8'h23] = 8'h4F; // SPVolCtl (speaker volume 7)
 		xpram[8'h77] = 8'h01; // osDefault = 1 (Mac OS, ROM $4080C68A table)
 		xpram[8'h78] = 8'hFF; // bootDefault
 		xpram[8'h79] = 8'hFF;

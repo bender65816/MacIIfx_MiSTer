@@ -111,6 +111,8 @@ module asc_344s0063 (
 	reg        fifo_pop_a_d;
 	reg        fifo_pop_b_d;
 	reg  [7:0] wav_samp [0:3];
+	reg [17:0] wav_dc_l;
+	reg [17:0] wav_dc_r;
 	reg signed [15:0] target_l;
 	reg signed [15:0] target_r;
 
@@ -118,12 +120,29 @@ module asc_344s0063 (
 	wire fifo_pop_b = asc_sample_tick && (asc_mode == 2'd1) && !fifo_clr && (cnt_b != 11'd0);
 
 	wire signed [7:0] s_fifo_a = {~fifo_samp_a[7], fifo_samp_a[6:0]};
-	wire signed [7:0] s_wav0   = {~wav_samp[0][7], wav_samp[0][6:0]};
-	wire signed [7:0] s_wav1   = {~wav_samp[1][7], wav_samp[1][6:0]};
-	wire signed [7:0] s_wav2   = {~wav_samp[2][7], wav_samp[2][6:0]};
-	wire signed [7:0] s_wav3   = {~eng_ram_q[7],   eng_ram_q[6:0]};
-	wire signed [9:0] wav_sum  = {{2{s_wav0[7]}}, s_wav0} + {{2{s_wav1[7]}}, s_wav1} +
-	                             {{2{s_wav2[7]}}, s_wav2} + {{2{s_wav3[7]}}, s_wav3};
+
+	// 344S0063 unsigned wavetable mixer ($830..$833 voice masks; 4-voice mono or 2+2 stereo)
+	wire       wav_mask_en = (ch_mask[0] != 8'h00) || (ch_mask[1] != 8'h00) ||
+	                         (ch_mask[2] != 8'h00) || (ch_mask[3] != 8'h00);
+	wire [7:0] wv0 = (!wav_mask_en || (ch_mask[0] != 8'h00)) ? wav_samp[0] : 8'd0;
+	wire [7:0] wv1 = (!wav_mask_en || (ch_mask[1] != 8'h00)) ? wav_samp[1] : 8'd0;
+	wire [7:0] wv2 = (!wav_mask_en || (ch_mask[2] != 8'h00)) ? wav_samp[2] : 8'd0;
+	wire [7:0] wv3 = (!wav_mask_en || (ch_mask[3] != 8'h00)) ? eng_ram_q   : 8'd0;
+
+	wire [8:0] wav_pair_l = {1'b0, wv0} + {1'b0, wv1};
+	wire [8:0] wav_pair_r = {1'b0, wv2} + {1'b0, wv3};
+	wire [9:0] wav_raw_l  = chip_ctrl[1] ? {1'b0, wav_pair_l} : ({1'b0, wav_pair_l} + {1'b0, wav_pair_r});
+	wire [9:0] wav_raw_r  = chip_ctrl[1] ? {1'b0, wav_pair_r} : ({1'b0, wav_pair_l} + {1'b0, wav_pair_r});
+
+	wire signed [19:0] wav_ac_l = $signed({2'b00, wav_raw_l, 8'h00}) - $signed({2'b00, wav_dc_l});
+	wire signed [19:0] wav_ac_r = $signed({2'b00, wav_raw_r, 8'h00}) - $signed({2'b00, wav_dc_r});
+	wire signed [19:0] wav_dc_next_l = $signed({2'b00, wav_dc_l}) + (wav_ac_l >>> 6);
+	wire signed [19:0] wav_dc_next_r = $signed({2'b00, wav_dc_r}) + (wav_ac_r >>> 6);
+
+	wire signed [15:0] wav_pcm_l = (wav_ac_l > 20'sd32767)  ? 16'sd32767  :
+	                               (wav_ac_l < -20'sd32768) ? -16'sd32768 : wav_ac_l[15:0];
+	wire signed [15:0] wav_pcm_r = (wav_ac_r > 20'sd32767)  ? 16'sd32767  :
+	                               (wav_ac_r < -20'sd32768) ? -16'sd32768 : wav_ac_r[15:0];
 
 	wire [10:0] next_cnt_a = cnt_a + (host_fifo_push_a ? 11'd1 : 11'd0) - (fifo_pop_a ? 11'd1 : 11'd0);
 	wire [10:0] next_cnt_b = cnt_b + (host_fifo_push_b ? 11'd1 : 11'd0) - (fifo_pop_b ? 11'd1 : 11'd0);
@@ -153,6 +172,8 @@ module asc_344s0063 (
 		fifo_samp_a     = 8'h80;
 		fifo_pop_a_d    = 1'b0;
 		fifo_pop_b_d    = 1'b0;
+		wav_dc_l        = 18'd32768;
+		wav_dc_r        = 18'd32768;
 		target_l        = 16'sd0;
 		target_r        = 16'sd0;
 		for (k = 0; k < 6; k = k + 1) scratch_reg[k] = 8'h00;
@@ -191,6 +212,8 @@ module asc_344s0063 (
 			fifo_samp_a     <= 8'h80;
 			fifo_pop_a_d    <= 1'b0;
 			fifo_pop_b_d    <= 1'b0;
+			wav_dc_l        <= 18'd32768;
+			wav_dc_r        <= 18'd32768;
 			target_l        <= 16'sd0;
 			target_r        <= 16'sd0;
 			for (k = 0; k < 6; k = k + 1) scratch_reg[k] <= 8'h00;
@@ -252,6 +275,10 @@ module asc_344s0063 (
 			// Audio engine Port B sequencer
 			case (eng_state)
 				ENG_IDLE: begin
+					if (asc_mode != 2'd2) begin
+						wav_dc_l <= chip_ctrl[1] ? 18'd16384 : 18'd32768;
+						wav_dc_r <= chip_ctrl[1] ? 18'd16384 : 18'd32768;
+					end
 					if (asc_sample_tick) begin
 						if (asc_mode == 2'd0) begin
 							target_l <= 16'sd0;
@@ -296,8 +323,10 @@ module asc_344s0063 (
 
 				ENG_WAV3: begin
 					wav_samp[3] <= eng_ram_q;
-					target_l    <= {wav_sum, 6'h00};
-					target_r    <= {wav_sum, 6'h00};
+					wav_dc_l    <= wav_dc_next_l[17:0];
+					wav_dc_r    <= wav_dc_next_r[17:0];
+					target_l    <= wav_pcm_l;
+					target_r    <= wav_pcm_r;
 					for (k = 0; k < 4; k = k + 1) begin
 						if (!(wave_oneshot[k] && wave_phase[k][25]))
 							wave_phase[k] <= wave_phase[k] + wave_inc[k];
@@ -406,12 +435,26 @@ module asc_344s0063 (
 	assign asc_irq  = |fifo_int;
 
 	// -------------------------------------------------------------------------
-	// Volume scaling & 48 kHz reconstruction output
+	// Volume scaling ($806[7:5] 344S0063 attenuator curve) & 48 kHz LPF output
 	// -------------------------------------------------------------------------
-	wire signed [19:0] mul_l = target_l * $signed({1'b0, vol_ctrl});
-	wire signed [19:0] mul_r = target_r * $signed({1'b0, vol_ctrl});
-	wire signed [15:0] scaled_l = (snd_mute || (asc_mode == 2'd0)) ? 16'sd0 : mul_l[18:3];
-	wire signed [15:0] scaled_r = (snd_mute || (asc_mode == 2'd0)) ? 16'sd0 : mul_r[18:3];
+	reg [8:0] vol_gain;
+	always @(*) begin
+		case (vol_ctrl)
+			3'd0: vol_gain = 9'd0;
+			3'd1: vol_gain = 9'd80;
+			3'd2: vol_gain = 9'd128;
+			3'd3: vol_gain = 9'd156;
+			3'd4: vol_gain = 9'd184;
+			3'd5: vol_gain = 9'd208;
+			3'd6: vol_gain = 9'd232;
+			3'd7: vol_gain = 9'd256;
+		endcase
+	end
+
+	wire signed [25:0] mul_l = target_l * $signed({1'b0, vol_gain});
+	wire signed [25:0] mul_r = target_r * $signed({1'b0, vol_gain});
+	wire signed [15:0] scaled_l = (snd_mute || (asc_mode == 2'd0)) ? 16'sd0 : mul_l[23:8];
+	wire signed [15:0] scaled_r = (snd_mute || (asc_mode == 2'd0)) ? 16'sd0 : mul_r[23:8];
 
 	reg signed [15:0] audio_l_r;
 	reg signed [15:0] audio_r_r;
@@ -436,6 +479,7 @@ module asc_344s0063 (
 	assign audio_l = audio_l_r;
 	assign audio_r = audio_r_r;
 
-	wire _unused_ok = &{1'b0, mul_l[19], mul_l[2:0], mul_r[19], mul_r[2:0], diff_l[0], diff_r[0]};
+	wire _unused_ok = &{1'b0, wav_dc_next_l[19:18], wav_dc_next_r[19:18],
+		mul_l[25:24], mul_l[7:0], mul_r[25:24], mul_r[7:0], diff_l[0], diff_r[0]};
 
 endmodule

@@ -469,38 +469,52 @@ module iifx_machine
 
 	// Stretch software RESET instruction to reset on-board peripherals cleanly
 	// and split high-fanout clk_40 / clk_80 synchronous resets for Cyclone V STA.
-	logic [3:0] soft_rst_cnt;
+	logic [5:0] soft_rst_cnt;
 	(* preserve *) logic reset_fmc_q;
 	(* preserve *) logic periph_reset_q;
 	(* preserve *) logic reset_rpu_80;
 	(* preserve *) logic cold_reset_80;
+	logic          [2:0] cfg_ram_size_sel_q;
+	logic          [2:0] cfg_monitor_sense_q;
 	logic                cfg_rpu_enable_q;
 	logic                cfg_addr32_en_q;
 	(* preserve *) logic cfg_rpu_enable_80;
 	initial begin
-		soft_rst_cnt      = 4'd0;
-		reset_fmc_q       = 1'b1;
-		periph_reset_q    = 1'b1;
-		reset_rpu_80      = 1'b1;
-		cold_reset_80     = 1'b1;
-		cfg_rpu_enable_q  = 1'b0;
-		cfg_addr32_en_q   = 1'b0;
-		cfg_rpu_enable_80 = 1'b0;
+		soft_rst_cnt        = 6'd0;
+		reset_fmc_q         = 1'b1;
+		periph_reset_q      = 1'b1;
+		reset_rpu_80        = 1'b1;
+		cold_reset_80       = 1'b1;
+		cfg_ram_size_sel_q  = RAM_CFG_128MB;
+		cfg_monitor_sense_q = 3'd0;
+		cfg_rpu_enable_q    = 1'b0;
+		cfg_addr32_en_q     = 1'b0;
+		cfg_rpu_enable_80   = 1'b0;
 	end
+	wire sys_periph_rst = reset | cpu_reset_oe | (soft_rst_cnt != 6'd0);
 	always @(posedge clk_40) begin
-		reset_fmc_q    <= reset;
-		periph_reset_q <= reset | cpu_reset_oe | (soft_rst_cnt != 4'd0);
+		reset_fmc_q     <= sys_periph_rst;
+		periph_reset_q  <= sys_periph_rst;
+		cfg_addr32_en_q <= cfg_addr32_en;
 		if (reset) begin
-			soft_rst_cnt     <= 4'd0;
-			cfg_rpu_enable_q <= cfg_rpu_enable;
-			cfg_addr32_en_q  <= cfg_addr32_en;
-		end else if (cpu_reset_oe)
-			soft_rst_cnt <= 4'd15;
-		else if (soft_rst_cnt != 4'd0)
-			soft_rst_cnt <= soft_rst_cnt - 4'd1;
+			soft_rst_cnt        <= 6'd0;
+			cfg_ram_size_sel_q  <= cfg_ram_size_sel;
+			cfg_monitor_sense_q <= cfg_monitor_sense;
+			cfg_rpu_enable_q    <= cfg_rpu_enable;
+		end else if (cpu_reset_oe) begin
+			soft_rst_cnt        <= 6'd63;
+			cfg_ram_size_sel_q  <= cfg_ram_size_sel;
+			cfg_monitor_sense_q <= cfg_monitor_sense;
+			cfg_rpu_enable_q    <= cfg_rpu_enable;
+		end else if (soft_rst_cnt != 6'd0) begin
+			soft_rst_cnt        <= soft_rst_cnt - 6'd1;
+			cfg_ram_size_sel_q  <= cfg_ram_size_sel;
+			cfg_monitor_sense_q <= cfg_monitor_sense;
+			cfg_rpu_enable_q    <= cfg_rpu_enable;
+		end
 	end
 	always @(posedge clk_80) begin
-		reset_rpu_80  <= reset;
+		reset_rpu_80  <= reset_fmc_q;
 		cold_reset_80 <= cold_reset;
 		if (reset_rpu_80)
 			cfg_rpu_enable_80 <= cfg_rpu_enable_q;
@@ -510,7 +524,7 @@ module iifx_machine
 	logic [2:0] cpu_ipl_n_q;
 	initial cpu_ipl_n_q = 3'b111;
 	always @(posedge clk_40) begin
-		if (reset)
+		if (periph_reset_q)
 			cpu_ipl_n_q <= 3'b111;
 		else
 			cpu_ipl_n_q <= cpu_ipl_n;
@@ -611,11 +625,9 @@ module iifx_machine
 	wire    [2:0] rom_wait_cfg;
 	wire          slot9_nmrq, iop1_irq, iop0_irq, asc_irq, scsi_irq, via1_irq, rtc_1hz_irq, rpu_irq;
 
-	// Note: OSSRomCntl.MAP1 only resets on true system reset (not 68030 RESET opcode,
-	// because Mac-IIfx.rom executes RESET while running at $4080_00xx before clearing MAP1!).
 	iifx_oss oss (
 		.clk_40           (clk_40),
-		.reset            (reset),
+		.reset            (periph_reset),
 		.ce_20m           (ce.ce_20m),
 		.ce_15m6          (ce.ce_15m6),
 		.ce_60hz          (ce.ce_60hz),
@@ -719,7 +731,7 @@ module iifx_machine
 		.clk_80           (clk_80),
 		.clk_40           (clk_40),
 		.reset            (reset_fmc_q),
-		.cfg_ram_size_sel (cfg_ram_size_sel),
+		.cfg_ram_size_sel (cfg_ram_size_sel_q),
 		.rom_overlay_map0 (rom_overlay_map0),
 		.rom_wait_cfg     (rom_wait_cfg),
 		.fmc_io_cs        (fmc_io_active),
@@ -830,6 +842,7 @@ module iifx_machine
 	iifx_ddram_arb ddram_arb (
 		.clk_80           (clk_80),
 		.reset            (cold_reset_80),
+		.soft_reset       (reset_rpu_80),
 		.DDRAM_CLK        (DDRAM_CLK),
 		.DDRAM_BUSY       (DDRAM_BUSY),
 		.DDRAM_BURSTCNT   (DDRAM_BURSTCNT),
@@ -1157,7 +1170,7 @@ module iifx_machine
 	scsi_targets scsi_devs (
 		.clk_40        (clk_40),
 		.reset         (cold_reset),
-		.bus_rst       (scsi_bus_rst),
+		.bus_rst       (scsi_bus_rst | periph_reset),
 		.bus_sel       (scsi_bus_sel),
 		.bus_bsy_i     (scsi_bus_bsy_i),
 		.bus_atn       (scsi_bus_atn),
@@ -1201,7 +1214,7 @@ module iifx_machine
 		.clk_40            (clk_40),
 		.clk_vid_100       (clk_vid_100),
 		.reset             (periph_reset),
-		.cfg_monitor_sense (cfg_monitor_sense),
+		.cfg_monitor_sense (cfg_monitor_sense_q),
 		.declrom_wr        (declrom_wr),
 		.declrom_addr      (declrom_addr),
 		.declrom_wdata     (declrom_wdata),

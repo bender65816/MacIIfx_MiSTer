@@ -745,6 +745,79 @@ static void test_asc(Sim& sim) {
     check(sim.dut->asc_irq == 1, "ASC Stereo FIFO Half-Full asserts asc_irq at 512");
     uint8_t half_stat = sim.asc_read(0x804);
     check((half_stat & 0x05) == 0x05, "ASC Stereo FIFO Half-Full sets $804 bits 0 & 2");
+
+    // 5. 344S0063 ROM BootBeep unsigned $01..$3F wavetable ($20 center, vol_ctrl=2)
+    sim.asc_write(0x801, 0x00);
+    sim.asc_write(0x802, 0x00); // Mono
+    sim.asc_write(0x805, 0x00);
+    for (uint16_t a = 0x830; a <= 0x837; a++) sim.asc_write(a, 0xFE);
+    for (int v = 0; v < 4; v++) {
+        for (int s = 0; s < 512; s++) {
+            uint8_t val = (s < 256) ? 0x3F : 0x01; // ROM BootBeep unsigned range [$01..$3F]
+            sim.asc_write((uint16_t)(v * 512 + s), val);
+        }
+        uint16_t base = (uint16_t)(0x810 + v * 8);
+        sim.asc_write(base + 0, 0x00); sim.asc_write(base + 1, 0x00);
+        sim.asc_write(base + 2, 0x00); sim.asc_write(base + 3, 0x00);
+        sim.asc_write(base + 4, 0x00); sim.asc_write(base + 5, 0x10);
+        sim.asc_write(base + 6, 0x00); sim.asc_write(base + 7, 0x00);
+    }
+    sim.asc_write(0x806, 0x40); // vol_ctrl = 2 (ROM BootBeep chord table $0204)
+    sim.asc_write(0x801, 0x02);
+
+    int16_t bb_min = 32767, bb_max = -32768;
+    for (int step = 0; step < 64; step++) {
+        sim.dut->ce_asc_22k25 = 1;
+        sim.tick();
+        sim.dut->ce_asc_22k25 = 0;
+        for (int k = 0; k < 8; k++) sim.tick();
+        for (int r = 0; r < 3; r++) {
+            sim.dut->ce_audio_48k = 1;
+            sim.tick();
+            sim.dut->ce_audio_48k = 0;
+            sim.tick();
+        }
+        int16_t l = (int16_t)sim.dut->audio_l;
+        if (l < bb_min) bb_min = l;
+        if (l > bb_max) bb_max = l;
+    }
+    std::printf("  344S0063 ROM BootBeep ($01..$3F, vol=2) range: min=%d max=%d\n", bb_min, bb_max);
+    check(bb_max > 11000 && bb_min < -11000, "ASC 344S0063 $01..$3F BootBeep at vol=2 drives strong bipolar AC swing");
+
+    // 6. 344S0063 .Sound stereo wavetable ($802=2, $831/$833=0 mask out voices 1 & 3)
+    sim.asc_write(0x801, 0x00);
+    sim.asc_write(0x802, 0x02); // Stereo wavetable
+    sim.asc_write(0x830, 0xFE); sim.asc_write(0x831, 0x00);
+    sim.asc_write(0x832, 0xFE); sim.asc_write(0x833, 0x00);
+    for (int s = 0; s < 512; s++) {
+        sim.asc_write((uint16_t)(0 * 512 + s), (s < 256) ? 0x78 : 0x08); // Voice 0 ($40 +/- $38)
+        sim.asc_write((uint16_t)(1 * 512 + s), 0x3F);                    // Stale Voice 1 (masked)
+        sim.asc_write((uint16_t)(2 * 512 + s), (s < 256) ? 0x08 : 0x78); // Voice 2 inverted
+        sim.asc_write((uint16_t)(3 * 512 + s), 0x3F);                    // Stale Voice 3 (masked)
+    }
+    for (int v = 0; v < 4; v++) {
+        uint16_t base = (uint16_t)(0x810 + v * 8);
+        sim.asc_write(base + 0, 0x00); sim.asc_write(base + 1, 0x00);
+        sim.asc_write(base + 2, 0x00); sim.asc_write(base + 3, 0x00);
+    }
+    sim.asc_write(0x806, 0xE0); // vol_ctrl = 7
+    sim.asc_write(0x801, 0x02);
+    for (int step = 0; step < 8; step++) {
+        sim.dut->ce_asc_22k25 = 1;
+        sim.tick();
+        sim.dut->ce_asc_22k25 = 0;
+        for (int k = 0; k < 8; k++) sim.tick();
+        for (int r = 0; r < 3; r++) {
+            sim.dut->ce_audio_48k = 1;
+            sim.tick();
+            sim.dut->ce_audio_48k = 0;
+            sim.tick();
+        }
+    }
+    std::printf("  344S0063 .Sound stereo wavetable: L=%d R=%d\n",
+                (int16_t)sim.dut->audio_l, (int16_t)sim.dut->audio_r);
+    check((int16_t)sim.dut->audio_l > 10000 && (int16_t)sim.dut->audio_r < -10000,
+          "ASC 344S0063 stereo wavetable masks $831/$833=0 and separates L/R");
 }
 
 int main(int argc, char** argv) {

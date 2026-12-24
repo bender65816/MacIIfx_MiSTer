@@ -161,15 +161,22 @@ end
 
 wire cold_reset_raw = RESET | ~pll_locked;
 wire nvram_load_busy;
-reg  cold_reset;
-reg  reset;
+wire warm_reset_req = status[0] | buttons[1] | nvram_load_busy | (ioctl_download && (ioctl_index[5:0] == 6'd0));
+reg [9:0] rst_hold_cnt;
+reg       cold_reset;
+reg       reset;
 initial begin
-	cold_reset = 1'b1;
-	reset      = 1'b1;
+	rst_hold_cnt = 10'h3FF;
+	cold_reset   = 1'b1;
+	reset        = 1'b1;
 end
 always @(posedge clk_40) begin
 	cold_reset <= cold_reset_raw;
-	reset      <= cold_reset_raw | status[0] | buttons[1] | nvram_load_busy | (ioctl_download && (ioctl_index[5:0] == 6'd0));
+	if (cold_reset_raw || warm_reset_req)
+		rst_hold_cnt <= 10'h3FF;
+	else if (rst_hold_cnt != 10'd0)
+		rst_hold_cnt <= rst_hold_cnt - 10'd1;
+	reset <= cold_reset_raw || warm_reset_req || (rst_hold_cnt != 10'd0);
 end
 wire power_off_req;
 
