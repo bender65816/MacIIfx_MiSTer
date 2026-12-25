@@ -343,10 +343,12 @@ int main(int argc, char** argv) {
 
 	TestBench sim;
 	sim.reset_dut();
-	sim.load_declrom(rom16k);
+	if (loaded_real_rom) {
+		sim.load_declrom(rom16k);
+	}
 
 	// -------------------------------------------------------------------------
-	// Test 1: DeclROM Format Block & Byte Lane 3 ($78) at $F9FF_FFFC..$F9FF_FFFF
+	// Test 1: Baked-in 341-0868 v1.2 DeclROM Format Block & Byte Lane 3 ($78)
 	// -------------------------------------------------------------------------
 	uint32_t bl = sim.slot_read(0xFFFFFC);
 	sim.check(bl == 0x00000078, "DeclROM ByteLanes at +$FF_FFFC == 0x00000078");
@@ -356,15 +358,18 @@ int main(int argc, char** argv) {
 	uint32_t tp1 = sim.slot_read(0xFFFFEC) & 0xFF;
 	uint32_t tp2 = sim.slot_read(0xFFFFF0) & 0xFF;
 	uint32_t tp3 = sim.slot_read(0xFFFFF4) & 0xFF;
-	if (loaded_real_rom) {
-		sim.check(tp0 == 0x5A && tp1 == 0x93 && tp2 == 0x2B && tp3 == 0xC7,
-		          "DeclROM 341-0868 TestPattern 5A 93 2B C7 on Byte Lane 3");
-		uint32_t len_hi = sim.slot_read(0xFFFFC8) & 0xFF;
-		sim.check(len_hi == 0x40, "DeclROM 341-0868 length byte 0x40 (16 KB)");
-	} else {
-		sim.check(tp0 == 0x5A && tp1 == 0x93 && tp2 == 0x2B && tp3 == 0xC7,
-		          "DeclROM synthetic TestPattern 5A 93 2B C7");
-	}
+	sim.check(tp0 == 0x5A && tp1 == 0x93 && tp2 == 0x2B && tp3 == 0xC7,
+	          "DeclROM 341-0868 TestPattern 5A 93 2B C7 on Byte Lane 3");
+	uint32_t len_hi = sim.slot_read(0xFFFFC8) & 0xFF;
+	sim.check(len_hi == 0x40, "DeclROM 341-0868 length byte 0x40 (16 KB)");
+	uint32_t crc0 = sim.slot_read(0xFFFFD0) & 0xFF;
+	uint32_t crc1 = sim.slot_read(0xFFFFD4) & 0xFF;
+	uint32_t crc2 = sim.slot_read(0xFFFFD8) & 0xFF;
+	uint32_t crc3 = sim.slot_read(0xFFFFDC) & 0xFF;
+	sim.check(crc0 == 0xD1 && crc1 == 0x62 && crc2 == 0x96 && crc3 == 0x64,
+	          "Baked-in DeclROM 341-0868 CRC D1 62 96 64 on Byte Lane 3");
+	uint32_t dir0 = sim.slot_read(0xFF0000) & 0xFF;
+	sim.check(dir0 == 0x01, "Baked-in DeclROM sRsrcDir Board entry 0x01 at +$FF_0000");
 
 	// -------------------------------------------------------------------------
 	// Test 2: Direct & Extended Monitor Sense, Endeavor $55/$AA, SizeVRAM

@@ -29,7 +29,7 @@ module iifx_machine
 	output wire               nvram_load_busy,
 	input  wire        [32:0] host_timestamp,
 
-	// ROM loader (clk_40 domain: boot0.rom 512 KB System ROM + boot1.rom 16/32 KB 8-24 DeclROM)
+	// ROM loader (clk_40 domain: boot.rom 512 KB System ROM)
 	input  wire               ioctl_download,
 	input  wire        [15:0] ioctl_index,
 	input  wire               ioctl_wr,
@@ -110,14 +110,10 @@ module iifx_machine
 	);
 
 	// -------------------------------------------------------------------------
-	// 2. ROM Download Engine (boot0.rom 512 KB -> DDR3, boot1.rom 16/32 KB -> M10K)
-	//    Also supports combined 512 KB + 16/32 KB boot.rom on ioctl_index == 0.
+	// 2. ROM Download Engine (boot.rom 512 KB System ROM -> DDR3; 8-24 DeclROM baked into M10K)
 	// -------------------------------------------------------------------------
 	wire is_sysrom_dl  = ioctl_download && (ioctl_index[5:0] == 6'd0) && (ioctl_addr < 27'h008_0000);
-	wire is_declrom_dl = ioctl_download && (
-		(ioctl_index[5:0] == 6'd1) ||
-		((ioctl_index[5:0] == 6'd0) && (ioctl_addr >= 27'h008_0000))
-	);
+	wire is_declrom_dl = ioctl_download && (ioctl_index[5:0] == 6'd1);
 
 	// DeclROM 16-bit WIDE=1 -> two 8-bit M10K byte writes
 	logic        decl_pend_hi;

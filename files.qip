@@ -58,4 +58,5 @@ set_global_assignment -name SYSTEMVERILOG_FILE rtl/scsi/scsi_targets.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/floppy/iifx_floppy_subsys.sv
 
 # NuBus Slot $9 Macintosh Display Card 8-24 (JMFB)
+set_global_assignment -name SOURCE_FILE        rtl/nubus/rom/jmfb_824_declrom.memh
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/nubus/nubus_jmfb_824.sv

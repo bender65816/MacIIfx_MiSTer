@@ -3,6 +3,9 @@
 // Apple Designing Cards and Drivers for the Macintosh Family.
 module nubus_jmfb_824
 	import iifx_pkg::*;
+#(
+	parameter DECLROM_HEX = "rtl/nubus/rom/jmfb_824_declrom.memh"
+)
 (
 	input  wire        clk_80,
 	input  wire        clk_40,
@@ -77,6 +80,31 @@ module nubus_jmfb_824
 	// -------------------------------------------------------------------------
 	(* ramstyle = "M10K" *) reg [7:0] declrom [0:16383];
 	reg [7:0] declrom_q;
+
+	initial begin
+`ifdef VERILATOR
+		int fd;
+		fd = $fopen(DECLROM_HEX, "r");
+		if (fd != 0) begin
+			$fclose(fd);
+			$readmemh(DECLROM_HEX, declrom);
+		end else begin
+			fd = $fopen("../../../rtl/nubus/rom/jmfb_824_declrom.memh", "r");
+			if (fd != 0) begin
+				$fclose(fd);
+				$readmemh("../../../rtl/nubus/rom/jmfb_824_declrom.memh", declrom);
+			end else begin
+				$readmemh("../../rtl/nubus/rom/jmfb_824_declrom.memh", declrom);
+			end
+		end
+`else
+`ifdef OOC_MEMH_FLAT
+		$readmemh("rtl/jmfb_824_declrom.memh", declrom);
+`else
+		$readmemh(DECLROM_HEX, declrom);
+`endif
+`endif
+	end
 
 	always @(posedge clk_40) begin
 		if (declrom_wr)

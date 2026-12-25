@@ -53,7 +53,6 @@ localparam CONF_STR = {
 	"O[9],32-Bit Addressing,Off,On;",
 	"O[122:121],Aspect Ratio,Original,Full Screen,[ARC1],[ARC2];",
 	"-;",
-	"F1,ROM,Load 8-24 Video ROM;",
 	"SC6,NVRSAV,XPRAM NVRAM;",
 	"R[10],Save XPRAM NVRAM;",
 	"-;",

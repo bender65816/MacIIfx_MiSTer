@@ -7,12 +7,7 @@ Built from original Apple and Motorola hardware documentation, schematics, ASIC 
 ## Quick Start
 
 1. Copy `MacIIfx_YYYYMMDD.rbf` from `releases/` to `/media/fat/_Computer/`.
-2. Create `/media/fat/games/MacIIfx/` and place the firmware at `/media/fat/games/MacIIfx/boot.rom`:
-   - Combined image (recommended): concatenate the unmodified 512 KB Macintosh IIfx System ROM (524,288 bytes, ROM 067C, checksum 4147DD77) followed immediately by the Macintosh Display Card 8•24 Declaration ROM (341-0868, 16,384 or 32,768 bytes):
-     ```sh
-     cat Mac-IIfx.rom mac-ii-display-card-8-24.rom > boot.rom
-     ```
-   - Separate ROMs: place the 512 KB Macintosh IIfx ROM at `/media/fat/games/MacIIfx/boot.rom` and load the 8•24 Declaration ROM from the OSD (Load 8-24 Video ROM).
+2. Create `/media/fat/games/MacIIfx/` and place the unmodified 512 KB Macintosh IIfx System ROM (524,288 bytes, ROM 067C, checksum 4147DD77) at `/media/fat/games/MacIIfx/boot.rom`.
 3. Launch MacIIfx from the Computer menu, open the OSD (F12), mount floppy, SCSI hard disk, or CD-ROM images, and reset if media were mounted after ROM boot started.
 
 ## OSD Options
@@ -41,7 +36,7 @@ Built from original Apple and Motorola hardware documentation, schematics, ASIC 
 - SCSI-DMA (344S0064-C at 0x50F08000) and SCSI-2 Targets: Embedded NCR 53C80 with loopback, initiator arbitration, hardware auto-arbitration, and 1-byte TX ODR prefetch, paired with the 32-bit GDU DMA engine (PIO, unhandshaked pDMA, DRQ-handshaked slave pDMA with 10 MHz watchdog, and 32-bit Bus-Master DMA to FMC RAM). Provides three virtual hard drives (IDs 0-2) and one AppleCD 300 CD-ROM (ID 3).
 - SWIM (343S0061-A) and Dual FDHD SuperDrives: IWM and ISM modes, 2-entry data/mark/CRC FIFO, CCITT-16 CRC generator/checker, 16-byte parameter RAM, Sony FDHD sense mux, and 400 KB / 800 KB Apple 6-and-2 GCR plus 720 KB / 1.44 MB IBM MFM read and writeback.
 - VIA1 (6522 at 0x50F00000), RTC/XPRAM (343-0042-B), and ASC (344S0063 at 0x50F10000): 783.36 kHz E-clock VIA1 with IIfx CPU ID strapping, 32-bit real-time clock initialized from MiSTer's host timestamp with 256-byte XPRAM, and Apple Sound Chip supporting stereo/mono FIFO PCM and 4-voice wavetable synthesis resampled to 48 kHz HDMI and I2S audio.
-- NuBus Slot 9 Macintosh Display Card 8•24 (JMFB + Stopwatch + AC842 at 0xF9000000): Runs the unmodified 341-0868 v1.2 Declaration ROM across 1 MB VRAM, supporting 1, 2, 4, and 8-bpp indexed CLUT modes and 24-bpp Direct Color (4:3 Chunky-Planar VRAM packing per US Patent 5,162,788) from 512x384 up to 1152x870.
+- NuBus Slot 9 Macintosh Display Card 8•24 (JMFB + Stopwatch + AC842 at 0xF9000000): Drives 1 MB VRAM across 1, 2, 4, and 8-bpp indexed CLUT modes and 24-bpp Direct Color (4:3 Chunky-Planar VRAM packing per US Patent 5,162,788) from 512x384 up to 1152x870.
 
 ## Accuracy, Tradeoffs, and Limitations
 
@@ -59,16 +54,16 @@ Synthesized and fitted with Quartus Prime 17.0.2 Lite Edition for Cyclone V SE 5
 
 | Resource | Used | Available | Utilization |
 | --- | ---: | ---: | ---: |
-| Logic Utilization (ALMs) | 26,326 | 41,910 | 62.82% |
-| Total Registers | 25,798 | — | — |
+| Logic Utilization (ALMs) | 26,390 | 41,910 | 62.97% |
+| Total Registers | 25,860 | — | — |
 | M10K RAM Blocks | 311 | 553 | 56.24% |
 | Block Memory Bits | 2,460,468 | 5,662,720 | 43.45% |
 | DSP Blocks | 24 | 112 | 21.43% |
 | PLLs | 3 | 6 | 50.00% |
 
 Processor subsystem breakdown:
-- `mc68030_top` (`rtl/cpu/mc68030/`): 6,766.5 ALMs, 27 M10Ks (225,280 bits), 0 DSPs.
-- `mc68882_top` (`rtl/fpu/mc68882/`): 3,168.2 ALMs, 81 M10Ks (717,400 bits), 0 DSPs.
+- `mc68030_top` (`rtl/cpu/mc68030/`): 6,877.7 ALMs, 27 M10Ks (225,280 bits), 0 DSPs.
+- `mc68882_top` (`rtl/fpu/mc68882/`): 3,211.0 ALMs, 81 M10Ks (717,400 bits), 0 DSPs.
 
 ### 4-Corner TimeQuest Timing Summary (0.000 ns TNS)
 
@@ -76,14 +71,14 @@ Closed across all four industrial voltage-temperature corners (Slow 1100mV 100C,
 
 | Clock Domain | Frequency | Worst Setup Slack | Worst Hold Slack | Setup TNS | Hold TNS |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| clk_40 (CPU, FPU, FMC, NuBus, I/O) | 40.000 MHz | +0.095 ns | +0.117 ns | 0.000 ns | 0.000 ns |
-| clk_80 (SDRAM, L2, DDR3 Arb, RPU) | 80.000 MHz | +0.052 ns | +0.076 ns | 0.000 ns | 0.000 ns |
-| clk_vid_100 (Video Pixel Mux) | 100.000 MHz | +0.871 ns | +0.076 ns | 0.000 ns | 0.000 ns |
-| pll_hdmi (1080p60 HDMI Scaler) | 148.500 MHz | +0.109 ns | +0.095 ns | 0.000 ns | 0.000 ns |
-| h2f_user0_clk (HPS sysmem) | 100.000 MHz | +3.823 ns | +0.158 ns | 0.000 ns | 0.000 ns |
-| pll_audio (Audio Out) | 24.576 MHz | +14.317 ns | +0.162 ns | 0.000 ns | 0.000 ns |
-| FPGA_CLK1_50 / FPGA_CLK2_50 | 50.000 MHz | +6.419 ns | +0.119 ns | 0.000 ns | 0.000 ns |
-| Design-Wide Worst-Case | — | +0.052 ns | +0.076 ns | 0.000 ns | 0.000 ns |
+| clk_40 (CPU, FPU, FMC, NuBus, I/O) | 40.000 MHz | +0.212 ns | +0.121 ns | 0.000 ns | 0.000 ns |
+| clk_80 (SDRAM, L2, DDR3 Arb, RPU) | 80.000 MHz | +0.386 ns | +0.164 ns | 0.000 ns | 0.000 ns |
+| clk_vid_100 (Video Pixel Mux) | 100.000 MHz | +0.556 ns | +0.120 ns | 0.000 ns | 0.000 ns |
+| pll_hdmi (1080p60 HDMI Scaler) | 148.500 MHz | +0.333 ns | +0.100 ns | 0.000 ns | 0.000 ns |
+| h2f_user0_clk (HPS sysmem) | 100.000 MHz | +3.585 ns | +0.109 ns | 0.000 ns | 0.000 ns |
+| pll_audio (Audio Out) | 24.576 MHz | +14.102 ns | +0.167 ns | 0.000 ns | 0.000 ns |
+| FPGA_CLK1_50 / FPGA_CLK2_50 | 50.000 MHz | +6.934 ns | +0.120 ns | 0.000 ns | 0.000 ns |
+| Design-Wide Worst-Case | — | +0.212 ns | +0.100 ns | 0.000 ns | 0.000 ns |
 
 ## Verification
 
@@ -102,4 +97,4 @@ Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later); 
 - MC68030 CPU and PMMU (`rtl/cpu/mc68030/`) and MC68882 FPU (`rtl/fpu/mc68882/`): Clean-sheet SystemVerilog (GPL-3.0-or-later) written from Motorola MC68030UM/AD, M68000PM/AD, MC68881UM/AD, and IEEE-754 hardware documentation.
 - VIA 6522 (`rtl/io/via6522.sv`) and Z8530 SCC (`rtl/io/z8530_scc.sv`): Adapted from Gideon Zweijtzer's GPL-2.0-or-later 6522 VIA implementation and open-source GPL-2.0-or-later Z8530 SCC RTL.
 - MiSTer framework (`sys/`): Verbatim [MiSTer-devel/Template_MiSTer](https://github.com/MiSTer-devel/Template_MiSTer) framework by Alexey Melnikov (Sorgelig) and contributors.
-- Firmware and media: This repository contains no Apple ROMs or operating system media; users must supply their own legally obtained firmware and disk images.
+- Firmware and media: Users must supply their own legally obtained 512 KB Macintosh IIfx System ROM and operating system disk images.

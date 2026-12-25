@@ -61,7 +61,7 @@ all: build
 
 build: obj_dir/Vsim_iifx_top
 
-obj_dir/Vsim_iifx_top: $(RTL_SRCS) $(wildcard $(RTL_DIR)/cpu/mc68030/rom/*.memh) $(wildcard $(RTL_DIR)/fpu/mc68882/rom/*.memh) sim_iifx_top.cpp
+obj_dir/Vsim_iifx_top: $(RTL_SRCS) $(wildcard $(RTL_DIR)/cpu/mc68030/rom/*.memh) $(wildcard $(RTL_DIR)/fpu/mc68882/rom/*.memh) $(wildcard $(RTL_DIR)/nubus/rom/*.memh) sim_iifx_top.cpp
 	$(VERILATOR) $(VFLAGS) $(RTL_SRCS) sim_iifx_top.cpp
 
 clean:
