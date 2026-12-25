@@ -388,19 +388,29 @@ static void test_via1_and_rtc(Sim& sim) {
     std::printf("  RTC seconds readback = 0x%08X (expected 0xE325B081)\n", sec);
     check(sec == 0xE325B081U, "RTC seconds init from host_timestamp + 0x7C25B080 + 1Hz tick (bit4 don't-care)");
 
-    // Check factory defaults ("NuMc" at $0C..$0F, $A8 at $10, $00 at $89)
+    // Check factory defaults ("NuMc" at $0C..$0F, $A8 at $10, SysParam+$10..+$13 at $08..$0B, $00 at $89)
     check(sim.rtc_read_xpram(0x0C) == 'N' &&
           sim.rtc_read_xpram(0x0D) == 'u' &&
           sim.rtc_read_xpram(0x0E) == 'M' &&
           sim.rtc_read_xpram(0x0F) == 'c', "RTC factory XPRAM $0C..$0F == 'NuMc'");
     check(sim.rtc_read_xpram(0x10) == 0xA8, "RTC factory XPRAM $10 == $A8");
+    check(sim.rtc_read_xpram(0x08) == 0x17 && sim.rtc_read_1byte(0xA1) == 0x17,
+          "RTC factory SPVolCtl ($08 / legacy $10) == $17");
+    check(sim.rtc_read_xpram(0x09) == 0x88 && sim.rtc_read_1byte(0xA5) == 0x88,
+          "RTC factory SPClikCaret ($09 / legacy $11) == $88");
+    check(sim.rtc_read_xpram(0x0A) == 0x00 && sim.rtc_read_1byte(0xA9) == 0x00,
+          "RTC factory SPMisc1 ($0A / legacy $12) == $00");
+    check(sim.rtc_read_xpram(0x0B) == 0x4C && sim.rtc_read_1byte(0xAD) == 0x4C,
+          "RTC factory SPMisc2 ($0B / legacy $13) == $4C");
+    check(sim.rtc_read_xpram(0x20) == 0x00 && sim.rtc_read_xpram(0x21) == 0x00 &&
+          sim.rtc_read_xpram(0x23) == 0x00, "RTC factory XPRAM $20..$23 cleared to $00");
     check(sim.rtc_read_xpram(0x77) == 0x01, "RTC factory XPRAM $77 == $01 (osDefault Mac OS)");
     check(sim.rtc_read_xpram(0x89) == 0x00, "RTC factory XPRAM $89 == $00 (Enhanced IOP)");
     check(sim.dut->nvram_dirty == 0, "RTC nvram_dirty == 0 before writes");
 
     // 7. Write Protect ($35): default WP=1 blocks writes
-    sim.rtc_write_xpram(0x20, 0x5A);
-    check(sim.rtc_read_xpram(0x20) == 0x13, "RTC WP=1 blocks XPRAM write");
+    sim.rtc_write_xpram(0x08, 0x5A);
+    check(sim.rtc_read_xpram(0x08) == 0x17, "RTC WP=1 blocks XPRAM write");
     sim.rtc_write_1byte(0x01, 0x11);
     check(sim.rtc_read_1byte(0x81) == 0x81, "RTC WP=1 blocks seconds write");
 
@@ -465,6 +475,45 @@ static void test_via1_and_rtc(Sim& sim) {
     sim.rtc_write_1byte(0x35, 0x80);
     sim.rtc_write_xpram(0x55, 0x00);
     check(sim.rtc_read_xpram(0x55) == (uint8_t)((0x55 * 37) ^ 0xA5), "RTC WP=1 re-enabled blocks write");
+
+    // 10. Legacy NVRAM save self-heal on nvram_ext_we (zeroed $08/$09 + misplaced $20..$23)
+    sim.dut->nvram_dirty_clr = 1;
+    sim.tick();
+    sim.dut->nvram_dirty_clr = 0;
+    sim.tick();
+    auto ext_load = [&](uint8_t addr, uint8_t val) {
+        sim.dut->nvram_ext_addr  = addr;
+        sim.dut->nvram_ext_wdata = val;
+        sim.dut->nvram_ext_we    = 1;
+        sim.tick();
+        sim.dut->nvram_ext_we    = 0;
+        sim.tick();
+    };
+    ext_load(0x00, 0x00);
+    ext_load(0x08, 0x00);
+    ext_load(0x09, 0x00);
+    ext_load(0x0A, 0x00);
+    ext_load(0x0B, 0x80);
+    ext_load(0x20, 0x13);
+    ext_load(0x21, 0x88);
+    ext_load(0x22, 0x00);
+    ext_load(0x23, 0x4C);
+    check(sim.rtc_read_xpram(0x08) == 0x17 &&
+          sim.rtc_read_xpram(0x09) == 0x88 &&
+          sim.rtc_read_xpram(0x0B) == 0xCC &&
+          sim.rtc_read_xpram(0x20) == 0x00 &&
+          sim.rtc_read_xpram(0x21) == 0x00 &&
+          sim.rtc_read_xpram(0x23) == 0x00 &&
+          sim.dut->nvram_dirty == 1,
+          "Legacy NVRAM load heals zeroed SPVolCtl/SPClikCaret/SPMisc2 and clears $20..$23");
+    ext_load(0x00, 0x00);
+    ext_load(0x08, 0x25);
+    ext_load(0x09, 0xCC);
+    ext_load(0x0B, 0x84);
+    check(sim.rtc_read_xpram(0x08) == 0x25 &&
+          sim.rtc_read_xpram(0x09) == 0xCC &&
+          sim.rtc_read_xpram(0x0B) == 0x84,
+          "Valid NVRAM load preserves customized SPVolCtl/SPClikCaret/SPMisc2");
 }
 
 static void test_scc(Sim& sim) {

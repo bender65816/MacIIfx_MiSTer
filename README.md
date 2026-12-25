@@ -59,16 +59,16 @@ Synthesized and fitted with Quartus Prime 17.0.2 Lite Edition for Cyclone V SE 5
 
 | Resource | Used | Available | Utilization |
 | --- | ---: | ---: | ---: |
-| Logic Utilization (ALMs) | 26,141 | 41,910 | 62.37% |
-| Total Registers | 25,720 | — | — |
+| Logic Utilization (ALMs) | 26,326 | 41,910 | 62.82% |
+| Total Registers | 25,798 | — | — |
 | M10K RAM Blocks | 311 | 553 | 56.24% |
 | Block Memory Bits | 2,460,468 | 5,662,720 | 43.45% |
 | DSP Blocks | 24 | 112 | 21.43% |
 | PLLs | 3 | 6 | 50.00% |
 
 Processor subsystem breakdown:
-- `mc68030_top` (`rtl/cpu/mc68030/`): 6,833.5 ALMs, 27 M10Ks (225,280 bits), 0 DSPs.
-- `mc68882_top` (`rtl/fpu/mc68882/`): 3,155.5 ALMs, 81 M10Ks (717,400 bits), 0 DSPs.
+- `mc68030_top` (`rtl/cpu/mc68030/`): 6,766.5 ALMs, 27 M10Ks (225,280 bits), 0 DSPs.
+- `mc68882_top` (`rtl/fpu/mc68882/`): 3,168.2 ALMs, 81 M10Ks (717,400 bits), 0 DSPs.
 
 ### 4-Corner TimeQuest Timing Summary (0.000 ns TNS)
 
@@ -76,14 +76,14 @@ Closed across all four industrial voltage-temperature corners (Slow 1100mV 100C,
 
 | Clock Domain | Frequency | Worst Setup Slack | Worst Hold Slack | Setup TNS | Hold TNS |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| clk_40 (CPU, FPU, FMC, NuBus, I/O) | 40.000 MHz | +0.786 ns | +0.103 ns | 0.000 ns | 0.000 ns |
-| clk_80 (SDRAM, L2, DDR3 Arb, RPU) | 80.000 MHz | +0.159 ns | +0.123 ns | 0.000 ns | 0.000 ns |
-| clk_vid_100 (Video Pixel Mux) | 100.000 MHz | +0.949 ns | +0.075 ns | 0.000 ns | 0.000 ns |
-| pll_hdmi (1080p60 HDMI Scaler) | 148.500 MHz | +0.258 ns | +0.097 ns | 0.000 ns | 0.000 ns |
-| h2f_user0_clk (HPS sysmem) | 100.000 MHz | +4.039 ns | +0.165 ns | 0.000 ns | 0.000 ns |
-| pll_audio (Audio Out) | 24.576 MHz | +14.438 ns | +0.132 ns | 0.000 ns | 0.000 ns |
-| FPGA_CLK1_50 / FPGA_CLK2_50 | 50.000 MHz | +7.399 ns | +0.120 ns | 0.000 ns | 0.000 ns |
-| Design-Wide Worst-Case | — | +0.159 ns | +0.075 ns | 0.000 ns | 0.000 ns |
+| clk_40 (CPU, FPU, FMC, NuBus, I/O) | 40.000 MHz | +0.095 ns | +0.117 ns | 0.000 ns | 0.000 ns |
+| clk_80 (SDRAM, L2, DDR3 Arb, RPU) | 80.000 MHz | +0.052 ns | +0.076 ns | 0.000 ns | 0.000 ns |
+| clk_vid_100 (Video Pixel Mux) | 100.000 MHz | +0.871 ns | +0.076 ns | 0.000 ns | 0.000 ns |
+| pll_hdmi (1080p60 HDMI Scaler) | 148.500 MHz | +0.109 ns | +0.095 ns | 0.000 ns | 0.000 ns |
+| h2f_user0_clk (HPS sysmem) | 100.000 MHz | +3.823 ns | +0.158 ns | 0.000 ns | 0.000 ns |
+| pll_audio (Audio Out) | 24.576 MHz | +14.317 ns | +0.162 ns | 0.000 ns | 0.000 ns |
+| FPGA_CLK1_50 / FPGA_CLK2_50 | 50.000 MHz | +6.419 ns | +0.119 ns | 0.000 ns | 0.000 ns |
+| Design-Wide Worst-Case | — | +0.052 ns | +0.076 ns | 0.000 ns | 0.000 ns |
 
 ## Verification
 

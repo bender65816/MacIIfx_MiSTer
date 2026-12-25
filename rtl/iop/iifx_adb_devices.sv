@@ -157,11 +157,15 @@ module iifx_adb_devices (
 	logic  [3:0] mse_addr;
 	logic  [7:0] mse_handler;
 	logic        mse_srq_en;
-	logic        mse_btn_l;       // 1 = pressed
-	logic        mse_btn_chg;
-	logic signed [10:0] mse_dx_acc;
-	logic signed [10:0] mse_dy_acc;
-	wire         mse_has_data = mse_btn_chg || (mse_dx_acc != 11'sd0) || (mse_dy_acc != 11'sd0);
+	(* ramstyle = "logic" *) logic               mse_q_btn  [0:7];
+	(* ramstyle = "logic" *) logic               mse_q_edge [0:7];
+	(* ramstyle = "logic" *) logic signed [10:0] mse_q_dx   [0:7];
+	(* ramstyle = "logic" *) logic signed [10:0] mse_q_dy   [0:7];
+	logic  [2:0] mse_rd_ptr;
+	logic  [2:0] mse_wr_ptr;
+	logic  [3:0] mse_cnt;
+	logic        mse_last_btn;
+	wire         mse_has_data = (mse_cnt != 4'd0);
 
 	// 4-bit rotating random ID for Talk Reg 3
 	logic  [3:0] rand_lfsr;
@@ -170,16 +174,28 @@ module iifx_adb_devices (
 	logic        ps2_key_stb_d;
 	logic        ps2_mouse_stb_d;
 
-	// Clamped 7-bit mouse delta helper
-	logic signed [6:0] mse_dx_clamp, mse_dy_clamp;
+	// Head mouse segment and clamped 7-bit delta
+	logic               mse_head_btn;
+	logic signed [10:0] mse_head_dx, mse_head_dy;
+	logic signed  [6:0] mse_dx_clamp, mse_dy_clamp;
+	logic signed [10:0] mse_rem_dx, mse_rem_dy;
+	logic               mse_head_drained;
 	always_comb begin
-		if (mse_dx_acc > 11'sd63)       mse_dx_clamp = 7'sd63;
-		else if (mse_dx_acc < -11'sd64) mse_dx_clamp = 7'sh40;
-		else                            mse_dx_clamp = mse_dx_acc[6:0];
+		mse_head_btn = mse_q_btn[mse_rd_ptr];
+		mse_head_dx  = mse_q_dx[mse_rd_ptr];
+		mse_head_dy  = mse_q_dy[mse_rd_ptr];
 
-		if (mse_dy_acc > 11'sd63)       mse_dy_clamp = 7'sd63;
-		else if (mse_dy_acc < -11'sd64) mse_dy_clamp = 7'sh40;
-		else                            mse_dy_clamp = mse_dy_acc[6:0];
+		if (mse_head_dx > 11'sd63)       mse_dx_clamp = 7'sd63;
+		else if (mse_head_dx < -11'sd64) mse_dx_clamp = 7'sh40;
+		else                             mse_dx_clamp = mse_head_dx[6:0];
+
+		if (mse_head_dy > 11'sd63)       mse_dy_clamp = 7'sd63;
+		else if (mse_head_dy < -11'sd64) mse_dy_clamp = 7'sh40;
+		else                             mse_dy_clamp = mse_head_dy[6:0];
+
+		mse_rem_dx       = mse_head_dx - $signed({{4{mse_dx_clamp[6]}}, mse_dx_clamp});
+		mse_rem_dy       = mse_head_dy - $signed({{4{mse_dy_clamp[6]}}, mse_dy_clamp});
+		mse_head_drained = (mse_rem_dx == 11'sd0) && (mse_rem_dy == 11'sd0);
 	end
 
 	// ------------------------------------------------------------------------
@@ -226,7 +242,9 @@ module iifx_adb_devices (
 	logic        ps2_key_push_raw;
 	logic        ps2_mse_stb;
 	logic signed [10:0] ps2_dx_ext, ps2_dy_ext;
-	logic        ps2_btn_tgl;
+	logic        ps2_btn_in;
+	logic        ps2_btn_edge;
+	logic        ps2_has_mot;
 
 	logic  [7:0] next_cmd_w;
 	logic        adb_reset_pulse;
@@ -237,15 +255,26 @@ module iifx_adb_devices (
 	logic        kbd_push_ok;
 	logic        adb_mse_clr;
 	logic        adb_mse_talk0;
+	logic  [2:0] mse_tail_ptr;
+	logic signed [11:0] mse_coal_dx, mse_coal_dy;
+	logic signed [10:0] mse_coal_dx_sat, mse_coal_dy_sat;
+	logic        mse_pop;
+	logic        mse_can_push;
+	logic        mse_tail_busy;
+	logic        mse_do_coalesce;
+	logic        mse_do_push;
+	logic        mse_full_ovf_mot;
 
 	always_comb begin
 		ps2_mapped       = ps2_to_adb(ps2_key[8], ps2_key[7:0]);
 		ps2_key_push_raw = (ps2_key[10] != ps2_key_stb_d) && ps2_mapped[7];
 
-		ps2_mse_stb = (ps2_mouse[24] != ps2_mouse_stb_d);
-		ps2_dx_ext  = ps2_mse_stb ? {{2{ps2_mouse[4]}}, ps2_mouse[4], ps2_mouse[15:8]} : 11'sd0;
-		ps2_dy_ext  = ps2_mse_stb ? -{{2{ps2_mouse[5]}}, ps2_mouse[5], ps2_mouse[23:16]} : 11'sd0;
-		ps2_btn_tgl = ps2_mse_stb && (ps2_mouse[0] != mse_btn_l);
+		ps2_mse_stb  = (ps2_mouse[24] != ps2_mouse_stb_d);
+		ps2_dx_ext   = ps2_mse_stb ? {{2{ps2_mouse[4]}}, ps2_mouse[4], ps2_mouse[15:8]} : 11'sd0;
+		ps2_dy_ext   = ps2_mse_stb ? -{{2{ps2_mouse[5]}}, ps2_mouse[5], ps2_mouse[23:16]} : 11'sd0;
+		ps2_btn_in   = ps2_mouse[0];
+		ps2_btn_edge = ps2_mse_stb && (ps2_btn_in != mse_last_btn);
+		ps2_has_mot  = ps2_mse_stb && ((ps2_dx_ext != 11'sd0) || (ps2_dy_ext != 11'sd0));
 
 		next_cmd_w      = {cmd_byte[6:0], (low_ticks < timer)};
 		adb_reset_pulse = ce_1m9584 && (adb_state == ADB_ATTN_LOW) && adb_host_drive_low && (timer == T_RESET_MIN);
@@ -264,6 +293,30 @@ module iifx_adb_devices (
 		                  (adb_cmd_fire && (next_cmd_w[3:2] == 2'b01) && (next_cmd_w[7:4] == mse_addr));
 		adb_mse_talk0   = adb_cmd_fire && (next_cmd_w[3:2] == 2'b11) && (next_cmd_w[7:4] == mse_addr) &&
 		                  (next_cmd_w[1:0] == 2'd0) && mse_has_data;
+
+		mse_tail_ptr    = mse_wr_ptr - 3'd1;
+		mse_coal_dx     = $signed({mse_q_dx[mse_tail_ptr][10], mse_q_dx[mse_tail_ptr]}) +
+		                  $signed({ps2_dx_ext[10], ps2_dx_ext});
+		mse_coal_dy     = $signed({mse_q_dy[mse_tail_ptr][10], mse_q_dy[mse_tail_ptr]}) +
+		                  $signed({ps2_dy_ext[10], ps2_dy_ext});
+
+		if (mse_coal_dx > 12'sd511)       mse_coal_dx_sat = 11'sd511;
+		else if (mse_coal_dx < -12'sd512) mse_coal_dx_sat = -11'sd512;
+		else                              mse_coal_dx_sat = mse_coal_dx[10:0];
+
+		if (mse_coal_dy > 12'sd511)       mse_coal_dy_sat = 11'sd511;
+		else if (mse_coal_dy < -12'sd512) mse_coal_dy_sat = -11'sd512;
+		else                              mse_coal_dy_sat = mse_coal_dy[10:0];
+
+		mse_pop          = adb_mse_talk0 && mse_head_drained;
+		mse_can_push     = (mse_cnt < 4'd8) || mse_pop;
+		mse_tail_busy    = adb_mse_talk0 && (mse_cnt == 4'd1);
+		mse_do_coalesce  = !adb_mse_clr && !ps2_btn_edge && ps2_has_mot &&
+		                   (mse_cnt != 4'd0) && !mse_tail_busy &&
+		                   (!mse_q_edge[mse_tail_ptr] || !mse_can_push);
+		mse_do_push      = !adb_mse_clr && !mse_do_coalesce && (ps2_btn_edge || ps2_has_mot) && mse_can_push;
+		mse_full_ovf_mot = !adb_mse_clr && !mse_do_coalesce && !mse_do_push && ps2_has_mot &&
+		                   (mse_cnt != 4'd0) && !mse_tail_busy;
 	end
 
 	always_ff @(posedge clk_40) begin
@@ -294,14 +347,20 @@ module iifx_adb_devices (
 			mse_addr          <= 4'h3;
 			mse_handler       <= 8'h01;
 			mse_srq_en        <= 1'b1;
-			mse_btn_l         <= 1'b0;
-			mse_btn_chg       <= 1'b0;
-			mse_dx_acc        <= 11'sd0;
-			mse_dy_acc        <= 11'sd0;
+			mse_rd_ptr        <= 3'd0;
+			mse_wr_ptr        <= 3'd0;
+			mse_cnt           <= 4'd0;
+			mse_last_btn      <= ps2_mouse[0];
+			for (int i = 0; i < 8; i++) begin
+				mse_q_btn[i]  <= 1'b0;
+				mse_q_edge[i] <= 1'b0;
+				mse_q_dx[i]   <= 11'sd0;
+				mse_q_dy[i]   <= 11'sd0;
+			end
 
 			rand_lfsr         <= 4'h5;
-			ps2_key_stb_d     <= 1'b0;
-			ps2_mouse_stb_d   <= 1'b0;
+			ps2_key_stb_d     <= ps2_key[10];
+			ps2_mouse_stb_d   <= ps2_mouse[24];
 		end else begin
 			// 4-bit LFSR for collision-free Talk Reg 3 random ID
 			rand_lfsr <= {rand_lfsr[2:0], rand_lfsr[3] ^ rand_lfsr[2]};
@@ -344,38 +403,41 @@ module iifx_adb_devices (
 			end
 
 			// ----------------------------------------------------------------
-			// Arbitrated Mouse Delta & Button Updates
+			// Ordered Mouse Motion & Button Event Queue
 			// ----------------------------------------------------------------
 			ps2_mouse_stb_d <= ps2_mouse[24];
-			if (ps2_btn_tgl) begin
-				mse_btn_l <= ps2_mouse[0];
-			end
-
 			if (adb_mse_clr) begin
-				mse_dx_acc  <= 11'sd0;
-				mse_dy_acc  <= 11'sd0;
-				mse_btn_chg <= 1'b0;
+				mse_rd_ptr <= 3'd0;
+				mse_wr_ptr <= 3'd0;
+				mse_cnt    <= 4'd0;
+				if (adb_reset_pulse || adb_send_reset)
+					mse_last_btn <= 1'b0;
 			end else begin
-				if (ps2_mse_stb || adb_mse_talk0) begin
-					logic signed [11:0] dx_sub, dy_sub, next_dx, next_dy;
-					dx_sub  = adb_mse_talk0 ? {{5{mse_dx_clamp[6]}}, mse_dx_clamp} : 12'sd0;
-					dy_sub  = adb_mse_talk0 ? {{5{mse_dy_clamp[6]}}, mse_dy_clamp} : 12'sd0;
-					next_dx = $signed({mse_dx_acc[10], mse_dx_acc}) + $signed({ps2_dx_ext[10], ps2_dx_ext}) - dx_sub;
-					next_dy = $signed({mse_dy_acc[10], mse_dy_acc}) + $signed({ps2_dy_ext[10], ps2_dy_ext}) - dy_sub;
-
-					if (next_dx > 12'sd511)       mse_dx_acc <= 11'sd511;
-					else if (next_dx < -12'sd512) mse_dx_acc <= -11'sd512;
-					else                          mse_dx_acc <= next_dx[10:0];
-
-					if (next_dy > 12'sd511)       mse_dy_acc <= 11'sd511;
-					else if (next_dy < -12'sd512) mse_dy_acc <= -11'sd512;
-					else                          mse_dy_acc <= next_dy[10:0];
+				if (adb_mse_talk0) begin
+					if (mse_head_drained) begin
+						mse_rd_ptr <= mse_rd_ptr + 3'd1;
+					end else begin
+						mse_q_dx[mse_rd_ptr] <= mse_rem_dx;
+						mse_q_dy[mse_rd_ptr] <= mse_rem_dy;
+					end
 				end
 
-				if (ps2_btn_tgl)
-					mse_btn_chg <= 1'b1;
-				else if (adb_mse_talk0)
-					mse_btn_chg <= 1'b0;
+				if (mse_do_coalesce || mse_full_ovf_mot) begin
+					mse_q_dx[mse_tail_ptr] <= mse_coal_dx_sat;
+					mse_q_dy[mse_tail_ptr] <= mse_coal_dy_sat;
+				end else if (mse_do_push) begin
+					mse_q_btn[mse_wr_ptr]  <= ps2_btn_in;
+					mse_q_edge[mse_wr_ptr] <= ps2_btn_edge;
+					mse_q_dx[mse_wr_ptr]   <= ps2_dx_ext;
+					mse_q_dy[mse_wr_ptr]   <= ps2_dy_ext;
+					mse_wr_ptr             <= mse_wr_ptr + 3'd1;
+					if (ps2_btn_edge)
+						mse_last_btn <= ps2_btn_in;
+				end
+
+				if (mse_do_push != mse_pop) begin
+					mse_cnt <= mse_do_push ? (mse_cnt + 4'd1) : (mse_cnt - 4'd1);
+				end
 			end
 
 			// ----------------------------------------------------------------
@@ -527,7 +589,7 @@ module iifx_adb_devices (
 											case (c_reg)
 												2'd0: begin
 													if (mse_has_data) begin
-														tx_shift     <= {~mse_btn_l, mse_dy_clamp, 1'b1, mse_dx_clamp};
+														tx_shift     <= {~mse_head_btn, mse_dy_clamp, 1'b1, mse_dx_clamp};
 														talk_pending <= 1'b1;
 													end
 												end

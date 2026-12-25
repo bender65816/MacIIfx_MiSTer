@@ -158,6 +158,7 @@ module iifx_via1_rtc (
 	reg        dirty_r;
 	reg        we_stb_r;
 	reg        cfg_addr32_prev;
+	reg        nvr_legacy_heal;
 
 	reg  [2:0] rtc_state;
 	reg  [2:0] rtc_bit_cnt;
@@ -199,6 +200,7 @@ module iifx_via1_rtc (
 		dirty_r        = 1'b0;
 		we_stb_r       = 1'b0;
 		cfg_addr32_prev = 1'b0;
+		nvr_legacy_heal = 1'b0;
 		rtc_state      = RTC_CMD;
 		rtc_bit_cnt    = 3'd0;
 		rtc_rx_shift   = 8'h00;
@@ -217,20 +219,21 @@ module iifx_via1_rtc (
 		rtc_load_tx_q   = 1'b0;
 		for (i = 0; i < 256; i = i + 1)
 			xpram[i] = 8'h00;
+		xpram[8'h08] = 8'h17; // SPVolCtl ('mcky' tracking 2, speaker volume 7; ROM $4080C686)
+		xpram[8'h09] = 8'h88; // SPClikCaret (DoubleTime/CaretTime = 32 ticks; ROM $4080C687)
+		xpram[8'h0A] = 8'h00; // SPMisc1
+		xpram[8'h0B] = 8'h4C; // SPMisc2 (mouse scaling on, menu blink 3; ROM $4080C689)
 		xpram[8'h0C] = 8'h4E; // 'N'
 		xpram[8'h0D] = 8'h75; // 'u'
 		xpram[8'h0E] = 8'h4D; // 'M'
 		xpram[8'h0F] = 8'h63; // 'c'
-		xpram[8'h10] = 8'hA8; // PRAM valid signature (ROM $4080C676 table)
+		xpram[8'h10] = 8'hA8; // SPValid signature (ROM $4080C676 table)
 		xpram[8'h14] = 8'hCC; // SPPortA hi
 		xpram[8'h15] = 8'h0A; // SPPortA lo
 		xpram[8'h16] = 8'hCC; // SPPortB hi
 		xpram[8'h17] = 8'h0A; // SPPortB lo
-		xpram[8'h1D] = 8'h02; // SPKbd hi
-		xpram[8'h1E] = 8'h63; // SPKbd lo
-		xpram[8'h20] = 8'h13; // SPClikCaret hi
-		xpram[8'h21] = 8'h88; // SPClikCaret lo
-		xpram[8'h23] = 8'h4F; // SPVolCtl (speaker volume 7)
+		xpram[8'h1D] = 8'h02; // SPFont lo (Geneva)
+		xpram[8'h1E] = 8'h63; // SPKbd (repeat threshold 6, rate 3)
 		xpram[8'h77] = 8'h01; // osDefault = 1 (Mac OS, ROM $4080C68A table)
 		xpram[8'h78] = 8'hFF; // bootDefault
 		xpram[8'h79] = 8'hFF;
@@ -280,6 +283,7 @@ module iifx_via1_rtc (
 			xpram_pend_addr <= 8'h8A;
 			xpram_pend_data <= cfg_addr32_en ? 8'h05 : 8'h00;
 			cfg_addr32_prev <= cfg_addr32_en;
+			nvr_legacy_heal <= 1'b0;
 		end else begin
 			if (nvram_dirty_clr)
 				dirty_r <= 1'b0;
@@ -291,6 +295,22 @@ module iifx_via1_rtc (
 				xpram_pend_we   <= 1'b1;
 				xpram_pend_addr <= nvram_ext_addr;
 				xpram_pend_data <= nvram_ext_wdata;
+				if (nvram_ext_addr == 8'h00)
+					nvr_legacy_heal <= 1'b0;
+				if ((nvram_ext_addr == 8'h08) && (nvram_ext_wdata == 8'h00)) begin
+					xpram_pend_data <= 8'h17;
+					dirty_r         <= 1'b1;
+					we_stb_r        <= 1'b1;
+				end else if ((nvram_ext_addr == 8'h09) && (nvram_ext_wdata == 8'h00)) begin
+					xpram_pend_data <= 8'h88;
+					nvr_legacy_heal <= 1'b1;
+					dirty_r         <= 1'b1;
+					we_stb_r        <= 1'b1;
+				end else if ((nvram_ext_addr == 8'h0B) && nvr_legacy_heal && (nvram_ext_wdata[6:0] == 7'h00)) begin
+					xpram_pend_data <= {nvram_ext_wdata[7], 7'h4C};
+				end else if ((nvram_ext_addr[7:2] == 6'b0010_00) && nvr_legacy_heal) begin
+					xpram_pend_data <= 8'h00;
+				end
 			end else if ((cfg_addr32_en != cfg_addr32_prev) && rtc_ce_n) begin
 				xpram_pend_we   <= 1'b1;
 				xpram_pend_addr <= 8'h8A;

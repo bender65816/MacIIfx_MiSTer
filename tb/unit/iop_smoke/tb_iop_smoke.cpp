@@ -54,6 +54,10 @@ struct SimEnv {
 		top.periph_dreq2 = 0;
 		top.ps2_key = 0;
 		top.ps2_mouse = 0;
+		ps2_key_stb = 0;
+		ps2_mse_stb = 0;
+		top.ps2_key = 0;
+		top.ps2_mouse = 0;
 	}
 
 	void tick() {
@@ -118,6 +122,10 @@ struct SimEnv {
 		top.periph_irq = 0;
 		top.periph_dreq1 = 0;
 		top.periph_dreq2 = 0;
+		top.ps2_key = 0;
+		top.ps2_mouse = 0;
+		ps2_key_stb = 0;
+		ps2_mse_stb = 0;
 		dma_mode = false;
 		dma_rx_fifo.clear();
 		dma_rx_idx = 0;
@@ -898,6 +906,184 @@ static void test_suite4_adb_bitbang(SimEnv &sim) {
 	      sim.sram_read_byte(0x0210), sim.sram_read_byte(0x0211), sim.sram_read_byte(0x0212));
 }
 
+// ============================================================================
+// Suite 5: Ordered ADB Mouse Segment Queue (Multi-Packet Drain + Double-Click)
+// ============================================================================
+static void test_suite5_adb_mouse_queue(SimEnv &sim) {
+	std::printf("=== Suite 5: Ordered ADB Mouse Segment Queue ===\n");
+	sim.reset_dut();
+
+	Asm65 a(0x0400);
+
+	uint16_t fn_delay_x = a.pc();
+	a.op(0xCA);
+	a.op_b(0xD0, 0xFD);
+	a.op(0x60);
+
+	uint16_t fn_send_bit = a.pc();
+	a.op_b(0xB0, 0x00); size_t br_send1 = a.buf.size() - 1;
+	a.op_b(0xA9, 0x02); a.op_w(0x8D, 0xF032);
+	a.op_b(0xA2, 23);   a.op_w(0x20, fn_delay_x);
+	a.op_w(0x9C, 0xF032);
+	a.op_b(0xA2, 12);   a.op_w(0x20, fn_delay_x);
+	a.op(0x60);
+	a.patch_rel(br_send1, a.pc());
+	a.op_b(0xA9, 0x02); a.op_w(0x8D, 0xF032);
+	a.op_b(0xA2, 12);   a.op_w(0x20, fn_delay_x);
+	a.op_w(0x9C, 0xF032);
+	a.op_b(0xA2, 23);   a.op_w(0x20, fn_delay_x);
+	a.op(0x60);
+
+	uint16_t fn_send_byte = a.pc();
+	a.op_b(0xA0, 0x08);
+	uint16_t sb_loop = a.pc();
+	a.op_b(0x06, 0x10);
+	a.op_w(0x20, fn_send_bit);
+	a.op(0x88);
+	a.op_b(0xD0, (uint8_t)((int)sb_loop - (int)(a.pc() + 2)));
+	a.op(0x60);
+
+	uint16_t fn_send_cmd = a.pc();
+	a.op_b(0x85, 0x10);
+	a.op_b(0xA9, 0x02); a.op_w(0x8D, 0xF032);
+	a.op_b(0xA0, 12);
+	uint16_t attn_l = a.pc();
+	a.op_b(0xA2, 25); a.op_w(0x20, fn_delay_x);
+	a.op(0x88);
+	a.op_b(0xD0, (uint8_t)((int)attn_l - (int)(a.pc() + 2)));
+	a.op_w(0x9C, 0xF032);
+	a.op_b(0xA2, 24); a.op_w(0x20, fn_delay_x);
+	a.op_w(0x20, fn_send_byte);
+	a.op_b(0xA9, 0x02); a.op_w(0x8D, 0xF032);
+	a.op_b(0xA2, 24); a.op_w(0x20, fn_delay_x);
+	a.op_w(0x9C, 0xF032);
+	uint16_t wait_hi = a.pc();
+	a.op_w(0xAD, 0xF032);
+	a.op_b(0x29, 0x04);
+	a.op_b(0xF0, (uint8_t)((int)wait_hi - (int)(a.pc() + 2)));
+	a.op(0x60);
+
+	uint16_t fn_recv_2bytes = a.pc();
+	a.op_b(0x64, 0x13);
+	a.op_b(0xA2, 100);
+	uint16_t w_start_lo = a.pc();
+	a.op_w(0xAD, 0xF032);
+	a.op_b(0x29, 0x04);
+	a.op_b(0xF0, 0x00); size_t br_got_start = a.buf.size() - 1;
+	a.op(0xCA);
+	a.op_b(0xD0, (uint8_t)((int)w_start_lo - (int)(a.pc() + 2)));
+	a.op(0x60);
+	uint16_t w_start_hi = a.pc();
+	a.patch_rel(br_got_start, w_start_hi);
+	a.op_w(0xAD, 0xF032);
+	a.op_b(0x29, 0x04);
+	a.op_b(0xF0, (uint8_t)((int)w_start_hi - (int)(a.pc() + 2)));
+	a.op_b(0xA0, 16);
+	uint16_t rx_loop = a.pc();
+	uint16_t w_fall = a.pc();
+	a.op_w(0xAD, 0xF032);
+	a.op_b(0x29, 0x04);
+	a.op_b(0xD0, (uint8_t)((int)w_fall - (int)(a.pc() + 2)));
+	a.op_b(0xA2, 0);
+	uint16_t m_lo = a.pc();
+	a.op(0xE8);
+	a.op_w(0xAD, 0xF032);
+	a.op_b(0x29, 0x04);
+	a.op_b(0xF0, (uint8_t)((int)m_lo - (int)(a.pc() + 2)));
+	a.op_b(0x86, 0x18);
+	a.op_b(0xA2, 0);
+	uint16_t m_hi = a.pc();
+	a.op(0xE8);
+	a.op_w(0xAD, 0xF032);
+	a.op_b(0x29, 0x04);
+	a.op_b(0xD0, (uint8_t)((int)m_hi - (int)(a.pc() + 2)));
+	a.op_b(0xE4, 0x18);
+	a.op_b(0x26, 0x15);
+	a.op_b(0x26, 0x14);
+	a.op(0x88);
+	a.op_b(0xD0, (uint8_t)((int)rx_loop - (int)(a.pc() + 2)));
+	uint16_t w_stop_hi = a.pc();
+	a.op_w(0xAD, 0xF032);
+	a.op_b(0x29, 0x04);
+	a.op_b(0xF0, (uint8_t)((int)w_stop_hi - (int)(a.pc() + 2)));
+	a.op_b(0xA9, 0x01); a.op_b(0x85, 0x13);
+	a.op(0x60);
+
+	uint16_t main_pc = a.pc();
+	a.op_w(0x9C, 0xF030);
+	// Signal ready ($023E = 1) and wait for burst injection ($023D != 0)
+	a.op_b(0xA9, 0x01); a.op_w(0x8D, 0x023E);
+	uint16_t wait_inj = a.pc();
+	a.op_w(0xAD, 0x023D);
+	a.op_b(0xF0, (uint8_t)((int)wait_inj - (int)(a.pc() + 2)));
+
+	// Poll Mouse Talk 0 ($3C) 8 times, storing {ok, hi, lo} at $0240 + 3*i
+	a.op_b(0x64, 0x1A); // idx = 0
+	a.op_b(0xA9, 0x08); a.op_b(0x85, 0x1B); // polls_left = 8
+	uint16_t poll_loop = a.pc();
+	a.op_b(0xA9, 0x3C); a.op_w(0x20, fn_send_cmd);
+	a.op_w(0x20, fn_recv_2bytes);
+	a.op_b(0xA6, 0x1A);
+	a.op_b(0xA5, 0x13); a.op_w(0x9D, 0x0240); a.op(0xE8);
+	a.op_b(0xA5, 0x14); a.op_w(0x9D, 0x0240); a.op(0xE8);
+	a.op_b(0xA5, 0x15); a.op_w(0x9D, 0x0240); a.op(0xE8);
+	a.op_b(0x86, 0x1A);
+	a.op_b(0xA2, 40); a.op_w(0x20, fn_delay_x);
+	a.op_b(0xC6, 0x1B);
+	a.op_b(0xD0, (uint8_t)((int)poll_loop - (int)(a.pc() + 2)));
+
+	a.op_b(0xA9, 0x55); a.op_w(0x8D, 0x023F);
+	uint16_t done_spin = a.pc();
+	a.op_w(0x4C, done_spin);
+
+	sim.sram_write_block(0x0400, a.buf.data(), a.buf.size());
+	sim.sram_write_byte(0x023D, 0x00);
+	sim.sram_write_byte(0x023E, 0x00);
+	sim.sram_write_byte(0x023F, 0x00);
+	uint8_t vecs[4] = {(uint8_t)(main_pc & 0xFF), (uint8_t)(main_pc >> 8), 0x00, 0x04};
+	sim.sram_write_block(0x7FFC, vecs, 4);
+
+	sim.set_iop_run(true);
+	for (int i = 0; i < 20 && sim.sram_read_byte(0x023E) == 0; i++)
+		sim.run_65c02_cycles(500);
+	CHECK(sim.sram_read_byte(0x023E) == 0x01, "Suite 5 ready for mouse burst");
+
+	// Inject coalesced >63 motion, double-click (down/up/down/up), and trailing motion before any poll
+	sim.inject_ps2_mouse(false, 60, 50);
+	sim.inject_ps2_mouse(false, 40, 40);
+	sim.inject_ps2_mouse(true,   0,  0);
+	sim.inject_ps2_mouse(false,  0,  0);
+	sim.inject_ps2_mouse(true,   0,  0);
+	sim.inject_ps2_mouse(false,  0,  0);
+	sim.inject_ps2_mouse(false, -25, -10);
+	sim.sram_write_byte(0x023D, 0x01);
+
+	for (int i = 0; i < 120 && sim.sram_read_byte(0x023F) == 0; i++)
+		sim.run_65c02_cycles(1000);
+	CHECK(sim.sram_read_byte(0x023F) == 0x55, "Suite 5 completed 8 Talk0 polls");
+
+	const uint8_t exp[7][3] = {
+		{1, 0xC0, 0xBF}, // Poll 0: btn=up, dy=-64, dx=+63
+		{1, 0xE6, 0xA5}, // Poll 1: btn=up, dy=-26, dx=+37 (pre-click motion fully drained)
+		{1, 0x00, 0x80}, // Poll 2: 1st press (btn=down, dy=0, dx=0)
+		{1, 0x80, 0x80}, // Poll 3: 1st release (btn=up, dy=0, dx=0)
+		{1, 0x00, 0x80}, // Poll 4: 2nd press (btn=down, dy=0, dx=0)
+		{1, 0x80, 0x80}, // Poll 5: 2nd release (btn=up, dy=0, dx=0)
+		{1, 0x8A, 0xE7}, // Poll 6: trailing motion separate from release (btn=up, dy=+10, dx=-25)
+	};
+	for (int i = 0; i < 7; i++) {
+		uint8_t ok = sim.sram_read_byte(0x0240 + 3 * i + 0);
+		uint8_t hi = sim.sram_read_byte(0x0240 + 3 * i + 1);
+		uint8_t lo = sim.sram_read_byte(0x0240 + 3 * i + 2);
+		CHECK(ok == exp[i][0] && hi == exp[i][1] && lo == exp[i][2],
+		      "Mouse queue poll %d: got ok=%d %02X/%02X exp ok=%d %02X/%02X",
+		      i, ok, hi, lo, exp[i][0], exp[i][1], exp[i][2]);
+	}
+	CHECK(sim.sram_read_byte(0x0240 + 3 * 7 + 0) == 0,
+	      "Mouse queue poll 7 empty -> no Talk0 response (ok=%d)",
+	      sim.sram_read_byte(0x0240 + 3 * 7 + 0));
+}
+
 int main(int argc, char **argv) {
 	Verilated::commandArgs(argc, argv);
 	SimEnv sim;
@@ -906,6 +1092,7 @@ int main(int argc, char **argv) {
 	test_suite2_ram_and_errscciop(sim);
 	test_suite3_bypass_timer_dma_irq(sim);
 	test_suite4_adb_bitbang(sim);
+	test_suite5_adb_mouse_queue(sim);
 
 	std::printf("\n========================================\n");
 	std::printf("IOP/ADB SMOKE RESULT: %d passed, %d failed\n", g_pass, g_fail);
