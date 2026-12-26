@@ -38,7 +38,7 @@ module mc68882_top
 	logic        [79:0] apu_rdata_b;
 	logic         [2:0] apu_we3;
 	logic         [7:0] apu_waddr;
-	logic        [31:0] apu_wdata32;
+	logic        [79:0] apu_wdata80;
 	logic               apu_w_copy_a;
 	logic        [10:0] urom_addr;
 	fpu_uword_t         urom_word;
@@ -46,6 +46,7 @@ module mc68882_top
 
 	logic               apu_abort;
 	logic               cmd_valid;
+	logic               cmd_from_cu;
 	fpu_cmd_kind_e      cmd_kind;
 	logic         [6:0] cmd_opmode;
 	logic         [2:0] cmd_fmt;
@@ -56,9 +57,11 @@ module mc68882_top
 	logic signed  [6:0] cmd_k_factor;
 	logic               biu_op_we;
 	logic         [1:0] biu_op_widx;
+	logic         [3:0] biu_op_be4;
 	logic        [31:0] biu_op_wdata;
 	logic         [1:0] fpcr_rnd_mode;
 	logic         [1:0] fpcr_rnd_prec;
+	logic               fpcr_exc_en_zero;
 
 	logic               apu_busy;
 	logic               apu_done;
@@ -96,7 +99,7 @@ module mc68882_top
 		.apu_rdata_b    (apu_rdata_b),
 		.apu_we3        (apu_we3),
 		.apu_waddr      (apu_waddr),
-		.apu_wdata32    (apu_wdata32),
+		.apu_wdata80    (apu_wdata80),
 		.apu_w_copy_a   (apu_w_copy_a),
 		.fp_valid_mask (fp_valid_mask),
 		.fp_reset_null (fp_reset_null),
@@ -111,6 +114,7 @@ module mc68882_top
 		.reset          (reset),
 		.abort          (apu_abort),
 		.cmd_valid      (cmd_valid),
+		.cmd_from_cu    (cmd_from_cu),
 		.cmd_kind       (cmd_kind),
 		.cmd_opmode     (cmd_opmode),
 		.cmd_fmt        (cmd_fmt),
@@ -119,11 +123,13 @@ module mc68882_top
 		.cmd_cos_fp     (cmd_cos_fp),
 		.cmd_is_fsincos (cmd_is_fsincos),
 		.cmd_k_factor   (cmd_k_factor),
-		.biu_op_we      (biu_op_we),
-		.biu_op_widx    (biu_op_widx),
-		.biu_op_wdata   (biu_op_wdata),
-		.fpcr_rnd_mode  (fpcr_rnd_mode),
-		.fpcr_rnd_prec  (fpcr_rnd_prec),
+		.biu_op_we        (biu_op_we),
+		.biu_op_widx      (biu_op_widx),
+		.biu_op_be4       (biu_op_be4),
+		.biu_op_wdata     (biu_op_wdata),
+		.fpcr_rnd_mode    (fpcr_rnd_mode),
+		.fpcr_rnd_prec    (fpcr_rnd_prec),
+		.fpcr_exc_en_zero (fpcr_exc_en_zero),
 		.apu_busy       (apu_busy),
 		.apu_done       (apu_done),
 		.apu_dst_mask   (apu_dst_mask),
@@ -142,7 +148,7 @@ module mc68882_top
 		.fp_valid_mask  (fp_valid_mask),
 		.apu_we3        (apu_we3),
 		.apu_waddr      (apu_waddr),
-		.apu_wdata32    (apu_wdata32),
+		.apu_wdata80    (apu_wdata80),
 		.apu_w_copy_a   (apu_w_copy_a),
 		.urom_addr      (urom_addr),
 		.urom_word      (urom_word),
@@ -182,6 +188,7 @@ module mc68882_top
 		.fp_reset_null  (fp_reset_null),
 		.apu_abort      (apu_abort),
 		.cmd_valid      (cmd_valid),
+		.cmd_from_cu    (cmd_from_cu),
 		.cmd_kind       (cmd_kind),
 		.cmd_opmode     (cmd_opmode),
 		.cmd_fmt        (cmd_fmt),
@@ -190,11 +197,13 @@ module mc68882_top
 		.cmd_cos_fp     (cmd_cos_fp),
 		.cmd_is_fsincos (cmd_is_fsincos),
 		.cmd_k_factor   (cmd_k_factor),
-		.biu_op_we      (biu_op_we),
-		.biu_op_widx    (biu_op_widx),
-		.biu_op_wdata   (biu_op_wdata),
-		.fpcr_rnd_mode  (fpcr_rnd_mode),
-		.fpcr_rnd_prec  (fpcr_rnd_prec),
+		.biu_op_we        (biu_op_we),
+		.biu_op_widx      (biu_op_widx),
+		.biu_op_be4       (biu_op_be4),
+		.biu_op_wdata     (biu_op_wdata),
+		.fpcr_rnd_mode    (fpcr_rnd_mode),
+		.fpcr_rnd_prec    (fpcr_rnd_prec),
+		.fpcr_exc_en_zero (fpcr_exc_en_zero),
 		.apu_busy       (apu_busy),
 		.apu_done       (apu_done),
 		.apu_dst_mask   (apu_dst_mask),

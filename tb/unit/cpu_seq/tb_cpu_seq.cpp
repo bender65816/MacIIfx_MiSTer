@@ -58,6 +58,7 @@ constexpr uint8_t SEQ_CALL          = 1;
 constexpr uint8_t SEQ_RET           = 2;
 constexpr uint8_t SEQ_DISPATCH_EXEC = 3;
 constexpr uint8_t SEQ_END_INST      = 4;
+constexpr uint8_t SEQ_FAULT_FRAME   = 6;
 constexpr uint8_t SEQ_SPECIAL       = 7;
 
 struct DecUnpacked {
@@ -447,11 +448,16 @@ void test_two_level_call_ret_and_rte_restore(Vtb_cpu_seq &dut) {
 	          uret0_after_call == caller_resume_upc,
 	      "2-level stack: SEQ_CALL enters u_ea_full_sub at depth=1");
 
-	// Step through u_ea_full_sub with cond_true=0 to reach indirect pointer MEM_RD_DATA
+	// Step through u_ea_full_sub (0xC804 multi-way entry +7 -> u_ea_full_slow) with cond_true=0 to reach indirect pointer MEM_RD_DATA
+	const auto uw_ef_entry = unpack_uword(dut.uword_raw);
+	if (uw_ef_entry.seq_op == SEQ_FAULT_FRAME && uw_ef_entry.imm16 == 0xC804u) {
+		dut.fault_target_upc = static_cast<uint16_t>(uw_ef_entry.target_upc + 7u);
+	}
 	dut.cond_true = 0;
 	int guard = 0;
 	while (unpack_uword(dut.uword_raw).mem_op != MEM_RD_DATA && guard < 32) {
 		tick(dut);
+		dut.fault_target_upc = 0;
 		++guard;
 	}
 	const uint16_t mem_ind_upc = dut.upc_cur;

@@ -29,7 +29,7 @@ module mc68882_reg_rom
 	output logic  [79:0] apu_rdata_b,
 	input  logic   [2:0] apu_we3,       // [2]=hi16, [1]=mid32, [0]=lo32
 	input  logic   [7:0] apu_waddr,
-	input  logic  [31:0] apu_wdata32,
+	input  logic  [79:0] apu_wdata80,
 	input  logic         apu_w_copy_a,
 
 	// Reset-time architectural FP0..FP7 initialized mask (0 -> reads FP_RESET_NAN)
@@ -119,9 +119,9 @@ module mc68882_reg_rom
 	assign copy_self_w   = apu_wr_w ? apu_w_copy_a : biu_w_copy_ram;
 	assign copy_src_w    = apu_wr_w ? {apu_b_hi_q, apu_b_mid_q, apu_b_lo_q}
 	                                : {biu_hi_q, biu_mid_q, biu_lo_q};
-	assign wdata_lo_mux  = copy_self_w ? copy_src_w[31:0]  : (apu_wr_w ? apu_wdata32       : biu_wdata32);
-	assign wdata_mid_mux = copy_self_w ? copy_src_w[63:32] : (apu_wr_w ? apu_wdata32       : biu_wdata32);
-	assign wdata_hi_mux  = copy_self_w ? copy_src_w[79:64] : (apu_wr_w ? apu_wdata32[15:0] : biu_wdata32[15:0]);
+	assign wdata_lo_mux  = copy_self_w ? copy_src_w[31:0]  : (apu_wr_w ? apu_wdata80[31:0]  : biu_wdata32);
+	assign wdata_mid_mux = copy_self_w ? copy_src_w[63:32] : (apu_wr_w ? apu_wdata80[63:32] : biu_wdata32);
+	assign wdata_hi_mux  = copy_self_w ? copy_src_w[79:64] : (apu_wr_w ? apu_wdata80[79:64] : biu_wdata32[15:0]);
 
 	always @(posedge clk) begin
 		if (we_mux3[0]) begin

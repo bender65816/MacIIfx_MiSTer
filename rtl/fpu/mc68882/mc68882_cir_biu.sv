@@ -36,6 +36,7 @@ module mc68882_cir_biu
 	// APU command & result interface
 	output logic                apu_abort,
 	output logic                cmd_valid,
+	output logic                cmd_from_cu,
 	output fpu_cmd_kind_e       cmd_kind,
 	output logic          [6:0] cmd_opmode,
 	output logic          [2:0] cmd_fmt,
@@ -46,9 +47,11 @@ module mc68882_cir_biu
 	output logic signed   [6:0] cmd_k_factor,
 	output logic                biu_op_we,
 	output logic          [1:0] biu_op_widx,
+	output logic          [3:0] biu_op_be4,
 	output logic         [31:0] biu_op_wdata,
 	output logic          [1:0] fpcr_rnd_mode,
 	output logic          [1:0] fpcr_rnd_prec,
+	output logic                fpcr_exc_en_zero,
 
 	input  logic                apu_busy,
 	input  logic                apu_done,
@@ -291,6 +294,7 @@ module mc68882_cir_biu
 
 	// Bus cycle handshake registers
 	logic        bus_ack_q;
+	logic        cmd_from_cu_q;
 	logic [31:0] fpu_rdata_q;
 	logic        fsave_snap_out_q;
 	logic        ram_rd_wait_q;
@@ -306,7 +310,7 @@ module mc68882_cir_biu
 	wire apu_active_w    = apu_busy || cmd_valid_q || apu_done || (op_pop_cnt_q != 3'd0);
 	wire commit_active_w = (commit_state_q != COMMIT_IDLE);
 
-	wire bus_req_w = fpu_cs && !cpu_as_n && !cpu_ds_n;
+	wire bus_req_w = fpu_cs && !cpu_as_n && (!cpu_rw || !cpu_ds_n);
 	wire bus_stb_w = bus_req_w && !bus_ack_q;
 
 	wire [2:0] bus_chunk_bytes_w = (cpu_siz == 2'b00) ? 3'd4 : {1'b0, cpu_siz};
@@ -323,12 +327,14 @@ module mc68882_cir_biu
 	wire [2:0] movem_cur_fp_w = cur_cmd_q[12] ? (3'd7 - movem_msb_w) : movem_msb_w;
 
 	// Outputs to APU / reg_rom
-	assign fpcr_rnd_mode  = fpcr_q[5:4];
-	assign fpcr_rnd_prec  = fpcr_q[7:6];
-	assign fp_reset_null  = fp_reset_null_q;
-	assign apu_abort      = apu_abort_q;
+	assign fpcr_rnd_mode    = fpcr_q[5:4];
+	assign fpcr_rnd_prec    = fpcr_q[7:6];
+	assign fpcr_exc_en_zero = (fpcr_q[15:8] == 8'h00);
+	assign fp_reset_null    = fp_reset_null_q;
+	assign apu_abort        = apu_abort_q;
 
 	assign cmd_valid      = cmd_valid_q;
+	assign cmd_from_cu    = cmd_from_cu_q;
 	assign cmd_kind       = active_kind_q;
 	assign cmd_opmode     = active_opmode_q;
 	assign cmd_fmt        = active_fmt_q;
@@ -338,11 +344,6 @@ module mc68882_cir_biu
 	assign cmd_is_fsincos = active_is_fsincos_q;
 	assign cmd_k_factor   = active_k_factor_q;
 	assign biu_res_widx   = xfer_cnt_q[3:2];
-	assign biu_op_we      = ((op_pop_cnt_q == 3'd4) && op_pop_from_cu_q)
-	                     || (op_pop_cnt_q == 3'd3) || (op_pop_cnt_q == 3'd2)
-	                     || ((op_pop_cnt_q == 3'd1) && !op_pop_from_cu_q);
-	assign biu_op_widx    = 2'(3'd3 + {2'd0, op_pop_from_cu_q} - op_pop_cnt_q);
-	assign biu_op_wdata   = biu_ram_q;
 
 	wire  [5:0] fsave_idx_step_w  = fsave_idx_q + ((fsave_mode_q != FSAVE_NONE) ? 6'h3F : 6'd1);
 	wire  [5:0] fsave_snap_base_w = FPU_MODEL ? 6'd13 : 6'd8;
@@ -575,12 +576,22 @@ module mc68882_cir_biu
 		endcase
 	end
 
+	// Single shared exception priority encoder for APU completion
+	wire [7:0] en_exc_w     = res_exc & fpcr_q[15:8];
+	wire [7:0] en_exc_vec_w = exc_to_vec(en_exc_w);
+
 	// Dedicated lean always_ff registers for high-mux-overhead 32-bit datapath FFs
-	wire cu_dispatch_w = cu_buf_valid_q && !biu_ram_busy_w && !apu_active_w && !commit_active_w && !pend_exc_valid_q &&
-	                     !snap_freeze_q && !apu_abort_q &&
-	                     (fsave_mode_q == FSAVE_NONE) && (frest_mode_q == FREST_NONE) &&
-	                     (biu_state_q != BIU_EXC_HOLD);
-	wire cu_launch_w       = (op_pop_cnt_q == 3'd1) && op_pop_from_cu_q && !snap_freeze_q && !apu_abort_q;
+	wire cu_apu_ready_w  = !apu_busy && !cmd_valid_q && (op_pop_cnt_q == 3'd0) &&
+	                       (!apu_done || (fpcr_exc_en_zero_w && (en_exc_w == 8'h00)));
+	wire cu_dispatch_w   = cu_buf_valid_q && !biu_ram_busy_w && cu_apu_ready_w && !commit_active_w && !pend_exc_valid_q &&
+	                       !snap_freeze_q && !apu_abort_q &&
+	                       (fsave_mode_q == FSAVE_NONE) && (frest_mode_q == FREST_NONE) &&
+	                       (biu_state_q != BIU_EXC_HOLD);
+	wire cu_buf_is_reg_w     = (cu_buf_cmd_q[15:13] == 3'b000);
+	wire cu_buf_is_fmovecr_w = (cu_buf_cmd_q[15:13] == 3'b010) && (cu_buf_cmd_q[12:10] == 3'b111);
+	wire cu_buf_imm_go_w     = cu_dispatch_w && (cu_buf_is_reg_w || cu_buf_is_fmovecr_w);
+	wire cu_buf_mem_go_w     = cu_dispatch_w && !(cu_buf_is_reg_w || cu_buf_is_fmovecr_w);
+	wire cu_launch_w         = (op_pop_cnt_q == 3'd1) && op_pop_from_cu_q && !snap_freeze_q && !apu_abort_q;
 	wire wr_stb_w          = bus_stb_w && !cpu_rw;
 	wire rd_stb_w          = bus_stb_w && cpu_rw;
 	wire cir_op_addr_w     = (cpu_addr[4:1] == 4'h8 || cpu_addr[4:1] == 4'h9);
@@ -597,7 +608,8 @@ module mc68882_cir_biu
 	wire fsave_busy_end_rd_w  = fsave_step_rd_w && (fsave_mode_q == FSAVE_BUSY) && (fsave_idx_q == 6'd0);
 	wire rd_needs_bram_w      = (cpu_addr[4:3] == 2'b11) ||
 	                            (cir_op_addr_w &&
-	                             (fsave_mode_q == FSAVE_NONE) && (biu_state_q == BIU_XFER_OUT));
+	                             (fsave_mode_q == FSAVE_NONE) && (biu_state_q == BIU_XFER_OUT) &&
+	                             (cur_cmd_q[15:13] == 3'b101));
 	wire fpu_rdata_we_w = rd_stb_w &&
 	                      !(rd_needs_bram_w && !ram_rd_wait_q) &&
 	                      !(cir_op_addr_w && (
@@ -605,18 +617,37 @@ module mc68882_cir_biu
 	                          ((biu_state_q == BIU_MOVEM_OUT) &&
 	                           (movem_word_idx_q == 2'd0) && !movem_rd_wait_q)));
 	wire xfer_in_done_w = wr_op_w && !frest_is_data_w && (biu_state_q == BIU_XFER_IN) && xfer_next_done_w;
-	wire active_dst_busy_w = apu_dst_mask[bus_wdata16_w[9:7]] ||
-	                         (commit_active_w && ((active_dst_fp_q == bus_wdata16_w[9:7]) ||
-	                          (active_is_fsincos_q && (active_cos_fp_q == bus_wdata16_w[9:7]))));
-	wire active_cos_busy_w = apu_dst_mask[bus_wdata16_w[2:0]] ||
-	                         (commit_active_w && ((active_dst_fp_q == bus_wdata16_w[2:0]) ||
-	                          (active_is_fsincos_q && (active_cos_fp_q == bus_wdata16_w[2:0]))));
-	wire cu_hazard_hit_w   = (bus_wdata16_w[6:0] != 7'h3A) &&
-	                         (active_dst_busy_w || ((bus_wdata16_w[6:3] == 4'b0110) && active_cos_busy_w));
-	wire cu_can_buf_w   = FPU_MODEL && (apu_active_w || commit_active_w) && !biu_ram_busy_w &&
-	                      fpcr_exc_en_zero_w && !cu_buf_valid_q && !pend_exc_valid_q &&
-	                      (bus_wdata16_w[15:13] == 3'b010) && (bus_wdata16_w[12:10] != 3'b111) &&
-	                      bus_op_valid_w && !cu_hazard_hit_w;
+	wire        cir_cmd_wr_w   = wr_stb_w && (cpu_addr[4:1] == 4'h5);
+	wire [15:0] cu_chk_cmd_w   = cir_cmd_wr_w ? bus_wdata16_w  : cur_cmd_q;
+	wire        cu_chk_valid_w = cir_cmd_wr_w ? bus_op_valid_w : cur_op_valid_q;
+	wire active_src_busy_w = apu_dst_mask[cu_chk_cmd_w[12:10]] ||
+	                         (commit_active_w && ((active_dst_fp_q == cu_chk_cmd_w[12:10]) ||
+	                          (active_is_fsincos_q && (active_cos_fp_q == cu_chk_cmd_w[12:10]))));
+	wire active_dst_busy_w = apu_dst_mask[cu_chk_cmd_w[9:7]] ||
+	                         (commit_active_w && ((active_dst_fp_q == cu_chk_cmd_w[9:7]) ||
+	                          (active_is_fsincos_q && (active_cos_fp_q == cu_chk_cmd_w[9:7]))));
+	wire active_cos_busy_w = apu_dst_mask[cu_chk_cmd_w[2:0]] ||
+	                         (commit_active_w && ((active_dst_fp_q == cu_chk_cmd_w[2:0]) ||
+	                          (active_is_fsincos_q && (active_cos_fp_q == cu_chk_cmd_w[2:0]))));
+	wire bus_is_reg_op_w   = (cu_chk_cmd_w[15:13] == 3'b000);
+	wire bus_is_fmovecr_w  = (cu_chk_cmd_w[15:13] == 3'b010) && (cu_chk_cmd_w[12:10] == 3'b111);
+	wire bus_is_mem_in_w   = (cu_chk_cmd_w[15:13] == 3'b010) && (cu_chk_cmd_w[12:10] != 3'b111);
+	wire bus_no_cu_ovlp_w  = (cu_chk_cmd_w[6:0] == 7'h38) || (cu_chk_cmd_w[6:0] == 7'h3A);
+	wire cu_hazard_hit_w   = (bus_is_reg_op_w && active_src_busy_w) ||
+	                         active_dst_busy_w ||
+	                         ((cu_chk_cmd_w[6:3] == 4'b0110) && active_cos_busy_w);
+	wire cu_can_buf_w      = FPU_MODEL && (apu_active_w || commit_active_w) && !biu_ram_busy_w &&
+	                         fpcr_exc_en_zero_w && !cu_buf_valid_q && !pend_exc_valid_q &&
+	                         !bus_no_cu_ovlp_w &&
+	                         (bus_is_fmovecr_w || ((bus_is_reg_op_w || bus_is_mem_in_w) && cu_chk_valid_w)) &&
+	                         !cu_hazard_hit_w;
+	wire cu_can_buf_imm_w  = cu_can_buf_w && (bus_is_reg_op_w || bus_is_fmovecr_w);
+	wire cu_can_buf_mem_w  = cu_can_buf_w && bus_is_mem_in_w;
+	wire pend_can_promote_w= (frest_mode_q == FREST_NONE) && (fsave_mode_q == FSAVE_NONE) &&
+	                         (biu_state_q == BIU_CMD_PEND) && apu_busy && !apu_done &&
+	                         !snap_freeze_q && !apu_abort_q && !cir_cmd_wr_w && cu_can_buf_w;
+	wire pend_promote_imm_w= pend_can_promote_w && (bus_is_reg_op_w || bus_is_fmovecr_w);
+	wire pend_promote_mem_w= pend_can_promote_w && bus_is_mem_in_w;
 	wire biu_wait_apu_done_w = (frest_mode_q == FREST_NONE) && (fsave_mode_q == FSAVE_NONE) &&
 	                           (biu_state_q == BIU_WAIT_APU) && !apu_active_w && !commit_active_w && !need_fpiar_q;
 	wire biu_cmd_pend_go_w   = (frest_mode_q == FREST_NONE) && (fsave_mode_q == FSAVE_NONE) && !biu_ram_busy_w &&
@@ -742,6 +773,16 @@ module mc68882_cir_biu
 		end
 	end
 
+	wire direct_op_stream_w = xfer_buf_we_w && (cur_cmd_q[15:13] != 3'b100) && !xfer_to_buf_q && !apu_active_w;
+	assign biu_op_we        = direct_op_stream_w
+	                       || ((op_pop_cnt_q == 3'd4) && op_pop_from_cu_q)
+	                       || (op_pop_cnt_q == 3'd3) || (op_pop_cnt_q == 3'd2)
+	                       || ((op_pop_cnt_q == 3'd1) && !op_pop_from_cu_q);
+	assign biu_op_widx      = direct_op_stream_w ? xfer_cnt_q[3:2]
+	                        : 2'(3'd3 + {2'd0, op_pop_from_cu_q} - op_pop_cnt_q);
+	assign biu_op_be4       = direct_op_stream_w ? biu_ram_be4_k   : 4'b1111;
+	assign biu_op_wdata     = direct_op_stream_w ? biu_ram_wdata_k : biu_ram_q;
+
 	always @(posedge clk) begin
 		biu_ram_q <= biu_ram[biu_ram_raddr_k];
 		if (biu_ram_we_k) begin
@@ -776,10 +817,6 @@ module mc68882_cir_biu
 		fsave_idx_q           = 6'd0;
 			end
 `endif
-
-	// Single shared exception priority encoder for APU completion
-	wire [7:0] en_exc_w     = res_exc & fpcr_q[15:8];
-	wire [7:0] en_exc_vec_w = exc_to_vec(en_exc_w);
 
 	always @(posedge clk) begin
 		if (fpu_rdata_fsave_we_w || (fpu_rdata_we_w && cir_is_32b_w))
@@ -820,14 +857,15 @@ module mc68882_cir_biu
 
 	// Flat pre-decoded launch & sequential updates for command/active metadata registers
 	wire        dynk_wr_w            = wr_op_w && (frest_mode_q != FREST_IDLE_DATA) && (frest_mode_q != FREST_BUSY_DATA) && (biu_state_q == BIU_GET_DYN_K);
-	wire        launch_is_reg_w      = biu_cmd_pend_go_w && !pend_exc_valid_q && (cur_cmd_q[15:13] == 3'b000) && cur_op_valid_q;
-	wire        launch_is_fmovecr_w  = biu_cmd_pend_go_w && !pend_exc_valid_q && (cur_cmd_q[15:13] == 3'b010) && (cur_cmd_q[12:10] == 3'b111);
+	wire        launch_is_reg_w      = (biu_cmd_pend_go_w && !pend_exc_valid_q && (cur_cmd_q[15:13] == 3'b000) && cur_op_valid_q) ||
+	                                   (cu_buf_imm_go_w && cu_buf_is_reg_w);
+	wire        launch_is_fmovecr_w  = (biu_cmd_pend_go_w && !pend_exc_valid_q && (cur_cmd_q[15:13] == 3'b010) && (cur_cmd_q[12:10] == 3'b111)) ||
+	                                   (cu_buf_imm_go_w && cu_buf_is_fmovecr_w);
 	wire        launch_is_r2m_w      = biu_cmd_pend_go_w && !pend_exc_valid_q && (cur_cmd_q[15:13] == 3'b011) && (cur_cmd_q[12:10] != FMT_PACKDY);
-	wire        launch_fast_w        = launch_is_reg_w || launch_is_fmovecr_w || launch_is_r2m_w || dynk_wr_w;
-	wire        launch_en_w          = cu_launch_w || launch_fast_w || xfin_launch_w;
-	wire [12:0] launch_word_w        = cu_launch_w ? cu_buf_cmd_q[12:0] : cur_cmd_q[12:0];
+	wire        launch_fast_w        = launch_is_reg_w || launch_is_fmovecr_w || launch_is_r2m_w || dynk_wr_w || xfin_launch_w;
+	wire        launch_en_w          = cu_launch_w || launch_fast_w;
+	wire [12:0] launch_word_w        = (cu_launch_w || cu_buf_imm_go_w) ? cu_buf_cmd_q[12:0] : cur_cmd_q[12:0];
 
-	wire        cir_cmd_wr_w         = wr_stb_w && (cpu_addr[4:1] == 4'h5);
 	wire [2:0]  fmt_bytes_sel_w    = cir_cmd_wr_w ? bus_wdata16_w[12:10] : ((biu_wait_apu_done_w && (active_kind_q == FPU_CMD_REG_TO_MEM)) ? active_fmt_q : cur_cmd_q[12:10]);
 	wire [3:0]  fmt_bytes_shared_w = fmt_xfer_bytes(fmt_bytes_sel_w);
 	wire        cir_cond_wr_w        = wr_stb_w && (cpu_addr[4:1] == 4'h7);
@@ -863,8 +901,9 @@ module mc68882_cir_biu
 	wire        cr_xfer_wr_w         = xfer_in_step_wr_w && (cur_cmd_q[15:13] == 3'b100);
 
 	always @(posedge clk) begin
-		if (frest_wr_2_w)         cu_buf_cmd_q <= cpu_wdata[15:0];
-		else if (cu_xfer_latch_w) cu_buf_cmd_q <= cur_cmd_q;
+		if (frest_wr_2_w)                          cu_buf_cmd_q <= cpu_wdata[15:0];
+		else if (cir_cmd_wr_w && cu_can_buf_imm_w) cu_buf_cmd_q <= bus_wdata16_w;
+		else if (cu_xfer_latch_w || pend_promote_imm_w) cu_buf_cmd_q <= cur_cmd_q;
 
 		if (frest_wr_2_w)      cur_cmd_q <= cpu_wdata[31:16];
 		else if (cir_cmd_wr_w) cur_cmd_q <= bus_wdata16_w;
@@ -924,7 +963,7 @@ module mc68882_cir_biu
 					xfer_total_q <= cr_xfer_bytes(cur_cmd_q[12:10]);
 					xfer_cnt_q   <= 4'd0;
 				end
-			end else if (cir_cmd_wr_w && cu_can_buf_w) begin
+			end else if ((cir_cmd_wr_w && cu_can_buf_mem_w) || pend_promote_mem_w) begin
 				xfer_total_q <= fmt_bytes_shared_w;
 				xfer_cnt_q   <= 4'd0;
 			end else if (xfer_out_step_rd_w || xfer_in_step_wr_w) begin
@@ -1080,6 +1119,7 @@ module mc68882_cir_biu
 	always @(posedge clk) begin
 		if (reset) begin
 			cmd_valid_q      <= 1'b0;
+			cmd_from_cu_q    <= 1'b0;
 			apu_abort_q      <= 1'b0;
 			fp_reset_null_q  <= 1'b0;
 			bus_ack_q        <= 1'b0;
@@ -1090,6 +1130,7 @@ module mc68882_cir_biu
 			movem_wr_wait_q  <= 2'd0;
 		end else begin
 			cmd_valid_q     <= launch_fast_w || ((op_pop_cnt_q == 3'd1) && !snap_freeze_q && !apu_abort_q);
+			cmd_from_cu_q   <= cu_buf_imm_go_w || cu_launch_w;
 			apu_abort_q     <= cir_rest_valid_hdr_w || fsave_busy_end_rd_w;
 			fp_reset_null_q <= cir_rest_wr_w && frest_null_w;
 
@@ -1104,9 +1145,9 @@ module mc68882_cir_biu
 				op_pop_cnt_q <= 3'd0;
 			end else if (op_pop_cnt_q != 3'd0) begin
 				op_pop_cnt_q <= op_pop_cnt_q - 3'd1;
-			end else if (cu_dispatch_w || xfin_launch_w) begin
+			end else if (cu_buf_mem_go_w) begin
 				op_pop_cnt_q     <= 3'd4;
-				op_pop_from_cu_q <= cu_dispatch_w;
+				op_pop_from_cu_q <= 1'b1;
 			end
 
 			if (cir_ctrl_xab_w || cir_rest_valid_hdr_w || !bus_req_w) begin
@@ -1160,7 +1201,7 @@ module mc68882_cir_biu
 				logic suppress_wr;
 				suppress_wr = ((en_exc_w & 8'b0110_0100) != 8'h00);
 
-				if (!suppress_wr && op_writes_fpn(active_kind_q, active_opmode_q))
+				if (!fpcr_exc_en_zero_w && !suppress_wr && op_writes_fpn(active_kind_q, active_opmode_q))
 					commit_state_q <= active_is_fsincos_q ? COMMIT_RD_T1 : COMMIT_RD_T0;
 
 				if (active_kind_q == FPU_CMD_REG_TO_MEM) begin
@@ -1224,7 +1265,7 @@ module mc68882_cir_biu
 							logic rel_early;
 							rel_early             = FPU_MODEL && fpcr_exc_en_zero_w;
 							active_released_ca0_q <= rel_early;
-							need_fpiar_q          <= 1'b1;
+							need_fpiar_q          <= !rel_early;
 							ca0_null_pend_q       <= rel_early;
 							biu_state_q           <= rel_early ? BIU_IDLE : BIU_WAIT_APU;
 						end
@@ -1233,18 +1274,18 @@ module mc68882_cir_biu
 								logic rel_early;
 								rel_early             = FPU_MODEL && fpcr_exc_en_zero_w;
 								active_released_ca0_q <= rel_early;
-								need_fpiar_q          <= 1'b1;
+								need_fpiar_q          <= !rel_early;
 								ca0_null_pend_q       <= rel_early;
 								biu_state_q           <= rel_early ? BIU_IDLE : BIU_WAIT_APU;
 							end else begin
 								xfer_to_buf_q <= 1'b0;
-								need_fpiar_q  <= 1'b1;
+								need_fpiar_q  <= !(FPU_MODEL && fpcr_exc_en_zero_w);
 								biu_state_q   <= BIU_XFER_IN;
 							end
 						end
 						3'b011: begin
 							post_exc_pend_q <= 1'b0;
-							need_fpiar_q    <= 1'b1;
+							need_fpiar_q    <= !(FPU_MODEL && fpcr_exc_en_zero_w);
 							if (cur_cmd_q[12:10] == FMT_PACKDY) begin
 								biu_state_q <= BIU_GET_DYN_K;
 							end else begin
@@ -1347,12 +1388,20 @@ module mc68882_cir_biu
 					end
 				end
 			end
+			if (pend_can_promote_w) begin
+				ca0_null_pend_q <= pend_promote_imm_w;
+				if (pend_promote_imm_w) cu_buf_valid_q <= 1'b1;
+				xfer_to_buf_q   <= pend_promote_mem_w;
+				need_fpiar_q    <= 1'b0;
+				biu_state_q     <= pend_promote_imm_w ? BIU_IDLE : BIU_XFER_IN;
+			end
 			if (cir_cmd_wr_w) begin
 				in_null_q       <= 1'b0;
-				ca0_null_pend_q <= 1'b0;
-				xfer_to_buf_q   <= cu_can_buf_w;
-				need_fpiar_q    <= cu_can_buf_w;
-				biu_state_q     <= cu_can_buf_w ? BIU_XFER_IN : BIU_CMD_PEND;
+				ca0_null_pend_q <= cu_can_buf_imm_w;
+				if (cu_can_buf_imm_w) cu_buf_valid_q <= 1'b1;
+				xfer_to_buf_q   <= cu_can_buf_mem_w;
+				need_fpiar_q    <= 1'b0;
+				biu_state_q     <= cu_can_buf_imm_w ? BIU_IDLE : (cu_can_buf_mem_w ? BIU_XFER_IN : BIU_CMD_PEND);
 			end
 			if (cir_cond_wr_w) begin
 				in_null_q       <= 1'b0;

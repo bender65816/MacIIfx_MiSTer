@@ -252,14 +252,17 @@ static void test_oss() {
 }
 
 // -----------------------------------------------------------------------------
-// 3. iifx_biu30: $F0 BERR, empty slot timeout + TM1A/TM0A, Slot $9 BE & ack
+// 3. iifx_biu30: $F0 BERR, empty slot timeout + TM1A/TM0A, posted Slot $9 & pacing
 // -----------------------------------------------------------------------------
-static void biu_tick(Viifx_biu30& dut, int ce10 = 1) {
-    dut.ce_10m = ce10;
+static uint64_t g_biu_clk = 0;
+
+static void biu_tick(Viifx_biu30& dut) {
+    dut.ce_10m = ((g_biu_clk & 3ULL) == 3ULL) ? 1 : 0;
     dut.clk_40 = 1;
     dut.eval();
     dut.clk_40 = 0;
     dut.eval();
+    ++g_biu_clk;
 }
 
 static uint8_t biu_read_tm(Viifx_biu30& dut) {
@@ -267,8 +270,14 @@ static uint8_t biu_read_tm(Viifx_biu30& dut) {
     dut.reg_as_n = 0;
     dut.reg_ds_n = 0;
     dut.reg_rw   = 1;
-    biu_tick(dut);
-    uint8_t tm = dut.reg_dout_d25_24 & 0x3;
+    dut.eval();
+    uint8_t tm = 0;
+    for (int i = 0; i < 16; ++i) {
+        bool ready = (dut.reg_sterm_n == 0);
+        tm         = dut.reg_dout_d25_24 & 0x3;
+        biu_tick(dut);
+        if (ready) break;
+    }
     dut.reg_cs   = 0;
     dut.reg_as_n = 1;
     dut.reg_ds_n = 1;
@@ -361,28 +370,97 @@ static void test_biu30() {
         dut.cpu_wdata     = 0x12345678;
         dut.cpu_as_n      = 0;
         dut.cpu_ds_n      = 0;
-        bool saw_req = false;
+
+        // Wait until posted write latch accepts the CPU write (/DSACK0_n & /DSACK1_n asserted)
+        bool saw_dsack = false;
         for (int i = 0; i < 16; ++i) {
             biu_tick(dut);
-            if (dut.slot9_req) {
-                saw_req = true;
-                CHECK(dut.slot9_be == tc.exp_be,
-                      "slot9_be for addr=0x%08x siz=%u: expected 0x%x, got 0x%x",
-                      tc.addr, tc.siz, tc.exp_be, dut.slot9_be);
-                dut.slot9_ack = 1;
-                biu_tick(dut);
-                dut.slot9_ack = 0;
+            if (dut.cpu_dsack0_n == 0 && dut.cpu_dsack1_n == 0) {
+                saw_dsack = true;
                 break;
             }
         }
-        CHECK(saw_req, "Slot $9 addr=0x%08x siz=%u never asserted slot9_req", tc.addr, tc.siz);
+        CHECK(saw_dsack, "Slot $9 posted write addr=0x%08x siz=%u never asserted /DSACK", tc.addr, tc.siz);
+
+        // Release CPU bus immediately (verifying posted latch holds addr/be/wdata in background)
         dut.cpu_nubus_sel = 0;
         dut.cpu_as_n      = 1;
         dut.cpu_ds_n      = 1;
+        dut.cpu_addr      = 0;
+        dut.cpu_wdata     = 0;
+        dut.eval();
+
+        CHECK(dut.slot9_req == 1 && dut.slot9_we == 1,
+              "Slot $9 posted write did not drive slot9_req/slot9_we in background");
+        CHECK(dut.slot9_addr == (tc.addr & 0x00FFFFFCu),
+              "Posted slot9_addr=0x%06x exp=0x%06x", dut.slot9_addr, tc.addr & 0x00FFFFFCu);
+        CHECK(dut.slot9_be == tc.exp_be,
+              "slot9_be for addr=0x%08x siz=%u: expected 0x%x, got 0x%x",
+              tc.addr, tc.siz, tc.exp_be, dut.slot9_be);
+        CHECK(dut.slot9_wdata == 0x12345678u,
+              "Posted slot9_wdata lost after CPU released bus: got 0x%08x", dut.slot9_wdata);
+
+        dut.slot9_ack = 1;
         biu_tick(dut);
+        dut.slot9_ack = 0;
+        CHECK(dut.slot9_req == 0, "Posted slot9_req must deassert immediately after slot9_ack");
+
+        // biu_read_tm waits for reg_sterm_n (which waits until 2x ce_10m posted-write pacing finishes)
         uint8_t tm = biu_read_tm(dut);
         CHECK(tm == 0, "Slot $9 ack should yield TM1A:TM0A=2'b00, got %u", tm);
     }
+
+    // Slot $9 non-posted read + read-after-posted-write ordering check
+    dut.cpu_nubus_sel = 1;
+    dut.cpu_addr      = 0xF9000100u;
+    dut.cpu_siz       = 0;
+    dut.cpu_rw        = 0;
+    dut.cpu_wdata     = 0xCAFEBABEu;
+    dut.cpu_as_n      = 0;
+    dut.cpu_ds_n      = 0;
+    biu_tick(dut);
+    CHECK(dut.cpu_dsack0_n == 0, "1st posted write must assert /DSACK on 1st clock");
+    dut.cpu_nubus_sel = 0;
+    dut.cpu_as_n      = 1;
+    dut.cpu_ds_n      = 1;
+    biu_tick(dut);
+    // Slave acks the posted write on cycle 2, while 2x ce_10m NuBus pacing is still active
+    dut.slot9_ack = 1;
+    biu_tick(dut);
+    dut.slot9_ack = 0;
+
+    // Immediately launch CPU Slot $9 read while posted write is still finishing 10 MHz pacing
+    dut.cpu_nubus_sel = 1;
+    dut.cpu_addr      = 0xF9000100u;
+    dut.cpu_rw        = 1;
+    dut.cpu_as_n      = 0;
+    dut.cpu_ds_n      = 0;
+    dut.eval();
+    CHECK(dut.slot9_req == 0, "Read arriving during posted-write 10 MHz pacing must wait");
+    int wait_for_rd_req = 0;
+    while (!dut.slot9_req && wait_for_rd_req < 16) {
+        biu_tick(dut);
+        ++wait_for_rd_req;
+    }
+    CHECK(dut.slot9_req == 1 && dut.slot9_we == 0 && wait_for_rd_req >= 4,
+          "Slot $9 read did not wait for 2x ce_10m posted-write completion (waited=%d)", wait_for_rd_req);
+    dut.slot9_rdata = 0xCAFEBABEu;
+    dut.slot9_ack   = 1;
+    biu_tick(dut);
+    dut.slot9_ack = 0;
+    bool got_rd_dsack = false;
+    for (int i = 0; i < 16; ++i) {
+        if (dut.cpu_dsack0_n == 0 && dut.cpu_dsack1_n == 0) {
+            got_rd_dsack = true;
+            break;
+        }
+        biu_tick(dut);
+    }
+    CHECK(got_rd_dsack && dut.cpu_rdata == 0xCAFEBABEu, "Slot $9 paced read failed");
+    dut.cpu_nubus_sel = 0;
+    dut.cpu_as_n      = 1;
+    dut.cpu_ds_n      = 1;
+    biu_tick(dut);
 }
 
 int main(int argc, char** argv) {

@@ -230,31 +230,36 @@ module nubus_jmfb_824
 	assign slot_ack   = slot_ack_r;
 	assign slot_berr  = 1'b0;
 
-	// Latched CPU VRAM transaction for clk_80 bridge
-	reg        vcpu_go_tog;
+	// Synchronous 1:2 phase detector (clk_80 is 2x phase-aligned to clk_40)
+	reg clk40_tog;
+	reg clk40_tog_d;
+
+	initial begin
+		clk40_tog   = 1'b0;
+		clk40_tog_d = 1'b0;
+	end
+
+	always @(posedge clk_40) begin
+		clk40_tog <= ~clk40_tog;
+	end
+
+	always @(posedge clk_80) begin
+		clk40_tog_d <= clk40_tog;
+	end
+
+	wire ph_negedge40 = (clk40_tog != clk40_tog_d);
+	wire ph_posedge40 = (clk40_tog == clk40_tog_d);
+
+	// Latched CPU VRAM transaction for synchronous clk_40 <-> clk_80 bridge
+	reg        vcpu_req_40;
 	reg        vcpu_lat_we;
 	reg        vcpu_lat_mode24;
 	reg [20:2] vcpu_lat_addr;
 	reg  [3:0] vcpu_lat_be;
 	reg [31:0] vcpu_lat_wdata;
 
-	reg        vcpu_done_tog_80;
+	reg        vcpu_done_80;
 	reg [31:0] vcpu_rdata_80;
-	reg        vcpu_done_meta, vcpu_done_sync, vcpu_done_prev;
-
-	always @(posedge clk_40) begin
-		if (reset) begin
-			vcpu_done_meta <= 1'b0;
-			vcpu_done_sync <= 1'b0;
-			vcpu_done_prev <= 1'b0;
-		end else begin
-			vcpu_done_meta <= vcpu_done_tog_80;
-			vcpu_done_sync <= vcpu_done_meta;
-			vcpu_done_prev <= vcpu_done_sync;
-		end
-	end
-
-	wire vcpu_done_40 = vcpu_done_sync ^ vcpu_done_prev;
 
 	// Address decode regions within 16 MB Slot $9 space
 	wire hit_vram    = (slot_addr[23:21] == 3'b000);                         // +$00_0000..+$1F_FFFF
@@ -287,7 +292,7 @@ module nubus_jmfb_824
 			end_n           <= 8'h00;
 			end_extclk      <= 1'b0;
 			vbl_irq_pend    <= 1'b0;
-			vcpu_go_tog     <= 1'b0;
+			vcpu_req_40     <= 1'b0;
 			vcpu_lat_we     <= 1'b0;
 			vcpu_lat_mode24 <= 1'b0;
 			vcpu_lat_addr   <= 19'h0;
@@ -327,7 +332,7 @@ module nubus_jmfb_824
 								vcpu_lat_addr   <= slot_addr[20:2];
 								vcpu_lat_be     <= slot_be;
 								vcpu_lat_wdata  <= slot_wdata;
-								vcpu_go_tog     <= ~vcpu_go_tog;
+								vcpu_req_40     <= 1'b1;
 								slot_state      <= SLOT_VRAM_REQ;
 							end
 						end else if (hit_declrom) begin
@@ -497,9 +502,10 @@ module nubus_jmfb_824
 				end
 
 				SLOT_VRAM_REQ: begin
-					if (vcpu_done_40) begin
+					if (vcpu_done_80) begin
 						slot_rdata_r <= vcpu_rdata_80;
 						slot_ack_r   <= 1'b1;
+						vcpu_req_40  <= 1'b0;
 						slot_state   <= SLOT_IDLE;
 					end
 				end
@@ -534,20 +540,7 @@ module nubus_jmfb_824
 		endcase
 	endfunction
 
-	reg vcpu_go_meta, vcpu_go_sync, vcpu_go_prev;
-	always @(posedge clk_80) begin
-		if (rst80_sync) begin
-			vcpu_go_meta <= 1'b0;
-			vcpu_go_sync <= 1'b0;
-			vcpu_go_prev <= 1'b0;
-		end else begin
-			vcpu_go_meta <= vcpu_go_tog;
-			vcpu_go_sync <= vcpu_go_meta;
-			vcpu_go_prev <= vcpu_go_sync;
-		end
-	end
-
-	wire vcpu_start_80 = vcpu_go_sync ^ vcpu_go_prev;
+	wire vcpu_start_80 = vcpu_req_40 && !vcpu_done_80 && ph_negedge40;
 
 	// Precompute 24-bpp chunky-planar 64-bit word addresses (phys_base = 12 * k)
 	wire [16:0] cp_k          = vcpu_lat_addr[20:4];
@@ -612,8 +605,11 @@ module nubus_jmfb_824
 			vcpu_d1          <= 64'h0;
 			vcpu_need_w1     <= 1'b0;
 			vcpu_rdata_80    <= 32'h0;
-			vcpu_done_tog_80 <= 1'b0;
+			vcpu_done_80     <= 1'b0;
 		end else begin
+			if (ph_negedge40 && !vcpu_req_40)
+				vcpu_done_80 <= 1'b0;
+
 			case (vcpu_state)
 				VCPU_IDLE: begin
 					if (vcpu_start_80) begin
@@ -720,30 +716,32 @@ module nubus_jmfb_824
 				end
 
 				VCPU_FINISH: begin
-					if (!vcpu_lat_we) begin
-						if (!vcpu_lat_mode24) begin
-							vcpu_rdata_80 <= vcpu_lat_addr[2] ? vcpu_d0[31:0] : vcpu_d0[63:32];
-						end else begin
-							// D31:24 pad byte always returns 8'h00 (US 5,162,788 mux 90)
-							if (!cp_k[0]) begin
-								vcpu_rdata_80 <= {
-									8'h00,
-									pick_byte64(vcpu_d0, {1'b0, cp_lane}),
-									pick_byte64(vcpu_d0, {1'b1, cp_lane}),
-									pick_byte64(vcpu_d1, {1'b0, cp_lane})
-								};
+					if (ph_negedge40) begin
+						if (!vcpu_lat_we) begin
+							if (!vcpu_lat_mode24) begin
+								vcpu_rdata_80 <= vcpu_lat_addr[2] ? vcpu_d0[31:0] : vcpu_d0[63:32];
 							end else begin
-								vcpu_rdata_80 <= {
-									8'h00,
-									pick_byte64(vcpu_d0, {1'b1, cp_lane}),
-									pick_byte64(vcpu_d1, {1'b0, cp_lane}),
-									pick_byte64(vcpu_d1, {1'b1, cp_lane})
-								};
+								// D31:24 pad byte always returns 8'h00 (US 5,162,788 mux 90)
+								if (!cp_k[0]) begin
+									vcpu_rdata_80 <= {
+										8'h00,
+										pick_byte64(vcpu_d0, {1'b0, cp_lane}),
+										pick_byte64(vcpu_d0, {1'b1, cp_lane}),
+										pick_byte64(vcpu_d1, {1'b0, cp_lane})
+									};
+								end else begin
+									vcpu_rdata_80 <= {
+										8'h00,
+										pick_byte64(vcpu_d0, {1'b1, cp_lane}),
+										pick_byte64(vcpu_d1, {1'b0, cp_lane}),
+										pick_byte64(vcpu_d1, {1'b1, cp_lane})
+									};
+								end
 							end
 						end
+						vcpu_done_80 <= 1'b1;
+						vcpu_state   <= VCPU_IDLE;
 					end
-					vcpu_done_tog_80 <= ~vcpu_done_tog_80;
-					vcpu_state       <= VCPU_IDLE;
 				end
 
 				default: vcpu_state <= VCPU_IDLE;
@@ -1445,7 +1443,7 @@ module nubus_jmfb_824
 	assign vga_g  = (st2_de && vid_active) ? (mono_mode_v ? clut_b_vid_q : clut_g_vid_q) : 8'h00;
 	assign vga_b  = (st2_de && vid_active) ? clut_b_vid_q : 8'h00;
 
-	wire _unused_ok = &{1'b0, slot_addr[1:0], slot_wdata[31:16], cp_phys_base[2:0],
+	wire _unused_ok = &{1'b0, ph_posedge40, slot_addr[1:0], slot_wdata[31:16], cp_phys_base[2:0],
 		pf_byte_addr[20], pf_byte_addr[1:0], pf_prod_80[20:19], sw_h_act_q[15:12], sw_hfp_q[15:12],
 		sw_hsp_q[15:12], sw_hbp_q[15:12], sw_v_act_q[15:11], sw_vbp_q[15:11],
 		sw_vsp_q[15:11], sw_vfp_q[15:11], cp_nb_bytes[13:12], cp_nb_bytes[2:0]};

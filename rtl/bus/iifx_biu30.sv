@@ -50,8 +50,23 @@ module iifx_biu30 (
 	logic  [2:0] to_cnt;
 	logic [31:0] rdata_latched;
 
-	// Local register ($50F1_8000..$50F1_9FFF)
-	assign reg_sterm_n     = !(reg_cs && !reg_as_n);
+	// 1-longword posted Slot $9 write latch & 10 MHz NuBus transaction pacer
+	logic        pw_busy;
+	logic        pw_req_r;
+	logic        pw_ack_seen;
+	logic [23:0] pw_addr;
+	logic  [3:0] pw_be;
+	logic [31:0] pw_wdata;
+
+	logic        rd_req_r;
+	logic        rd_ack_seen;
+	logic        rd_berr_seen;
+
+	logic  [1:0] nb_ce_cnt;
+	logic  [2:0] nb_clk_cnt;
+
+	// Local register ($50F1_8000..$50F1_9FFF): hold status read while posted write is in flight
+	assign reg_sterm_n     = !(reg_cs && !reg_as_n && !pw_busy);
 	assign reg_dout_d25_24 = last_tm;
 
 	// NuBus slot decode
@@ -86,11 +101,22 @@ module iifx_biu30 (
 		endcase
 	end
 
-	assign slot9_req   = (state == ST_SLOT9_WAIT);
-	assign slot9_we    = !cpu_rw;
-	assign slot9_addr  = {cpu_addr[23:2], 2'b00};
-	assign slot9_be    = be_dec;
-	assign slot9_wdata = cpu_wdata;
+	wire [1:0] nb_next_ce   = (nb_ce_cnt == 2'd2) ? 2'd2 : (nb_ce_cnt + {1'b0, ce_10m});
+	wire [2:0] nb_next_clk  = (nb_clk_cnt == 3'd7) ? 3'd7 : (nb_clk_cnt + 3'd1);
+	wire       nb_pace_done = (nb_next_ce == 2'd2) && (nb_clk_cnt == 3'd7);
+
+	wire       pw_resp_done = pw_ack_seen || (pw_req_r && (slot9_ack || slot9_berr));
+	wire       pw_done_now  = pw_busy && pw_resp_done && nb_pace_done;
+	wire       pw_can_issue = !pw_busy || (pw_done_now && pw_ack_seen);
+
+	wire       rd_has_ack   = rd_ack_seen  || (rd_req_r && slot9_ack);
+	wire       rd_has_berr  = rd_berr_seen || (rd_req_r && slot9_berr);
+
+	assign slot9_req   = pw_busy ? pw_req_r : ((state == ST_SLOT9_WAIT) && rd_req_r);
+	assign slot9_we    = pw_busy;
+	assign slot9_addr  = pw_busy ? pw_addr  : {cpu_addr[23:2], 2'b00};
+	assign slot9_be    = pw_busy ? pw_be    : be_dec;
+	assign slot9_wdata = pw_busy ? pw_wdata : cpu_wdata;
 
 	assign cpu_rdata    = rdata_latched;
 	assign cpu_dsack0_n = !(bus_active && (state == ST_DONE_ACK));
@@ -104,10 +130,37 @@ module iifx_biu30 (
 			last_tm       <= 2'b00;
 			to_cnt        <= 3'd0;
 			rdata_latched <= 32'h0;
+			pw_busy       <= 1'b0;
+			pw_req_r      <= 1'b0;
+			pw_ack_seen   <= 1'b0;
+			pw_addr       <= 24'h0;
+			pw_be         <= 4'h0;
+			pw_wdata      <= 32'h0;
+			rd_req_r      <= 1'b0;
+			rd_ack_seen   <= 1'b0;
+			rd_berr_seen  <= 1'b0;
+			nb_ce_cnt     <= 2'd0;
+			nb_clk_cnt    <= 3'd0;
 		end else begin
-			// Local register write: latch Bus Lock (D24)
-			if (reg_cs && !reg_as_n && !reg_ds_n && !reg_rw)
+			// Local register write: latch Bus Lock (D24) once any posted write finishes
+			if (reg_cs && !reg_as_n && !reg_ds_n && !reg_rw && !pw_busy)
 				bus_lock <= reg_din_d25_24[0];
+
+			// Background posted write progress & 10 MHz NuBus pacing
+			if (pw_busy) begin
+				nb_ce_cnt  <= nb_next_ce;
+				nb_clk_cnt <= nb_next_clk;
+				if (pw_req_r && (slot9_ack || slot9_berr)) begin
+					pw_req_r    <= 1'b0;
+					pw_ack_seen <= 1'b1;
+					if (slot9_ack)
+						rdata_latched <= slot9_rdata;
+					if (slot9_berr)
+						last_tm <= 2'b10;
+				end
+				if (pw_done_now)
+					pw_busy <= 1'b0;
+			end
 
 			case (state)
 				ST_IDLE: begin
@@ -115,26 +168,62 @@ module iifx_biu30 (
 						if (slot0_sel) begin
 							last_tm <= 2'b01;
 							state   <= ST_DONE_BERR;
-						end else if (slot9_sel) begin
-							if (!cpu_ds_n)
-								state <= ST_SLOT9_WAIT;
-						end else begin
-							to_cnt <= 3'd0;
-							state  <= ST_TIMEOUT_WAIT;
+						end else if (pw_can_issue) begin
+							if (slot9_sel) begin
+								if (!cpu_ds_n) begin
+									if (!cpu_rw) begin
+										pw_busy     <= 1'b1;
+										pw_req_r    <= 1'b1;
+										pw_ack_seen <= 1'b0;
+										pw_addr     <= {cpu_addr[23:2], 2'b00};
+										pw_be       <= be_dec;
+										pw_wdata    <= cpu_wdata;
+										nb_ce_cnt   <= 2'd0;
+										nb_clk_cnt  <= 3'd0;
+										last_tm     <= 2'b00;
+										state       <= ST_DONE_ACK;
+									end else begin
+										rd_req_r     <= 1'b1;
+										rd_ack_seen  <= 1'b0;
+										rd_berr_seen <= 1'b0;
+										nb_ce_cnt    <= 2'd0;
+										nb_clk_cnt   <= 3'd0;
+										state        <= ST_SLOT9_WAIT;
+									end
+								end
+							end else begin
+								to_cnt <= 3'd0;
+								state  <= ST_TIMEOUT_WAIT;
+							end
 						end
 					end
 				end
 
 				ST_SLOT9_WAIT: begin
 					if (!bus_active) begin
-						state <= ST_IDLE;
-					end else if (slot9_ack) begin
-						rdata_latched <= slot9_rdata;
-						last_tm       <= 2'b00;
-						state         <= ST_DONE_ACK;
-					end else if (slot9_berr) begin
-						last_tm <= 2'b10;
-						state   <= ST_DONE_BERR;
+						rd_req_r <= 1'b0;
+						state    <= ST_IDLE;
+					end else begin
+						nb_ce_cnt  <= nb_next_ce;
+						nb_clk_cnt <= nb_next_clk;
+						if (rd_req_r && slot9_ack) begin
+							rd_req_r      <= 1'b0;
+							rd_ack_seen   <= 1'b1;
+							rdata_latched <= slot9_rdata;
+						end else if (rd_req_r && slot9_berr) begin
+							rd_req_r     <= 1'b0;
+							rd_berr_seen <= 1'b1;
+						end
+
+						if ((rd_has_ack || rd_has_berr) && nb_pace_done) begin
+							if (rd_has_berr) begin
+								last_tm <= 2'b10;
+								state   <= ST_DONE_BERR;
+							end else begin
+								last_tm <= 2'b00;
+								state   <= ST_DONE_ACK;
+							end
+						end
 					end
 				end
 

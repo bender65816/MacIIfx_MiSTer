@@ -283,6 +283,9 @@ COND_SEL: Dict[str, int] = {
     "COND_BF_MEM_5B": 26,
     "COND_RTE_FMT_SHORT": 27,
     "COND_RTE_FMT_LONG": 28,
+    "COND_CIR_BIT": 29,
+    "COND_CP_MORE": 30,
+    "COND_CIR_AGAIN": 31,
 }
 
 # Direct non-EA decode index constants (1956..2036; 163*12 = 1956 EA slots 0..1955)
@@ -430,6 +433,19 @@ def assemble_uasm(uasm_path: Path) -> Tuple[List[int], Dict[str, int], int]:
             raise ValueError(
                 f"Fixed entry label '{name}' at {labels[name]:#x}, expected {expected_upc:#x}"
             )
+
+    if "u_cp_disp_tbl" in labels:
+        base8 = labels["u_cp_disp_tbl"]
+        if labels.get("u_cp_done") != base8 + 3 or labels.get("u_cp_disp_ea") != base8 + 6 or labels.get("u_cp_wr_pc") != base8 + 8:
+            raise ValueError("u_cp_disp_tbl 8-entry hardware dispatch table layout mismatch")
+    if "u_cp_ea_tbl" in labels:
+        base12 = labels["u_cp_ea_tbl"]
+        if labels.get("u_cp_ea_reg_in") != base12 + 16:
+            raise ValueError("u_cp_ea_tbl 12-entry hardware <ea> dispatch table layout mismatch")
+    if "u_ea_full_tbl" in labels:
+        base_ef = labels["u_ea_full_tbl"]
+        if labels.get("u_ea_full_slow") != base_ef + 7:
+            raise ValueError("u_ea_full_tbl 8-entry hardware full-extension dispatch table layout mismatch")
 
     default_word = pack_uword(
         REG_SEL["SEL_NONE"],

@@ -261,27 +261,27 @@ module iifx_fmc
 	logic  [24:0]  l2_tag_q;
 
 	// Reset-free M10K inference blocks
-	always_ff @(posedge clk_80) begin
+	always @(posedge clk_80) begin
 		if (l2_data_we[3]) l2_data_b3[l2_data_waddr] <= l2_data_wdata[31:24];
 		l2_data_q[31:24] <= l2_data_b3[l2_data_raddr];
 	end
 
-	always_ff @(posedge clk_80) begin
+	always @(posedge clk_80) begin
 		if (l2_data_we[2]) l2_data_b2[l2_data_waddr] <= l2_data_wdata[23:16];
 		l2_data_q[23:16] <= l2_data_b2[l2_data_raddr];
 	end
 
-	always_ff @(posedge clk_80) begin
+	always @(posedge clk_80) begin
 		if (l2_data_we[1]) l2_data_b1[l2_data_waddr] <= l2_data_wdata[15:8];
 		l2_data_q[15:8] <= l2_data_b1[l2_data_raddr];
 	end
 
-	always_ff @(posedge clk_80) begin
+	always @(posedge clk_80) begin
 		if (l2_data_we[0]) l2_data_b0[l2_data_waddr] <= l2_data_wdata[7:0];
 		l2_data_q[7:0] <= l2_data_b0[l2_data_raddr];
 	end
 
-	always_ff @(posedge clk_80) begin
+	always @(posedge clk_80) begin
 		if (l2_tag_we) l2_tag_ram[l2_tag_waddr] <= l2_tag_wdata;
 		l2_tag_q <= l2_tag_ram[l2_tag_raddr];
 	end
@@ -320,11 +320,13 @@ module iifx_fmc
 	logic [26:2] wr_sdram_addr_lat;
 	logic        wr_l2_hit_lat;
 
-	// 1-deep write buffer
-	logic        wbuf_valid;
-	logic [26:2] wbuf_sdram_addr;
-	logic  [3:0] wbuf_be;
-	logic [31:0] wbuf_wdata;
+	// 4-longword (128-bit) circular write buffer FIFO
+	(* ramstyle = "logic" *) logic [26:2] wbuf_sdram_addr [0:3];
+	(* ramstyle = "logic" *) logic  [3:0] wbuf_be         [0:3];
+	(* ramstyle = "logic" *) logic [31:0] wbuf_wdata      [0:3];
+	logic  [1:0] wbuf_rd_ptr;
+	logic  [1:0] wbuf_wr_ptr;
+	logic  [2:0] wbuf_cnt;
 
 	// 16-byte (4-longword) miss fill buffer
 	logic        fill_valid;
@@ -394,10 +396,14 @@ module iifx_fmc
 		wr_ram_pop_lat        = 1'b0;
 		wr_sdram_addr_lat     = 25'h0;
 		wr_l2_hit_lat         = 1'b0;
-		wbuf_valid            = 1'b0;
-		wbuf_sdram_addr       = 25'h0;
-		wbuf_be               = 4'h0;
-		wbuf_wdata            = 32'h0;
+		for (int wi = 0; wi < 4; wi++) begin
+			wbuf_sdram_addr[wi] = 25'h0;
+			wbuf_be[wi]         = 4'h0;
+			wbuf_wdata[wi]      = 32'h0;
+		end
+		wbuf_rd_ptr           = 2'd0;
+		wbuf_wr_ptr           = 2'd0;
+		wbuf_cnt              = 3'd0;
 		fill_valid            = 1'b0;
 		fill_ready            = 1'b0;
 		fill_line_addr        = 28'h0;
@@ -465,13 +471,16 @@ module iifx_fmc
 	wire        m10k_hit_ready = !l2_scrub_busy && m10k_raddr_valid && (m10k_last_raddr == cpu_addr[14:2]);
 	wire        l2_tag_match   = (l2_tag_q == {l2_cur_gen, cpu_addr[31:15]});
 
+	wire        wbuf_empty     = (wbuf_cnt == 3'd0);
+	wire        wbuf_full      = wbuf_cnt[2];
+
 	// Fast 2-clock (S1 -> S2) read hit and write buffer accept signals
 	wire        fast_rd_hit = !reset && (state == FMC_IDLE) && cpu_cyc_active && fmc_addr_ok &&
 	                          cpu_rw && !fill_valid && cpu_ciout_n && m10k_hit_ready && l2_tag_match &&
 	                          (req_is_rom || req_ram_pop);
 
 	wire        fast_wr_ok  = !reset && (state == FMC_IDLE) && cpu_cyc_active && fmc_addr_ok &&
-	                          !cpu_rw && !fill_valid && !wbuf_valid && m10k_hit_ready;
+	                          !cpu_rw && !fill_valid && !wbuf_full && m10k_hit_ready;
 
 	// M10K address & write-port muxes
 	wire  [1:0] fill_word_cur = ret_word_idx + burst_beat;
@@ -522,7 +531,7 @@ module iifx_fmc
 					l2_tag_waddr = ret_cpu_addr[14:4];
 					l2_tag_wdata = {l2_cur_gen, ret_cpu_addr[31:15]};
 				end
-			end else if ((state == FMC_DMA_LOOKUP) && dma_lookup_ready && !wbuf_valid &&
+			end else if ((state == FMC_DMA_LOOKUP) && dma_lookup_ready && wbuf_empty &&
 			             !fill_busy && dma_we_lat) begin
 				if (l2_tag_q == {l2_cur_gen, dma_addr_lat[31:15]}) begin
 					l2_data_we    = dma_be_lat;
@@ -540,19 +549,19 @@ module iifx_fmc
 
 	// SDRAM backend request mux (1: wbuf drain, 2: CPU line fill, 3: DMA)
 	wire sdram_busy_inflight = fill_sdram_inflight || dma_sdram_rd_inflight;
-	wire sdram_drive_wbuf    = !reset && wbuf_valid && !sdram_busy_inflight;
-	wire sdram_drive_fill    = !reset && !wbuf_valid && fill_sdram_pend && !sdram_busy_inflight;
-	wire sdram_drive_dma_wr  = !reset && !wbuf_valid && !fill_sdram_pend && dma_sdram_wr_pend && !sdram_busy_inflight;
-	wire sdram_drive_dma_rd  = !reset && !wbuf_valid && !fill_sdram_pend && !dma_sdram_wr_pend && dma_sdram_rd_pend && !sdram_busy_inflight;
+	wire sdram_drive_wbuf    = !reset && !wbuf_empty && !sdram_busy_inflight;
+	wire sdram_drive_fill    = !reset && wbuf_empty && fill_sdram_pend && !sdram_busy_inflight;
+	wire sdram_drive_dma_wr  = !reset && wbuf_empty && !fill_sdram_pend && dma_sdram_wr_pend && !sdram_busy_inflight;
+	wire sdram_drive_dma_rd  = !reset && wbuf_empty && !fill_sdram_pend && !dma_sdram_wr_pend && dma_sdram_rd_pend && !sdram_busy_inflight;
 
 	assign sdram_wr_req = sdram_drive_wbuf || sdram_drive_dma_wr;
 	assign sdram_rd_req = sdram_drive_fill || sdram_drive_dma_rd;
-	assign sdram_addr   = sdram_drive_wbuf   ? wbuf_sdram_addr :
+	assign sdram_addr   = sdram_drive_wbuf   ? wbuf_sdram_addr[wbuf_rd_ptr] :
 	                      sdram_drive_fill   ? fill_sdram_base :
 	                      sdram_drive_dma_wr ? dma_sdram_addr_lat :
 	                                           {dma_sdram_addr_lat[26:4], 2'b00};
-	assign sdram_be     = sdram_drive_wbuf ? wbuf_be    : dma_be_lat;
-	assign sdram_wdata  = sdram_drive_wbuf ? wbuf_wdata : dma_wdata_lat;
+	assign sdram_be     = sdram_drive_wbuf ? wbuf_be[wbuf_rd_ptr]    : dma_be_lat;
+	assign sdram_wdata  = sdram_drive_wbuf ? wbuf_wdata[wbuf_rd_ptr] : dma_wdata_lat;
 
 	assign rom_rd_req    = !reset && fill_rom_pend;
 	assign rom_line_addr = fill_line_addr[18:4];
@@ -613,7 +622,7 @@ module iifx_fmc
 					end
 				end
 				FMC_DMA_LOOKUP: begin
-					if (dma_lookup_ready && !wbuf_valid && !fill_busy) begin
+					if (dma_lookup_ready && wbuf_empty && !fill_busy) begin
 						rpu_fire_wr   = dma_we_lat;
 						rpu_fire_rd   = ~dma_we_lat;
 						rpu_fire_addr = dma_sdram_addr_lat;
@@ -624,6 +633,10 @@ module iifx_fmc
 			endcase
 		end
 	end
+
+	wire wbuf_push = !reset && (state == FMC_WR_CAPTURE) && ph_negedge40 &&
+	                 !wr_is_rom_lat && wr_ram_pop_lat && !wbuf_full;
+	wire wbuf_pop  = !reset && sdram_drive_wbuf && sdram_ack;
 
 	always @(posedge clk_80) begin
 		l2_reset_d <= reset;
@@ -661,10 +674,14 @@ module iifx_fmc
 			wr_ram_pop_lat        <= 1'b0;
 			wr_sdram_addr_lat     <= 25'h0;
 			wr_l2_hit_lat         <= 1'b0;
-			wbuf_valid            <= 1'b0;
-			wbuf_sdram_addr       <= 25'h0;
-			wbuf_be               <= 4'h0;
-			wbuf_wdata            <= 32'h0;
+			for (int wi = 0; wi < 4; wi++) begin
+				wbuf_sdram_addr[wi] <= 25'h0;
+				wbuf_be[wi]         <= 4'h0;
+				wbuf_wdata[wi]      <= 32'h0;
+			end
+			wbuf_rd_ptr           <= 2'd0;
+			wbuf_wr_ptr           <= 2'd0;
+			wbuf_cnt              <= 3'd0;
 			fill_valid            <= 1'b0;
 			fill_ready            <= 1'b0;
 			fill_line_addr        <= 28'h0;
@@ -712,10 +729,21 @@ module iifx_fmc
 				m10k_last_raddr  <= l2_data_raddr;
 			end
 
-			// Background write buffer & line-fill completion handlers
-			if (sdram_drive_wbuf && sdram_ack) begin
-				wbuf_valid <= 1'b0;
+			// Background 4-longword write buffer FIFO & line-fill completion handlers
+			if (wbuf_push) begin
+				wbuf_sdram_addr[wbuf_wr_ptr] <= wr_sdram_addr_lat;
+				wbuf_be[wbuf_wr_ptr]         <= wr_be_lat;
+				wbuf_wdata[wbuf_wr_ptr]      <= cpu_wdata;
+				wbuf_wr_ptr                  <= wbuf_wr_ptr + 2'd1;
 			end
+			if (wbuf_pop) begin
+				wbuf_rd_ptr <= wbuf_rd_ptr + 2'd1;
+			end
+			case ({wbuf_push, wbuf_pop})
+				2'b10:   wbuf_cnt <= wbuf_cnt + 3'd1;
+				2'b01:   wbuf_cnt <= wbuf_cnt - 3'd1;
+				default: ;
+			endcase
 
 			if (sdram_drive_fill && sdram_ack) begin
 				fill_sdram_pend     <= 1'b0;
@@ -866,12 +894,6 @@ module iifx_fmc
 
 				FMC_WR_CAPTURE: begin
 					if (ph_negedge40) begin
-						if (!wr_is_rom_lat && wr_ram_pop_lat) begin
-							wbuf_valid      <= 1'b1;
-							wbuf_sdram_addr <= wr_sdram_addr_lat;
-							wbuf_be         <= wr_be_lat;
-							wbuf_wdata      <= cpu_wdata;
-						end
 						if (cpu_as_n) begin
 							state <= FMC_IDLE;
 						end else begin
@@ -952,7 +974,7 @@ module iifx_fmc
 
 				FMC_DMA_LOOKUP: begin
 					dma_lookup_ready <= 1'b1;
-					if (dma_lookup_ready && !wbuf_valid && !fill_busy) begin
+					if (dma_lookup_ready && wbuf_empty && !fill_busy) begin
 						if (dma_we_lat) begin
 							dma_sdram_wr_pend <= 1'b1;
 						end else begin

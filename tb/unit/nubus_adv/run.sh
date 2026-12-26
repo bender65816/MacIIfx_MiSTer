@@ -15,14 +15,38 @@ for arg in "$@"; do
 	esac
 done
 
-verilator --cc --exe --build -j "$(nproc)" \
-	-Wall --Wno-DECLFILENAME --Wno-UNUSEDPARAM \
-	--top-module nubus_jmfb_824 \
-	--Mdir "$SCRIPT_DIR/obj_dir" \
+OBJ_DIR="$SCRIPT_DIR/obj_dir"
+mkdir -p "$OBJ_DIR"
+
+VFLAGS=(
+	--cc
+	-Wall
+	--Wno-DECLFILENAME
+	--Wno-UNUSEDPARAM
+	--Mdir "$OBJ_DIR"
+)
+
+verilator "${VFLAGS[@]}" --prefix Viifx_clocks --top-module iifx_clocks \
+	"$ROOT_DIR/rtl/pkg/iifx_pkg.sv" \
+	"$ROOT_DIR/rtl/bus/iifx_clocks.sv"
+
+verilator "${VFLAGS[@]}" --prefix Viifx_biu30 --top-module iifx_biu30 \
+	"$ROOT_DIR/rtl/pkg/iifx_pkg.sv" \
+	"$ROOT_DIR/rtl/bus/iifx_biu30.sv"
+
+verilator "${VFLAGS[@]}" --prefix Vnubus_jmfb_824 --top-module nubus_jmfb_824 \
 	"$ROOT_DIR/rtl/pkg/iifx_pkg.sv" \
 	"$ROOT_DIR/rtl/nubus/nubus_jmfb_824.sv" \
-	"$SCRIPT_DIR/tb_nubus_adv.cpp"
+	--exe "$SCRIPT_DIR/tb_nubus_adv.cpp"
+
+make -C "$OBJ_DIR" -j "$(nproc)" -f Viifx_clocks.mk Viifx_clocks__ALL.a
+make -C "$OBJ_DIR" -j "$(nproc)" -f Viifx_biu30.mk Viifx_biu30__ALL.a
+make -C "$OBJ_DIR" -j "$(nproc)" -f Vnubus_jmfb_824.mk Vnubus_jmfb_824__ALL.a
+
+make -C "$OBJ_DIR" -j "$(nproc)" -f Vnubus_jmfb_824.mk \
+	VM_USER_LDLIBS="$OBJ_DIR/Viifx_clocks__ALL.a $OBJ_DIR/Viifx_biu30__ALL.a" \
+	Vnubus_jmfb_824
 
 if [ "$BUILD_ONLY" -eq 0 ]; then
-	"$SCRIPT_DIR/obj_dir/Vnubus_jmfb_824"
+	"$OBJ_DIR/Vnubus_jmfb_824"
 fi

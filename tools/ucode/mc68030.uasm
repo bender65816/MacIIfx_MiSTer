@@ -234,7 +234,16 @@ u_irq_throwaway:
 
 # Nested Full Extension Helper (called via SEQ_CALL; base in TMP2, ext16 in Stage C)
 u_ea_full_sub:
-    a=SEL_PIPE_EXT_SX, d=SEL_TMP4, eu=EU_PASS_A, au=AU_CONSUME_EXT16
+    a=SEL_PIPE_EXT_SX, d=SEL_TMP4, eu=EU_PASS_A, au=AU_CONSUME_EXT16, seq=SEQ_FAULT_FRAME, imm=0xC804, cond=COND_ALWAYS, goto=u_ea_full_tbl
+u_ea_full_tbl:
+    a=SEL_TMP2, b=SEL_EXT_RN_15_12, au=AU_ADD_INDEX, cond=COND_ALWAYS, goto=u_ea_full_ret_au
+    a=SEL_TMP2, au=AU_DISP16, cond=COND_ALWAYS, goto=u_ea_full_mar_add_idx
+    au=AU_CONSUME_EXT32, a=SEL_AU_OUT, b=SEL_TMP2, d=SEL_TMP2, eu=EU_ADD, cond=COND_ALWAYS, goto=u_ea_full_add_idx_ret
+    a=SEL_TMP2, au=AU_LOAD_MAR_A, seq=SEQ_RET, cond=COND_ALWAYS
+    a=SEL_TMP2, au=AU_DISP16, cond=COND_ALWAYS, goto=u_ea_full_ret_mar
+    au=AU_CONSUME_EXT32, a=SEL_AU_OUT, b=SEL_TMP2, d=SEL_TMP2, eu=EU_ADD, cond=COND_ALWAYS, goto=u_ea_full_done
+    au=AU_CONSUME_EXT32, a=SEL_AU_OUT, d=SEL_TMP2, eu=EU_PASS_A, cond=COND_ALWAYS, goto=u_ea_full_add_idx_ret
+u_ea_full_slow:
     a=SEL_TMP4, b=SEL_UIMM16_ZX, imm=0x0080, eu=EU_AND, cc=CC_KEEP
     cond=COND_EU_Z, goto=u_ea_full_bd_chk
     a=SEL_NONE, d=SEL_TMP2, eu=EU_PASS_A
@@ -280,6 +289,14 @@ u_ea_full_od32:
     au=AU_CONSUME_EXT32, a=SEL_AU_OUT, b=SEL_TMP2, d=SEL_TMP2, eu=EU_ADD
 u_ea_full_done:
     a=SEL_TMP2, au=AU_LOAD_MAR_A, seq=SEQ_RET, cond=COND_ALWAYS
+u_ea_full_mar_add_idx:
+    a=SEL_MAR, d=SEL_TMP2, eu=EU_PASS_A
+u_ea_full_add_idx_ret:
+    a=SEL_TMP2, b=SEL_EXT_RN_15_12, au=AU_ADD_INDEX
+u_ea_full_ret_au:
+    a=SEL_AU_OUT, d=SEL_TMP2, eu=EU_PASS_A, seq=SEQ_RET, cond=COND_ALWAYS
+u_ea_full_ret_mar:
+    a=SEL_MAR, d=SEL_TMP2, eu=EU_PASS_A, seq=SEQ_RET, cond=COND_ALWAYS
 
 # Address-only EA subroutines (result in MAR & TMP2)
 ea_addr_ind:
@@ -326,70 +343,58 @@ ea_addr_pcidx_full:
     a=SEL_EA_PC, d=SEL_TMP2, eu=EU_PASS_A, seq=SEQ_CALL, cond=COND_ALWAYS, goto=u_ea_full_sub
     seq=SEQ_DISPATCH_EXEC
 
-# Value-fetching EA subroutines (address in MAR & TMP2, value in TMP0)
+# Value-fetching EA subroutines (address in MAR, value in MDR)
 ea_val_ind:
-    a=SEL_IR_AN_2_0, d=SEL_TMP2, eu=EU_PASS_A, au=AU_LOAD_MAR_A
-    mem=MEM_RD_DATA, sz=SZ_DEC, wait=1, mdr=1
-    a=SEL_MDR, d=SEL_TMP0, eu=EU_PASS_A, seq=SEQ_DISPATCH_EXEC
+    a=SEL_IR_AN_2_0, au=AU_LOAD_MAR_A
+    mem=MEM_RD_DATA, sz=SZ_DEC, wait=1, mdr=1, seq=SEQ_DISPATCH_EXEC
 
 ea_val_pi:
-    a=SEL_IR_AN_2_0, d=SEL_TMP2, eu=EU_PASS_A, sz=SZ_DEC, au=AU_POSTINC
-    a=SEL_AU_OUT, d=SEL_IR_AN_2_0, eu=EU_PASS_A, mem=MEM_RD_DATA, sz=SZ_DEC, wait=1, mdr=1
-    a=SEL_MDR, d=SEL_TMP0, eu=EU_PASS_A, seq=SEQ_DISPATCH_EXEC
+    a=SEL_IR_AN_2_0, sz=SZ_DEC, au=AU_POSTINC
+    a=SEL_AU_OUT, d=SEL_IR_AN_2_0, eu=EU_PASS_A, mem=MEM_RD_DATA, sz=SZ_DEC, wait=1, mdr=1, seq=SEQ_DISPATCH_EXEC
 
 ea_val_pd:
     a=SEL_IR_AN_2_0, sz=SZ_DEC, au=AU_PREDEC
-    a=SEL_AU_OUT, d=SEL_IR_AN_2_0, eu=EU_PASS_A, mem=MEM_RD_DATA, sz=SZ_DEC, wait=1, mdr=1
-    a=SEL_MAR, d=SEL_TMP2, eu=EU_PASS_A
-    a=SEL_MDR, d=SEL_TMP0, eu=EU_PASS_A, seq=SEQ_DISPATCH_EXEC
+    a=SEL_AU_OUT, d=SEL_IR_AN_2_0, eu=EU_PASS_A, mem=MEM_RD_DATA, sz=SZ_DEC, wait=1, mdr=1, seq=SEQ_DISPATCH_EXEC
 
 ea_val_d16:
     a=SEL_IR_AN_2_0, au=AU_DISP16
-    a=SEL_MAR, d=SEL_TMP2, eu=EU_PASS_A, mem=MEM_RD_DATA, sz=SZ_DEC, wait=1, mdr=1
-    a=SEL_MDR, d=SEL_TMP0, eu=EU_PASS_A, seq=SEQ_DISPATCH_EXEC
+    mem=MEM_RD_DATA, sz=SZ_DEC, wait=1, mdr=1, seq=SEQ_DISPATCH_EXEC
 
 ea_val_idx:
     cond=COND_EXT_FULL, goto=ea_val_idx_full
     a=SEL_IR_AN_2_0, b=SEL_EXT_RN_15_12, au=AU_BRIEF_IDX
-    a=SEL_MAR, d=SEL_TMP2, eu=EU_PASS_A, mem=MEM_RD_DATA, sz=SZ_DEC, wait=1, mdr=1
-    a=SEL_MDR, d=SEL_TMP0, eu=EU_PASS_A, seq=SEQ_DISPATCH_EXEC
+    mem=MEM_RD_DATA, sz=SZ_DEC, wait=1, mdr=1, seq=SEQ_DISPATCH_EXEC
 ea_val_idx_full:
     a=SEL_IR_AN_2_0, d=SEL_TMP2, eu=EU_PASS_A, seq=SEQ_CALL, cond=COND_ALWAYS, goto=u_ea_full_sub
-    mem=MEM_RD_DATA, sz=SZ_DEC, wait=1, mdr=1
-    a=SEL_MDR, d=SEL_TMP0, eu=EU_PASS_A, seq=SEQ_DISPATCH_EXEC
+    mem=MEM_RD_DATA, sz=SZ_DEC, wait=1, mdr=1, seq=SEQ_DISPATCH_EXEC
 
 ea_val_absw:
     a=SEL_PIPE_EXT_SX, d=SEL_TMP2, eu=EU_PASS_A, au=AU_CONSUME_EXT16
     a=SEL_TMP2, au=AU_LOAD_MAR_A
-    mem=MEM_RD_DATA, sz=SZ_DEC, wait=1, mdr=1
-    a=SEL_MDR, d=SEL_TMP0, eu=EU_PASS_A, seq=SEQ_DISPATCH_EXEC
+    mem=MEM_RD_DATA, sz=SZ_DEC, wait=1, mdr=1, seq=SEQ_DISPATCH_EXEC
 
 ea_val_absl:
     au=AU_CONSUME_EXT32, a=SEL_AU_OUT, d=SEL_TMP2, eu=EU_PASS_A
     a=SEL_TMP2, au=AU_LOAD_MAR_A
-    mem=MEM_RD_DATA, sz=SZ_DEC, wait=1, mdr=1
-    a=SEL_MDR, d=SEL_TMP0, eu=EU_PASS_A, seq=SEQ_DISPATCH_EXEC
+    mem=MEM_RD_DATA, sz=SZ_DEC, wait=1, mdr=1, seq=SEQ_DISPATCH_EXEC
 
 ea_val_pcd16:
     au=AU_PC_DISP16
-    a=SEL_MAR, d=SEL_TMP2, eu=EU_PASS_A, mem=MEM_RD_PROG, sz=SZ_DEC, wait=1, mdr=1
-    a=SEL_MDR, d=SEL_TMP0, eu=EU_PASS_A, seq=SEQ_DISPATCH_EXEC
+    mem=MEM_RD_PROG, sz=SZ_DEC, wait=1, mdr=1, seq=SEQ_DISPATCH_EXEC
 
 ea_val_pcidx:
     cond=COND_EXT_FULL, goto=ea_val_pcidx_full
     a=SEL_EA_PC, b=SEL_EXT_RN_15_12, au=AU_BRIEF_IDX
-    a=SEL_MAR, d=SEL_TMP2, eu=EU_PASS_A, mem=MEM_RD_PROG, sz=SZ_DEC, wait=1, mdr=1
-    a=SEL_MDR, d=SEL_TMP0, eu=EU_PASS_A, seq=SEQ_DISPATCH_EXEC
+    mem=MEM_RD_PROG, sz=SZ_DEC, wait=1, mdr=1, seq=SEQ_DISPATCH_EXEC
 ea_val_pcidx_full:
     a=SEL_EA_PC, d=SEL_TMP2, eu=EU_PASS_A, seq=SEQ_CALL, cond=COND_ALWAYS, goto=u_ea_full_sub
-    mem=MEM_RD_PROG, sz=SZ_DEC, wait=1, mdr=1
-    a=SEL_MDR, d=SEL_TMP0, eu=EU_PASS_A, seq=SEQ_DISPATCH_EXEC
+    mem=MEM_RD_PROG, sz=SZ_DEC, wait=1, mdr=1, seq=SEQ_DISPATCH_EXEC
 
 ea_val_imm16:
-    a=SEL_PIPE_EXT_SX, d=SEL_TMP0, eu=EU_PASS_A, au=AU_CONSUME_EXT16, seq=SEQ_DISPATCH_EXEC
+    a=SEL_PIPE_EXT_SX, d=SEL_MDR, eu=EU_PASS_A, au=AU_CONSUME_EXT16, seq=SEQ_DISPATCH_EXEC
 
 ea_val_imm32:
-    au=AU_CONSUME_EXT32, a=SEL_AU_OUT, d=SEL_TMP0, eu=EU_PASS_A, seq=SEQ_DISPATCH_EXEC
+    au=AU_CONSUME_EXT32, a=SEL_AU_OUT, d=SEL_MDR, eu=EU_PASS_A, seq=SEQ_DISPATCH_EXEC
 
 # ---------------------------------------------------------------------------
 # MOVE / MOVEA / MOVEQ Execution Micro-Routines
@@ -398,7 +403,7 @@ ea_val_imm32:
 u_moveq:
     a=SEL_IR_QUICK, d=SEL_IR_DN_11_9, sz=SZ_LONG, eu=EU_PASS_A, cc=CC_LOGIC, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
-# Source = Dn (IR[2:0]) -> TMP0 or direct destination
+# Source = Dn (IR[2:0]) -> direct destination or overlapped MAR+MDR setup
 u_move_dn_to_dn:
     a=SEL_IR_DN_2_0, d=SEL_IR_DN_11_9, sz=SZ_DEC, eu=EU_PASS_A, cc=CC_LOGIC, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_movea_dn_w:
@@ -406,21 +411,23 @@ u_movea_dn_w:
 u_movea_dn_l:
     a=SEL_IR_DN_2_0, d=SEL_IR_AN_11_9, sz=SZ_LONG, eu=EU_PASS_A, cc=CC_KEEP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_move_dn_to_ind:
-    a=SEL_IR_DN_2_0, d=SEL_TMP0, sz=SZ_DEC, eu=EU_PASS_A, cc=CC_LOGIC, cond=COND_ALWAYS, goto=u_move_ea_to_ind
+    a=SEL_IR_AN_11_9, b=SEL_IR_DN_2_0, d=SEL_MDR, eu=EU_PASS_B, au=AU_LOAD_MAR_A, cond=COND_ALWAYS, goto=u_move_mdr_wr
 u_move_dn_to_pi:
-    a=SEL_IR_DN_2_0, d=SEL_TMP0, sz=SZ_DEC, eu=EU_PASS_A, cc=CC_LOGIC, cond=COND_ALWAYS, goto=u_move_ea_to_pi
+    a=SEL_IR_AN_11_9, b=SEL_IR_DN_2_0, d=SEL_MDR, sz=SZ_DEC, eu=EU_PASS_B, au=AU_POSTINC, cond=COND_ALWAYS, goto=u_move_an_wb_wr
 u_move_dn_to_pd:
-    a=SEL_IR_DN_2_0, d=SEL_TMP0, sz=SZ_DEC, eu=EU_PASS_A, cc=CC_LOGIC, cond=COND_ALWAYS, goto=u_move_ea_to_pd
+    a=SEL_IR_AN_11_9, b=SEL_IR_DN_2_0, d=SEL_MDR, sz=SZ_DEC, eu=EU_PASS_B, au=AU_PREDEC, cond=COND_ALWAYS, goto=u_move_an_wb_wr
 u_move_dn_to_d16:
-    a=SEL_IR_DN_2_0, d=SEL_TMP0, sz=SZ_DEC, eu=EU_PASS_A, cc=CC_LOGIC, cond=COND_ALWAYS, goto=u_move_ea_to_d16
+    a=SEL_IR_AN_11_9, b=SEL_IR_DN_2_0, d=SEL_MDR, eu=EU_PASS_B, au=AU_DISP16, cond=COND_ALWAYS, goto=u_move_mdr_wr
 u_move_dn_to_idx:
-    a=SEL_IR_DN_2_0, d=SEL_TMP0, sz=SZ_DEC, eu=EU_PASS_A, cc=CC_LOGIC, cond=COND_ALWAYS, goto=u_move_ea_to_idx
+    a=SEL_IR_DN_2_0, d=SEL_MDR, eu=EU_PASS_A, cond=COND_ALWAYS, goto=u_move_ea_to_idx
 u_move_dn_to_absw:
-    a=SEL_IR_DN_2_0, d=SEL_TMP0, sz=SZ_DEC, eu=EU_PASS_A, cc=CC_LOGIC, cond=COND_ALWAYS, goto=u_move_ea_to_absw
+    a=SEL_PIPE_EXT_SX, d=SEL_TMP3, eu=EU_PASS_A, au=AU_CONSUME_EXT16
+    a=SEL_TMP3, b=SEL_IR_DN_2_0, d=SEL_MDR, eu=EU_PASS_B, au=AU_LOAD_MAR_A, cond=COND_ALWAYS, goto=u_move_mdr_wr
 u_move_dn_to_absl:
-    a=SEL_IR_DN_2_0, d=SEL_TMP0, sz=SZ_DEC, eu=EU_PASS_A, cc=CC_LOGIC, cond=COND_ALWAYS, goto=u_move_ea_to_absl
+    au=AU_CONSUME_EXT32, a=SEL_AU_OUT, d=SEL_TMP3, eu=EU_PASS_A
+    a=SEL_TMP3, b=SEL_IR_DN_2_0, d=SEL_MDR, eu=EU_PASS_B, au=AU_LOAD_MAR_A, cond=COND_ALWAYS, goto=u_move_mdr_wr
 
-# Source = An (IR[2:0]) -> TMP0 or direct destination
+# Source = An (IR[2:0]) -> direct destination or overlapped MAR+MDR setup
 u_move_an_to_dn:
     a=SEL_IR_AN_2_0, d=SEL_IR_DN_11_9, sz=SZ_DEC, eu=EU_PASS_A, cc=CC_LOGIC, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_movea_an_w:
@@ -428,71 +435,64 @@ u_movea_an_w:
 u_movea_an_l:
     a=SEL_IR_AN_2_0, d=SEL_IR_AN_11_9, sz=SZ_LONG, eu=EU_PASS_A, cc=CC_KEEP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_move_an_to_ind:
-    a=SEL_IR_AN_2_0, d=SEL_TMP0, sz=SZ_DEC, eu=EU_PASS_A, cc=CC_LOGIC, cond=COND_ALWAYS, goto=u_move_ea_to_ind
+    a=SEL_IR_AN_11_9, b=SEL_IR_AN_2_0, d=SEL_MDR, eu=EU_PASS_B, au=AU_LOAD_MAR_A, cond=COND_ALWAYS, goto=u_move_mdr_wr
 u_move_an_to_pi:
-    a=SEL_IR_AN_2_0, d=SEL_TMP0, sz=SZ_DEC, eu=EU_PASS_A, cc=CC_LOGIC, cond=COND_ALWAYS, goto=u_move_ea_to_pi
+    a=SEL_IR_AN_11_9, b=SEL_IR_AN_2_0, d=SEL_MDR, sz=SZ_DEC, eu=EU_PASS_B, au=AU_POSTINC, cond=COND_ALWAYS, goto=u_move_an_wb_wr
 u_move_an_to_pd:
-    a=SEL_IR_AN_2_0, d=SEL_TMP0, sz=SZ_DEC, eu=EU_PASS_A, cc=CC_LOGIC, cond=COND_ALWAYS, goto=u_move_ea_to_pd
+    a=SEL_IR_AN_11_9, b=SEL_IR_AN_2_0, d=SEL_MDR, sz=SZ_DEC, eu=EU_PASS_B, au=AU_PREDEC, cond=COND_ALWAYS, goto=u_move_an_wb_wr
 u_move_an_to_d16:
-    a=SEL_IR_AN_2_0, d=SEL_TMP0, sz=SZ_DEC, eu=EU_PASS_A, cc=CC_LOGIC, cond=COND_ALWAYS, goto=u_move_ea_to_d16
+    a=SEL_IR_AN_11_9, b=SEL_IR_AN_2_0, d=SEL_MDR, eu=EU_PASS_B, au=AU_DISP16, cond=COND_ALWAYS, goto=u_move_mdr_wr
 u_move_an_to_idx:
-    a=SEL_IR_AN_2_0, d=SEL_TMP0, sz=SZ_DEC, eu=EU_PASS_A, cc=CC_LOGIC, cond=COND_ALWAYS, goto=u_move_ea_to_idx
+    a=SEL_IR_AN_2_0, d=SEL_MDR, eu=EU_PASS_A, cond=COND_ALWAYS, goto=u_move_ea_to_idx
 u_move_an_to_absw:
-    a=SEL_IR_AN_2_0, d=SEL_TMP0, sz=SZ_DEC, eu=EU_PASS_A, cc=CC_LOGIC, cond=COND_ALWAYS, goto=u_move_ea_to_absw
+    a=SEL_PIPE_EXT_SX, d=SEL_TMP3, eu=EU_PASS_A, au=AU_CONSUME_EXT16
+    a=SEL_TMP3, b=SEL_IR_AN_2_0, d=SEL_MDR, eu=EU_PASS_B, au=AU_LOAD_MAR_A, cond=COND_ALWAYS, goto=u_move_mdr_wr
 u_move_an_to_absl:
-    a=SEL_IR_AN_2_0, d=SEL_TMP0, sz=SZ_DEC, eu=EU_PASS_A, cc=CC_LOGIC, cond=COND_ALWAYS, goto=u_move_ea_to_absl
+    au=AU_CONSUME_EXT32, a=SEL_AU_OUT, d=SEL_TMP3, eu=EU_PASS_A
+    a=SEL_TMP3, b=SEL_IR_AN_2_0, d=SEL_MDR, eu=EU_PASS_B, au=AU_LOAD_MAR_A, cond=COND_ALWAYS, goto=u_move_mdr_wr
 
-# Source pre-fetched in TMP0 -> all 9 destination modes
+# Source pre-fetched in MDR -> all 9 destination modes
 u_move_ea_to_dn:
-    a=SEL_TMP0, d=SEL_IR_DN_11_9, sz=SZ_DEC, eu=EU_PASS_A, cc=CC_LOGIC, au=AU_ADVANCE_IR, seq=SEQ_END_INST
+    a=SEL_MDR, d=SEL_IR_DN_11_9, sz=SZ_DEC, eu=EU_PASS_A, cc=CC_LOGIC, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_movea_ea_w:
-    a=SEL_TMP0, d=SEL_IR_AN_11_9, sz=SZ_LONG, eu=EU_EXT_L, cc=CC_KEEP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
+    a=SEL_MDR, d=SEL_IR_AN_11_9, sz=SZ_LONG, eu=EU_EXT_L, cc=CC_KEEP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_movea_ea_l:
-    a=SEL_TMP0, d=SEL_IR_AN_11_9, sz=SZ_LONG, eu=EU_PASS_A, cc=CC_KEEP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
+    a=SEL_MDR, d=SEL_IR_AN_11_9, sz=SZ_LONG, eu=EU_PASS_A, cc=CC_KEEP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
 u_move_ea_to_ind:
     a=SEL_IR_AN_11_9, au=AU_LOAD_MAR_A
-    a=SEL_TMP0, b=SEL_TMP0, sz=SZ_DEC, eu=EU_PASS_A, cc=CC_LOGIC, mem=MEM_WR_DATA, wait=1
+u_move_mdr_wr:
+    a=SEL_MDR, b=SEL_MDR, sz=SZ_DEC, eu=EU_PASS_A, cc=CC_LOGIC, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
 u_move_ea_to_pi:
-    a=SEL_IR_AN_11_9, sz=SZ_DEC, au=AU_POSTINC
-    a=SEL_AU_OUT, d=SEL_IR_AN_11_9, eu=EU_PASS_A
-    a=SEL_TMP0, b=SEL_TMP0, sz=SZ_DEC, eu=EU_PASS_A, cc=CC_LOGIC, mem=MEM_WR_DATA, wait=1
-    au=AU_ADVANCE_IR, seq=SEQ_END_INST
+    a=SEL_IR_AN_11_9, sz=SZ_DEC, au=AU_POSTINC, cond=COND_ALWAYS, goto=u_move_an_wb_wr
 
 u_move_ea_to_pd:
     a=SEL_IR_AN_11_9, sz=SZ_DEC, au=AU_PREDEC
-    a=SEL_AU_OUT, d=SEL_IR_AN_11_9, eu=EU_PASS_A
-    a=SEL_TMP0, b=SEL_TMP0, sz=SZ_DEC, eu=EU_PASS_A, cc=CC_LOGIC, mem=MEM_WR_DATA, wait=1
-    au=AU_ADVANCE_IR, seq=SEQ_END_INST
+u_move_an_wb_wr:
+    a=SEL_AU_OUT, b=SEL_MDR, d=SEL_IR_AN_11_9, eu=EU_PASS_A, sz=SZ_DEC, mem=MEM_WR_DATA, wait=1
+    a=SEL_MDR, sz=SZ_DEC, eu=EU_TST, cc=CC_LOGIC, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
 u_move_ea_to_d16:
-    a=SEL_IR_AN_11_9, au=AU_DISP16
-    a=SEL_TMP0, b=SEL_TMP0, sz=SZ_DEC, eu=EU_PASS_A, cc=CC_LOGIC, mem=MEM_WR_DATA, wait=1
-    au=AU_ADVANCE_IR, seq=SEQ_END_INST
+    a=SEL_IR_AN_11_9, au=AU_DISP16, cond=COND_ALWAYS, goto=u_move_mdr_wr
 
 u_move_ea_to_idx:
     cond=COND_EXT_FULL, goto=u_move_ea_to_idx_full
-    a=SEL_IR_AN_11_9, b=SEL_EXT_RN_15_12, au=AU_BRIEF_IDX
-    a=SEL_TMP0, b=SEL_TMP0, sz=SZ_DEC, eu=EU_PASS_A, cc=CC_LOGIC, mem=MEM_WR_DATA, wait=1
-    au=AU_ADVANCE_IR, seq=SEQ_END_INST
+    a=SEL_IR_AN_11_9, b=SEL_EXT_RN_15_12, au=AU_BRIEF_IDX, cond=COND_ALWAYS, goto=u_move_mdr_wr
 u_move_ea_to_idx_full:
+    a=SEL_MDR, d=SEL_TMP0, eu=EU_PASS_A
     a=SEL_IR_AN_11_9, d=SEL_TMP2, eu=EU_PASS_A, seq=SEQ_CALL, cond=COND_ALWAYS, goto=u_ea_full_sub
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_DEC, eu=EU_PASS_A, cc=CC_LOGIC, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
 u_move_ea_to_absw:
     a=SEL_PIPE_EXT_SX, d=SEL_TMP3, eu=EU_PASS_A, au=AU_CONSUME_EXT16
-    a=SEL_TMP3, au=AU_LOAD_MAR_A
-    a=SEL_TMP0, b=SEL_TMP0, sz=SZ_DEC, eu=EU_PASS_A, cc=CC_LOGIC, mem=MEM_WR_DATA, wait=1
-    au=AU_ADVANCE_IR, seq=SEQ_END_INST
+    a=SEL_TMP3, au=AU_LOAD_MAR_A, cond=COND_ALWAYS, goto=u_move_mdr_wr
 
 u_move_ea_to_absl:
     au=AU_CONSUME_EXT32, a=SEL_AU_OUT, d=SEL_TMP3, eu=EU_PASS_A
-    a=SEL_TMP3, au=AU_LOAD_MAR_A
-    a=SEL_TMP0, b=SEL_TMP0, sz=SZ_DEC, eu=EU_PASS_A, cc=CC_LOGIC, mem=MEM_WR_DATA, wait=1
-    au=AU_ADVANCE_IR, seq=SEQ_END_INST
+    a=SEL_TMP3, au=AU_LOAD_MAR_A, cond=COND_ALWAYS, goto=u_move_mdr_wr
 
 # ---------------------------------------------------------------------------
 # Integer Arithmetic & Logical (ADD, SUB, CMP, AND, OR, EOR, Immediate, Quick)
@@ -504,9 +504,9 @@ u_add_dn_to_dn:
 u_add_an_to_dn:
     a=SEL_IR_DN_11_9, b=SEL_IR_AN_2_0, d=SEL_IR_DN_11_9, sz=SZ_DEC, eu=EU_ADD, cc=CC_ADD, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_add_ea_to_dn:
-    a=SEL_IR_DN_11_9, b=SEL_TMP0, d=SEL_IR_DN_11_9, sz=SZ_DEC, eu=EU_ADD, cc=CC_ADD, au=AU_ADVANCE_IR, seq=SEQ_END_INST
+    a=SEL_IR_DN_11_9, b=SEL_MDR, d=SEL_IR_DN_11_9, sz=SZ_DEC, eu=EU_ADD, cc=CC_ADD, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_add_dn_to_ea:
-    a=SEL_TMP0, b=SEL_IR_DN_11_9, d=SEL_TMP0, sz=SZ_DEC, eu=EU_ADD, cc=CC_ADD
+    a=SEL_MDR, b=SEL_IR_DN_11_9, d=SEL_TMP0, sz=SZ_DEC, eu=EU_ADD, cc=CC_ADD
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_DEC, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
@@ -518,14 +518,14 @@ u_adda_an_w:
     a=SEL_IR_AN_2_0, d=SEL_TMP0, sz=SZ_LONG, eu=EU_EXT_L
     a=SEL_IR_AN_11_9, b=SEL_TMP0, d=SEL_IR_AN_11_9, sz=SZ_LONG, eu=EU_ADD, cc=CC_KEEP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_adda_ea_w:
-    a=SEL_TMP0, d=SEL_TMP0, sz=SZ_LONG, eu=EU_EXT_L
+    a=SEL_MDR, d=SEL_TMP0, sz=SZ_LONG, eu=EU_EXT_L
     a=SEL_IR_AN_11_9, b=SEL_TMP0, d=SEL_IR_AN_11_9, sz=SZ_LONG, eu=EU_ADD, cc=CC_KEEP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_adda_dn_l:
     a=SEL_IR_AN_11_9, b=SEL_IR_DN_2_0, d=SEL_IR_AN_11_9, sz=SZ_LONG, eu=EU_ADD, cc=CC_KEEP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_adda_an_l:
     a=SEL_IR_AN_11_9, b=SEL_IR_AN_2_0, d=SEL_IR_AN_11_9, sz=SZ_LONG, eu=EU_ADD, cc=CC_KEEP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_adda_ea_l:
-    a=SEL_IR_AN_11_9, b=SEL_TMP0, d=SEL_IR_AN_11_9, sz=SZ_LONG, eu=EU_ADD, cc=CC_KEEP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
+    a=SEL_IR_AN_11_9, b=SEL_MDR, d=SEL_IR_AN_11_9, sz=SZ_LONG, eu=EU_ADD, cc=CC_KEEP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
 # SUB <ea>,Dn and SUB Dn,<ea>
 u_sub_dn_to_dn:
@@ -533,9 +533,9 @@ u_sub_dn_to_dn:
 u_sub_an_to_dn:
     a=SEL_IR_DN_11_9, b=SEL_IR_AN_2_0, d=SEL_IR_DN_11_9, sz=SZ_DEC, eu=EU_SUB, cc=CC_SUB, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_sub_ea_to_dn:
-    a=SEL_IR_DN_11_9, b=SEL_TMP0, d=SEL_IR_DN_11_9, sz=SZ_DEC, eu=EU_SUB, cc=CC_SUB, au=AU_ADVANCE_IR, seq=SEQ_END_INST
+    a=SEL_IR_DN_11_9, b=SEL_MDR, d=SEL_IR_DN_11_9, sz=SZ_DEC, eu=EU_SUB, cc=CC_SUB, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_sub_dn_to_ea:
-    a=SEL_TMP0, b=SEL_IR_DN_11_9, d=SEL_TMP0, sz=SZ_DEC, eu=EU_SUB, cc=CC_SUB
+    a=SEL_MDR, b=SEL_IR_DN_11_9, d=SEL_TMP0, sz=SZ_DEC, eu=EU_SUB, cc=CC_SUB
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_DEC, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
@@ -547,14 +547,14 @@ u_suba_an_w:
     a=SEL_IR_AN_2_0, d=SEL_TMP0, sz=SZ_LONG, eu=EU_EXT_L
     a=SEL_IR_AN_11_9, b=SEL_TMP0, d=SEL_IR_AN_11_9, sz=SZ_LONG, eu=EU_SUB, cc=CC_KEEP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_suba_ea_w:
-    a=SEL_TMP0, d=SEL_TMP0, sz=SZ_LONG, eu=EU_EXT_L
+    a=SEL_MDR, d=SEL_TMP0, sz=SZ_LONG, eu=EU_EXT_L
     a=SEL_IR_AN_11_9, b=SEL_TMP0, d=SEL_IR_AN_11_9, sz=SZ_LONG, eu=EU_SUB, cc=CC_KEEP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_suba_dn_l:
     a=SEL_IR_AN_11_9, b=SEL_IR_DN_2_0, d=SEL_IR_AN_11_9, sz=SZ_LONG, eu=EU_SUB, cc=CC_KEEP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_suba_an_l:
     a=SEL_IR_AN_11_9, b=SEL_IR_AN_2_0, d=SEL_IR_AN_11_9, sz=SZ_LONG, eu=EU_SUB, cc=CC_KEEP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_suba_ea_l:
-    a=SEL_IR_AN_11_9, b=SEL_TMP0, d=SEL_IR_AN_11_9, sz=SZ_LONG, eu=EU_SUB, cc=CC_KEEP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
+    a=SEL_IR_AN_11_9, b=SEL_MDR, d=SEL_IR_AN_11_9, sz=SZ_LONG, eu=EU_SUB, cc=CC_KEEP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
 # CMP / CMPA / CMPM
 u_cmp_dn_to_dn:
@@ -562,7 +562,7 @@ u_cmp_dn_to_dn:
 u_cmp_an_to_dn:
     a=SEL_IR_DN_11_9, b=SEL_IR_AN_2_0, sz=SZ_DEC, eu=EU_CMP, cc=CC_CMP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_cmp_ea_to_dn:
-    a=SEL_IR_DN_11_9, b=SEL_TMP0, sz=SZ_DEC, eu=EU_CMP, cc=CC_CMP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
+    a=SEL_IR_DN_11_9, b=SEL_MDR, sz=SZ_DEC, eu=EU_CMP, cc=CC_CMP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
 u_cmpa_dn_w:
     a=SEL_IR_DN_2_0, d=SEL_TMP0, sz=SZ_LONG, eu=EU_EXT_L
@@ -571,14 +571,14 @@ u_cmpa_an_w:
     a=SEL_IR_AN_2_0, d=SEL_TMP0, sz=SZ_LONG, eu=EU_EXT_L
     a=SEL_IR_AN_11_9, b=SEL_TMP0, sz=SZ_LONG, eu=EU_CMP, cc=CC_CMP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_cmpa_ea_w:
-    a=SEL_TMP0, d=SEL_TMP0, sz=SZ_LONG, eu=EU_EXT_L
+    a=SEL_MDR, d=SEL_TMP0, sz=SZ_LONG, eu=EU_EXT_L
     a=SEL_IR_AN_11_9, b=SEL_TMP0, sz=SZ_LONG, eu=EU_CMP, cc=CC_CMP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_cmpa_dn_l:
     a=SEL_IR_AN_11_9, b=SEL_IR_DN_2_0, sz=SZ_LONG, eu=EU_CMP, cc=CC_CMP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_cmpa_an_l:
     a=SEL_IR_AN_11_9, b=SEL_IR_AN_2_0, sz=SZ_LONG, eu=EU_CMP, cc=CC_CMP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_cmpa_ea_l:
-    a=SEL_IR_AN_11_9, b=SEL_TMP0, sz=SZ_LONG, eu=EU_CMP, cc=CC_CMP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
+    a=SEL_IR_AN_11_9, b=SEL_MDR, sz=SZ_LONG, eu=EU_CMP, cc=CC_CMP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
 u_cmpm:
     a=SEL_IR_AN_2_0, sz=SZ_DEC, au=AU_POSTINC
@@ -617,25 +617,25 @@ u_subx_mem:
 u_and_dn_to_dn:
     a=SEL_IR_DN_11_9, b=SEL_IR_DN_2_0, d=SEL_IR_DN_11_9, sz=SZ_DEC, eu=EU_AND, cc=CC_LOGIC, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_and_ea_to_dn:
-    a=SEL_IR_DN_11_9, b=SEL_TMP0, d=SEL_IR_DN_11_9, sz=SZ_DEC, eu=EU_AND, cc=CC_LOGIC, au=AU_ADVANCE_IR, seq=SEQ_END_INST
+    a=SEL_IR_DN_11_9, b=SEL_MDR, d=SEL_IR_DN_11_9, sz=SZ_DEC, eu=EU_AND, cc=CC_LOGIC, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_and_dn_to_ea:
-    a=SEL_TMP0, b=SEL_IR_DN_11_9, d=SEL_TMP0, sz=SZ_DEC, eu=EU_AND, cc=CC_LOGIC
+    a=SEL_MDR, b=SEL_IR_DN_11_9, d=SEL_TMP0, sz=SZ_DEC, eu=EU_AND, cc=CC_LOGIC
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_DEC, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
 u_or_dn_to_dn:
     a=SEL_IR_DN_11_9, b=SEL_IR_DN_2_0, d=SEL_IR_DN_11_9, sz=SZ_DEC, eu=EU_OR, cc=CC_LOGIC, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_or_ea_to_dn:
-    a=SEL_IR_DN_11_9, b=SEL_TMP0, d=SEL_IR_DN_11_9, sz=SZ_DEC, eu=EU_OR, cc=CC_LOGIC, au=AU_ADVANCE_IR, seq=SEQ_END_INST
+    a=SEL_IR_DN_11_9, b=SEL_MDR, d=SEL_IR_DN_11_9, sz=SZ_DEC, eu=EU_OR, cc=CC_LOGIC, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_or_dn_to_ea:
-    a=SEL_TMP0, b=SEL_IR_DN_11_9, d=SEL_TMP0, sz=SZ_DEC, eu=EU_OR, cc=CC_LOGIC
+    a=SEL_MDR, b=SEL_IR_DN_11_9, d=SEL_TMP0, sz=SZ_DEC, eu=EU_OR, cc=CC_LOGIC
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_DEC, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
 u_eor_dn_to_dn:
     a=SEL_IR_DN_2_0, b=SEL_IR_DN_11_9, d=SEL_IR_DN_2_0, sz=SZ_DEC, eu=EU_EOR, cc=CC_LOGIC, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_eor_dn_to_ea:
-    a=SEL_TMP0, b=SEL_IR_DN_11_9, d=SEL_TMP0, sz=SZ_DEC, eu=EU_EOR, cc=CC_LOGIC
+    a=SEL_MDR, b=SEL_IR_DN_11_9, d=SEL_TMP0, sz=SZ_DEC, eu=EU_EOR, cc=CC_LOGIC
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_DEC, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
@@ -691,7 +691,7 @@ u_ori_dn_32:
     au=AU_CONSUME_EXT32, a=SEL_AU_OUT, d=SEL_TMP1, eu=EU_PASS_A
     a=SEL_IR_DN_2_0, b=SEL_TMP1, d=SEL_IR_DN_2_0, sz=SZ_LONG, eu=EU_OR, cc=CC_LOGIC, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_ori_ea:
-    a=SEL_TMP0, b=SEL_TMP1, d=SEL_TMP0, sz=SZ_DEC, eu=EU_OR, cc=CC_LOGIC
+    a=SEL_MDR, b=SEL_TMP1, d=SEL_TMP0, sz=SZ_DEC, eu=EU_OR, cc=CC_LOGIC
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_DEC, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
@@ -702,7 +702,7 @@ u_andi_dn_32:
     au=AU_CONSUME_EXT32, a=SEL_AU_OUT, d=SEL_TMP1, eu=EU_PASS_A
     a=SEL_IR_DN_2_0, b=SEL_TMP1, d=SEL_IR_DN_2_0, sz=SZ_LONG, eu=EU_AND, cc=CC_LOGIC, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_andi_ea:
-    a=SEL_TMP0, b=SEL_TMP1, d=SEL_TMP0, sz=SZ_DEC, eu=EU_AND, cc=CC_LOGIC
+    a=SEL_MDR, b=SEL_TMP1, d=SEL_TMP0, sz=SZ_DEC, eu=EU_AND, cc=CC_LOGIC
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_DEC, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
@@ -713,7 +713,7 @@ u_subi_dn_32:
     au=AU_CONSUME_EXT32, a=SEL_AU_OUT, d=SEL_TMP1, eu=EU_PASS_A
     a=SEL_IR_DN_2_0, b=SEL_TMP1, d=SEL_IR_DN_2_0, sz=SZ_LONG, eu=EU_SUB, cc=CC_SUB, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_subi_ea:
-    a=SEL_TMP0, b=SEL_TMP1, d=SEL_TMP0, sz=SZ_DEC, eu=EU_SUB, cc=CC_SUB
+    a=SEL_MDR, b=SEL_TMP1, d=SEL_TMP0, sz=SZ_DEC, eu=EU_SUB, cc=CC_SUB
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_DEC, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
@@ -724,7 +724,7 @@ u_addi_dn_32:
     au=AU_CONSUME_EXT32, a=SEL_AU_OUT, d=SEL_TMP1, eu=EU_PASS_A
     a=SEL_IR_DN_2_0, b=SEL_TMP1, d=SEL_IR_DN_2_0, sz=SZ_LONG, eu=EU_ADD, cc=CC_ADD, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_addi_ea:
-    a=SEL_TMP0, b=SEL_TMP1, d=SEL_TMP0, sz=SZ_DEC, eu=EU_ADD, cc=CC_ADD
+    a=SEL_MDR, b=SEL_TMP1, d=SEL_TMP0, sz=SZ_DEC, eu=EU_ADD, cc=CC_ADD
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_DEC, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
@@ -735,7 +735,7 @@ u_eori_dn_32:
     au=AU_CONSUME_EXT32, a=SEL_AU_OUT, d=SEL_TMP1, eu=EU_PASS_A
     a=SEL_IR_DN_2_0, b=SEL_TMP1, d=SEL_IR_DN_2_0, sz=SZ_LONG, eu=EU_EOR, cc=CC_LOGIC, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_eori_ea:
-    a=SEL_TMP0, b=SEL_TMP1, d=SEL_TMP0, sz=SZ_DEC, eu=EU_EOR, cc=CC_LOGIC
+    a=SEL_MDR, b=SEL_TMP1, d=SEL_TMP0, sz=SZ_DEC, eu=EU_EOR, cc=CC_LOGIC
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_DEC, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
@@ -744,11 +744,9 @@ u_cmpi_dn_16:
     a=SEL_IR_DN_2_0, b=SEL_TMP1, sz=SZ_DEC, eu=EU_CMP, cc=CC_CMP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_cmpi_dn_32:
     au=AU_CONSUME_EXT32, a=SEL_AU_OUT, d=SEL_TMP1, eu=EU_PASS_A
-    au=AU_NOP
-    au=AU_NOP
     a=SEL_IR_DN_2_0, b=SEL_TMP1, sz=SZ_LONG, eu=EU_CMP, cc=CC_CMP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_cmpi_ea:
-    a=SEL_TMP0, b=SEL_TMP1, sz=SZ_DEC, eu=EU_CMP, cc=CC_CMP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
+    a=SEL_MDR, b=SEL_TMP1, sz=SZ_DEC, eu=EU_CMP, cc=CC_CMP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
 # ADDQ / SUBQ
 u_addq_dn:
@@ -756,7 +754,7 @@ u_addq_dn:
 u_addq_an:
     a=SEL_IR_AN_2_0, b=SEL_IR_QUICK, d=SEL_IR_AN_2_0, sz=SZ_LONG, eu=EU_ADD, cc=CC_KEEP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_addq_ea:
-    a=SEL_TMP0, b=SEL_IR_QUICK, d=SEL_TMP0, sz=SZ_DEC, eu=EU_ADD, cc=CC_ADD
+    a=SEL_MDR, b=SEL_IR_QUICK, d=SEL_TMP0, sz=SZ_DEC, eu=EU_ADD, cc=CC_ADD
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_DEC, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
@@ -765,7 +763,7 @@ u_subq_dn:
 u_subq_an:
     a=SEL_IR_AN_2_0, b=SEL_IR_QUICK, d=SEL_IR_AN_2_0, sz=SZ_LONG, eu=EU_SUB, cc=CC_KEEP, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_subq_ea:
-    a=SEL_TMP0, b=SEL_IR_QUICK, d=SEL_TMP0, sz=SZ_DEC, eu=EU_SUB, cc=CC_SUB
+    a=SEL_MDR, b=SEL_IR_QUICK, d=SEL_TMP0, sz=SZ_DEC, eu=EU_SUB, cc=CC_SUB
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_DEC, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
@@ -776,7 +774,7 @@ u_subq_ea:
 u_negx_dn:
     a=SEL_IR_DN_2_0, d=SEL_IR_DN_2_0, sz=SZ_DEC, eu=EU_NEGX, cc=CC_SUBX, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_negx_ea:
-    a=SEL_TMP0, d=SEL_TMP0, sz=SZ_DEC, eu=EU_NEGX, cc=CC_SUBX
+    a=SEL_MDR, d=SEL_TMP0, sz=SZ_DEC, eu=EU_NEGX, cc=CC_SUBX
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_DEC, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
@@ -789,14 +787,14 @@ u_clr_ea:
 u_neg_dn:
     a=SEL_IR_DN_2_0, d=SEL_IR_DN_2_0, sz=SZ_DEC, eu=EU_NEG, cc=CC_SUB, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_neg_ea:
-    a=SEL_TMP0, d=SEL_TMP0, sz=SZ_DEC, eu=EU_NEG, cc=CC_SUB
+    a=SEL_MDR, d=SEL_TMP0, sz=SZ_DEC, eu=EU_NEG, cc=CC_SUB
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_DEC, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
 u_not_dn:
     a=SEL_IR_DN_2_0, d=SEL_IR_DN_2_0, sz=SZ_DEC, eu=EU_NOT, cc=CC_LOGIC, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_not_ea:
-    a=SEL_TMP0, d=SEL_TMP0, sz=SZ_DEC, eu=EU_NOT, cc=CC_LOGIC
+    a=SEL_MDR, d=SEL_TMP0, sz=SZ_DEC, eu=EU_NOT, cc=CC_LOGIC
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_DEC, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
@@ -805,7 +803,7 @@ u_tst_dn:
 u_tst_an:
     a=SEL_IR_AN_2_0, sz=SZ_DEC, eu=EU_TST, cc=CC_LOGIC, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_tst_ea:
-    a=SEL_TMP0, sz=SZ_DEC, eu=EU_TST, cc=CC_LOGIC, au=AU_ADVANCE_IR, seq=SEQ_END_INST
+    a=SEL_MDR, sz=SZ_DEC, eu=EU_TST, cc=CC_LOGIC, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
 u_ext_w:
     a=SEL_IR_DN_2_0, d=SEL_IR_DN_2_0, sz=SZ_WORD, eu=EU_EXT_W, cc=CC_LOGIC, au=AU_ADVANCE_IR, seq=SEQ_END_INST
@@ -856,7 +854,7 @@ u_sbcd_mem:
 u_nbcd_dn:
     a=SEL_IR_DN_2_0, d=SEL_IR_DN_2_0, sz=SZ_BYTE, eu=EU_NBCD, cc=CC_BCD, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_nbcd_ea:
-    a=SEL_TMP0, d=SEL_TMP0, sz=SZ_BYTE, eu=EU_NBCD, cc=CC_BCD
+    a=SEL_MDR, d=SEL_TMP0, sz=SZ_BYTE, eu=EU_NBCD, cc=CC_BCD
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_BYTE, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
@@ -893,23 +891,23 @@ u_unpk_mem:
 u_btst_dyn_dn:
     a=SEL_IR_DN_2_0, b=SEL_IR_DN_11_9, sz=SZ_LONG, eu=EU_BTST, cc=CC_BIT, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_btst_dyn_ea:
-    a=SEL_TMP0, b=SEL_IR_DN_11_9, sz=SZ_BYTE, eu=EU_BTST, cc=CC_BIT, au=AU_ADVANCE_IR, seq=SEQ_END_INST
+    a=SEL_MDR, b=SEL_IR_DN_11_9, sz=SZ_BYTE, eu=EU_BTST, cc=CC_BIT, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_bchg_dyn_dn:
     a=SEL_IR_DN_2_0, b=SEL_IR_DN_11_9, d=SEL_IR_DN_2_0, sz=SZ_LONG, eu=EU_BCHG, cc=CC_BIT, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_bchg_dyn_ea:
-    a=SEL_TMP0, b=SEL_IR_DN_11_9, d=SEL_TMP0, sz=SZ_BYTE, eu=EU_BCHG, cc=CC_BIT
+    a=SEL_MDR, b=SEL_IR_DN_11_9, d=SEL_TMP0, sz=SZ_BYTE, eu=EU_BCHG, cc=CC_BIT
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_BYTE, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_bclr_dyn_dn:
     a=SEL_IR_DN_2_0, b=SEL_IR_DN_11_9, d=SEL_IR_DN_2_0, sz=SZ_LONG, eu=EU_BCLR, cc=CC_BIT, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_bclr_dyn_ea:
-    a=SEL_TMP0, b=SEL_IR_DN_11_9, d=SEL_TMP0, sz=SZ_BYTE, eu=EU_BCLR, cc=CC_BIT
+    a=SEL_MDR, b=SEL_IR_DN_11_9, d=SEL_TMP0, sz=SZ_BYTE, eu=EU_BCLR, cc=CC_BIT
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_BYTE, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_bset_dyn_dn:
     a=SEL_IR_DN_2_0, b=SEL_IR_DN_11_9, d=SEL_IR_DN_2_0, sz=SZ_LONG, eu=EU_BSET, cc=CC_BIT, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_bset_dyn_ea:
-    a=SEL_TMP0, b=SEL_IR_DN_11_9, d=SEL_TMP0, sz=SZ_BYTE, eu=EU_BSET, cc=CC_BIT
+    a=SEL_MDR, b=SEL_IR_DN_11_9, d=SEL_TMP0, sz=SZ_BYTE, eu=EU_BSET, cc=CC_BIT
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_BYTE, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
@@ -917,26 +915,26 @@ u_btst_imm_dn:
     a=SEL_PIPE_EXT_SX, d=SEL_TMP1, eu=EU_PASS_A, au=AU_CONSUME_EXT16
     a=SEL_IR_DN_2_0, b=SEL_TMP1, sz=SZ_LONG, eu=EU_BTST, cc=CC_BIT, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_btst_imm_ea:
-    a=SEL_TMP0, b=SEL_TMP1, sz=SZ_BYTE, eu=EU_BTST, cc=CC_BIT, au=AU_ADVANCE_IR, seq=SEQ_END_INST
+    a=SEL_MDR, b=SEL_TMP1, sz=SZ_BYTE, eu=EU_BTST, cc=CC_BIT, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_bchg_imm_dn:
     a=SEL_PIPE_EXT_SX, d=SEL_TMP1, eu=EU_PASS_A, au=AU_CONSUME_EXT16
     a=SEL_IR_DN_2_0, b=SEL_TMP1, d=SEL_IR_DN_2_0, sz=SZ_LONG, eu=EU_BCHG, cc=CC_BIT, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_bchg_imm_ea:
-    a=SEL_TMP0, b=SEL_TMP1, d=SEL_TMP0, sz=SZ_BYTE, eu=EU_BCHG, cc=CC_BIT
+    a=SEL_MDR, b=SEL_TMP1, d=SEL_TMP0, sz=SZ_BYTE, eu=EU_BCHG, cc=CC_BIT
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_BYTE, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_bclr_imm_dn:
     a=SEL_PIPE_EXT_SX, d=SEL_TMP1, eu=EU_PASS_A, au=AU_CONSUME_EXT16
     a=SEL_IR_DN_2_0, b=SEL_TMP1, d=SEL_IR_DN_2_0, sz=SZ_LONG, eu=EU_BCLR, cc=CC_BIT, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_bclr_imm_ea:
-    a=SEL_TMP0, b=SEL_TMP1, d=SEL_TMP0, sz=SZ_BYTE, eu=EU_BCLR, cc=CC_BIT
+    a=SEL_MDR, b=SEL_TMP1, d=SEL_TMP0, sz=SZ_BYTE, eu=EU_BCLR, cc=CC_BIT
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_BYTE, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_bset_imm_dn:
     a=SEL_PIPE_EXT_SX, d=SEL_TMP1, eu=EU_PASS_A, au=AU_CONSUME_EXT16
     a=SEL_IR_DN_2_0, b=SEL_TMP1, d=SEL_IR_DN_2_0, sz=SZ_LONG, eu=EU_BSET, cc=CC_BIT, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_bset_imm_ea:
-    a=SEL_TMP0, b=SEL_TMP1, d=SEL_TMP0, sz=SZ_BYTE, eu=EU_BSET, cc=CC_BIT
+    a=SEL_MDR, b=SEL_TMP1, d=SEL_TMP0, sz=SZ_BYTE, eu=EU_BSET, cc=CC_BIT
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_BYTE, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
@@ -1019,35 +1017,35 @@ u_rol_reg:
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
 u_asr_mem:
-    a=SEL_TMP0, b=SEL_UIMM16_ZX, imm=0x0001, d=SEL_TMP0, sz=SZ_WORD, eu=EU_ASR, cc=CC_SHIFT
+    a=SEL_MDR, b=SEL_UIMM16_ZX, imm=0x0001, d=SEL_TMP0, sz=SZ_WORD, eu=EU_ASR, cc=CC_SHIFT
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_WORD, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_asl_mem:
-    a=SEL_TMP0, b=SEL_UIMM16_ZX, imm=0x0001, d=SEL_TMP0, sz=SZ_WORD, eu=EU_ASL, cc=CC_SHIFT
+    a=SEL_MDR, b=SEL_UIMM16_ZX, imm=0x0001, d=SEL_TMP0, sz=SZ_WORD, eu=EU_ASL, cc=CC_SHIFT
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_WORD, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_lsr_mem:
-    a=SEL_TMP0, b=SEL_UIMM16_ZX, imm=0x0001, d=SEL_TMP0, sz=SZ_WORD, eu=EU_LSR, cc=CC_SHIFT
+    a=SEL_MDR, b=SEL_UIMM16_ZX, imm=0x0001, d=SEL_TMP0, sz=SZ_WORD, eu=EU_LSR, cc=CC_SHIFT
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_WORD, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_lsl_mem:
-    a=SEL_TMP0, b=SEL_UIMM16_ZX, imm=0x0001, d=SEL_TMP0, sz=SZ_WORD, eu=EU_LSL, cc=CC_SHIFT
+    a=SEL_MDR, b=SEL_UIMM16_ZX, imm=0x0001, d=SEL_TMP0, sz=SZ_WORD, eu=EU_LSL, cc=CC_SHIFT
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_WORD, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_roxr_mem:
-    a=SEL_TMP0, b=SEL_UIMM16_ZX, imm=0x0001, d=SEL_TMP0, sz=SZ_WORD, eu=EU_ROXR, cc=CC_SHIFT
+    a=SEL_MDR, b=SEL_UIMM16_ZX, imm=0x0001, d=SEL_TMP0, sz=SZ_WORD, eu=EU_ROXR, cc=CC_SHIFT
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_WORD, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_roxl_mem:
-    a=SEL_TMP0, b=SEL_UIMM16_ZX, imm=0x0001, d=SEL_TMP0, sz=SZ_WORD, eu=EU_ROXL, cc=CC_SHIFT
+    a=SEL_MDR, b=SEL_UIMM16_ZX, imm=0x0001, d=SEL_TMP0, sz=SZ_WORD, eu=EU_ROXL, cc=CC_SHIFT
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_WORD, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_ror_mem:
-    a=SEL_TMP0, b=SEL_UIMM16_ZX, imm=0x0001, d=SEL_TMP0, sz=SZ_WORD, eu=EU_ROR, cc=CC_SHIFT
+    a=SEL_MDR, b=SEL_UIMM16_ZX, imm=0x0001, d=SEL_TMP0, sz=SZ_WORD, eu=EU_ROR, cc=CC_SHIFT
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_WORD, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_rol_mem:
-    a=SEL_TMP0, b=SEL_UIMM16_ZX, imm=0x0001, d=SEL_TMP0, sz=SZ_WORD, eu=EU_ROL, cc=CC_SHIFT
+    a=SEL_MDR, b=SEL_UIMM16_ZX, imm=0x0001, d=SEL_TMP0, sz=SZ_WORD, eu=EU_ROL, cc=CC_SHIFT
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_WORD, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
@@ -1194,7 +1192,7 @@ u_mulu_w_dn:
     a=SEL_UIMM16_ZX, imm=0x0003, d=SEL_TMP4, eu=EU_PASS_A, seq=SEQ_CALL, cond=COND_ALWAYS, goto=u_md_pad_loop
     d=SEL_IR_DN_11_9, sz=SZ_LONG, eu=EU_MUL_DONE, cc=CC_MUL, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_mulu_w_ea:
-    a=SEL_IR_DN_11_9, b=SEL_TMP0, sz=SZ_WORD, eu=EU_MUL_START, wait=1
+    a=SEL_IR_DN_11_9, b=SEL_MDR, sz=SZ_WORD, eu=EU_MUL_START, wait=1
     a=SEL_UIMM16_ZX, imm=0x0003, d=SEL_TMP4, eu=EU_PASS_A, seq=SEQ_CALL, cond=COND_ALWAYS, goto=u_md_pad_loop
     d=SEL_IR_DN_11_9, sz=SZ_LONG, eu=EU_MUL_DONE, cc=CC_MUL, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
@@ -1203,7 +1201,7 @@ u_muls_w_dn:
     a=SEL_UIMM16_ZX, imm=0x0003, d=SEL_TMP4, eu=EU_PASS_A, seq=SEQ_CALL, cond=COND_ALWAYS, goto=u_md_pad_loop
     d=SEL_IR_DN_11_9, sz=SZ_LONG, eu=EU_MUL_DONE, cc=CC_MUL, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_muls_w_ea:
-    a=SEL_IR_DN_11_9, b=SEL_TMP0, sz=SZ_WORD, eu=EU_MUL_START, wait=1, imm=0x0800
+    a=SEL_IR_DN_11_9, b=SEL_MDR, sz=SZ_WORD, eu=EU_MUL_START, wait=1, imm=0x0800
     a=SEL_UIMM16_ZX, imm=0x0003, d=SEL_TMP4, eu=EU_PASS_A, seq=SEQ_CALL, cond=COND_ALWAYS, goto=u_md_pad_loop
     d=SEL_IR_DN_11_9, sz=SZ_LONG, eu=EU_MUL_DONE, cc=CC_MUL, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
@@ -1213,7 +1211,7 @@ u_mul_l_dn:
     cond=COND_ALWAYS, goto=u_mul_l_finish
 u_mul_l_ea:
     a=SEL_TMP1, d=SEL_TMP7, eu=EU_PASS_A
-    a=SEL_EXT_DN_14_12, b=SEL_TMP0, sz=SZ_LONG, eu=EU_MUL_START, wait=1
+    a=SEL_EXT_DN_14_12, b=SEL_MDR, sz=SZ_LONG, eu=EU_MUL_START, wait=1
 u_mul_l_finish:
     a=SEL_UIMM16_ZX, imm=0x0008, d=SEL_TMP4, eu=EU_PASS_A, seq=SEQ_CALL, cond=COND_ALWAYS, goto=u_md_pad_loop
     d=SEL_EXT_DN_14_12, sz=SZ_LONG, eu=EU_MUL_DONE, cc=CC_MUL
@@ -1229,7 +1227,7 @@ u_divu_w_dn:
     a=SEL_UIMM16_ZX, imm=0x0006, d=SEL_TMP4, eu=EU_PASS_A, seq=SEQ_CALL, cond=COND_ALWAYS, goto=u_md_pad_loop
     d=SEL_IR_DN_11_9, sz=SZ_LONG, eu=EU_DIV_DONE, cc=CC_DIV, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_divu_w_ea:
-    a=SEL_IR_DN_11_9, b=SEL_TMP0, sz=SZ_WORD, eu=EU_DIV_START, wait=1
+    a=SEL_IR_DN_11_9, b=SEL_MDR, sz=SZ_WORD, eu=EU_DIV_START, wait=1
     cond=COND_DIV_ZERO, goto=u_div_zero_trap
     a=SEL_UIMM16_ZX, imm=0x0006, d=SEL_TMP4, eu=EU_PASS_A, seq=SEQ_CALL, cond=COND_ALWAYS, goto=u_md_pad_loop
     d=SEL_IR_DN_11_9, sz=SZ_LONG, eu=EU_DIV_DONE, cc=CC_DIV, au=AU_ADVANCE_IR, seq=SEQ_END_INST
@@ -1240,7 +1238,7 @@ u_divs_w_dn:
     a=SEL_UIMM16_ZX, imm=0x0006, d=SEL_TMP4, eu=EU_PASS_A, seq=SEQ_CALL, cond=COND_ALWAYS, goto=u_md_pad_loop
     d=SEL_IR_DN_11_9, sz=SZ_LONG, eu=EU_DIV_DONE, cc=CC_DIV, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_divs_w_ea:
-    a=SEL_IR_DN_11_9, b=SEL_TMP0, sz=SZ_WORD, eu=EU_DIV_START, wait=1, imm=0x0800
+    a=SEL_IR_DN_11_9, b=SEL_MDR, sz=SZ_WORD, eu=EU_DIV_START, wait=1, imm=0x0800
     cond=COND_DIV_ZERO, goto=u_div_zero_trap
     a=SEL_UIMM16_ZX, imm=0x0006, d=SEL_TMP4, eu=EU_PASS_A, seq=SEQ_CALL, cond=COND_ALWAYS, goto=u_md_pad_loop
     d=SEL_IR_DN_11_9, sz=SZ_LONG, eu=EU_DIV_DONE, cc=CC_DIV, au=AU_ADVANCE_IR, seq=SEQ_END_INST
@@ -1253,7 +1251,7 @@ u_div_l_dn:
 u_div_l_ea:
     a=SEL_TMP1, d=SEL_TMP7, eu=EU_PASS_A
     a=SEL_EXT_DN_2_0, d=SEL_MDR_HI, eu=EU_PASS_A
-    a=SEL_EXT_DN_14_12, b=SEL_TMP0, sz=SZ_LONG, eu=EU_DIV_START, wait=1
+    a=SEL_EXT_DN_14_12, b=SEL_MDR, sz=SZ_LONG, eu=EU_DIV_START, wait=1
 u_div_l_finish:
     cond=COND_DIV_ZERO, goto=u_div_zero_trap
     d=SEL_EXT_DN_2_0, sz=SZ_LONG, eu=EU_RES_HI
@@ -1310,7 +1308,7 @@ u_chk_dn:
     cond=COND_CHK_TRAP, goto=u_chk_trap
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_chk_ea:
-    a=SEL_IR_DN_11_9, b=SEL_TMP0, sz=SZ_DEC, eu=EU_CHK, cc=CC_CHK
+    a=SEL_IR_DN_11_9, b=SEL_MDR, sz=SZ_DEC, eu=EU_CHK, cc=CC_CHK
     cond=COND_CHK_TRAP, goto=u_chk_trap
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_chk_trap:
@@ -1441,16 +1439,14 @@ u_lea:
 
 u_pea:
     a=SEL_A7_ACT, sz=SZ_LONG, au=AU_PREDEC
-    a=SEL_AU_OUT, d=SEL_A7_ACT, eu=EU_PASS_A
-    a=SEL_TMP2, b=SEL_TMP2, sz=SZ_LONG, mem=MEM_WR_DATA, wait=1
+    a=SEL_AU_OUT, b=SEL_TMP2, d=SEL_A7_ACT, eu=EU_PASS_A, sz=SZ_LONG, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
 u_link_w:
     a=SEL_IR_AN_2_0, d=SEL_TMP0, eu=EU_PASS_A
     a=SEL_PIPE_EXT_SX, d=SEL_TMP1, eu=EU_PASS_A, au=AU_CONSUME_EXT16
     a=SEL_A7_ACT, sz=SZ_LONG, au=AU_PREDEC
-    a=SEL_AU_OUT, d=SEL_A7_ACT, eu=EU_PASS_A
-    a=SEL_TMP0, b=SEL_TMP0, sz=SZ_LONG, mem=MEM_WR_DATA, wait=1
+    a=SEL_AU_OUT, b=SEL_TMP0, d=SEL_A7_ACT, eu=EU_PASS_A, sz=SZ_LONG, mem=MEM_WR_DATA, wait=1
     a=SEL_A7_ACT, d=SEL_IR_AN_2_0, eu=EU_PASS_A
     a=SEL_A7_ACT, b=SEL_TMP1, d=SEL_A7_ACT, sz=SZ_LONG, eu=EU_ADD, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
@@ -1458,8 +1454,7 @@ u_link_l:
     a=SEL_IR_AN_2_0, d=SEL_TMP0, eu=EU_PASS_A
     au=AU_CONSUME_EXT32, a=SEL_AU_OUT, d=SEL_TMP1, eu=EU_PASS_A
     a=SEL_A7_ACT, sz=SZ_LONG, au=AU_PREDEC
-    a=SEL_AU_OUT, d=SEL_A7_ACT, eu=EU_PASS_A
-    a=SEL_TMP0, b=SEL_TMP0, sz=SZ_LONG, mem=MEM_WR_DATA, wait=1
+    a=SEL_AU_OUT, b=SEL_TMP0, d=SEL_A7_ACT, eu=EU_PASS_A, sz=SZ_LONG, mem=MEM_WR_DATA, wait=1
     a=SEL_A7_ACT, d=SEL_IR_AN_2_0, eu=EU_PASS_A
     a=SEL_A7_ACT, b=SEL_TMP1, d=SEL_A7_ACT, sz=SZ_LONG, eu=EU_ADD, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
@@ -1471,60 +1466,45 @@ u_unlk:
 # BRA / BSR / Bcc (.B, .W, .L)
 u_bra_b:
     a=SEL_EA_PC, b=SEL_IR_QUICK, d=SEL_TMP2, eu=EU_ADD, cc=CC_KEEP
-    a=SEL_TMP2, eu=EU_PASS_A, au=AU_LOAD_PC_A
-    seq=SEQ_END_INST
+    a=SEL_TMP2, eu=EU_PASS_A, au=AU_LOAD_PC_A, seq=SEQ_END_INST
 u_bra_w:
     au=AU_PC_DISP16
-    a=SEL_MAR, eu=EU_PASS_A, au=AU_LOAD_PC_A
-    seq=SEQ_END_INST
+    a=SEL_MAR, eu=EU_PASS_A, au=AU_LOAD_PC_A, seq=SEQ_END_INST
 u_bra_l:
     a=SEL_EA_PC, d=SEL_TMP2, eu=EU_PASS_A
     au=AU_CONSUME_EXT32, a=SEL_AU_OUT, b=SEL_TMP2, d=SEL_TMP2, eu=EU_ADD
-    a=SEL_TMP2, eu=EU_PASS_A, au=AU_LOAD_PC_A
-    seq=SEQ_END_INST
+    a=SEL_TMP2, eu=EU_PASS_A, au=AU_LOAD_PC_A, seq=SEQ_END_INST
 
 u_bsr_b:
     a=SEL_EA_PC, d=SEL_TMP3, eu=EU_PASS_A
     a=SEL_A7_ACT, sz=SZ_LONG, au=AU_PREDEC
-    a=SEL_AU_OUT, d=SEL_A7_ACT, eu=EU_PASS_A
-    a=SEL_TMP3, b=SEL_TMP3, sz=SZ_LONG, mem=MEM_WR_DATA, wait=1
+    a=SEL_AU_OUT, b=SEL_TMP3, d=SEL_A7_ACT, eu=EU_PASS_A, sz=SZ_LONG, mem=MEM_WR_DATA, wait=1
     a=SEL_TMP3, b=SEL_IR_QUICK, d=SEL_TMP2, eu=EU_ADD, cc=CC_KEEP
-    a=SEL_TMP2, eu=EU_PASS_A, au=AU_LOAD_PC_A
-    seq=SEQ_END_INST
+    a=SEL_TMP2, eu=EU_PASS_A, au=AU_LOAD_PC_A, seq=SEQ_END_INST
 
 u_bsr_w:
     au=AU_PC_DISP16
     a=SEL_MAR, d=SEL_TMP2, eu=EU_PASS_A
     a=SEL_EA_PC, d=SEL_TMP3, eu=EU_PASS_A
     a=SEL_A7_ACT, sz=SZ_LONG, au=AU_PREDEC
-    a=SEL_AU_OUT, d=SEL_A7_ACT, eu=EU_PASS_A
-    a=SEL_TMP3, b=SEL_TMP3, sz=SZ_LONG, mem=MEM_WR_DATA, wait=1
-    a=SEL_TMP2, eu=EU_PASS_A, au=AU_LOAD_PC_A
-    seq=SEQ_END_INST
+    a=SEL_AU_OUT, b=SEL_TMP3, d=SEL_A7_ACT, eu=EU_PASS_A, sz=SZ_LONG, mem=MEM_WR_DATA, wait=1
+    a=SEL_TMP2, eu=EU_PASS_A, au=AU_LOAD_PC_A, seq=SEQ_END_INST
 
 u_bsr_l:
     a=SEL_EA_PC, d=SEL_TMP2, eu=EU_PASS_A
     au=AU_CONSUME_EXT32, a=SEL_AU_OUT, b=SEL_TMP2, d=SEL_TMP2, eu=EU_ADD
     a=SEL_EA_PC, d=SEL_TMP3, eu=EU_PASS_A
     a=SEL_A7_ACT, sz=SZ_LONG, au=AU_PREDEC
-    a=SEL_AU_OUT, d=SEL_A7_ACT, eu=EU_PASS_A
-    a=SEL_TMP3, b=SEL_TMP3, sz=SZ_LONG, mem=MEM_WR_DATA, wait=1
-    a=SEL_TMP2, eu=EU_PASS_A, au=AU_LOAD_PC_A
-    seq=SEQ_END_INST
+    a=SEL_AU_OUT, b=SEL_TMP3, d=SEL_A7_ACT, eu=EU_PASS_A, sz=SZ_LONG, mem=MEM_WR_DATA, wait=1
+    a=SEL_TMP2, eu=EU_PASS_A, au=AU_LOAD_PC_A, seq=SEQ_END_INST
 
 u_bcc_b:
     cond=COND_IR_CC, goto=u_bra_b
-    au=AU_NOP
-    au=AU_NOP
-    au=AU_NOP
-    au=AU_NOP
     au=AU_NOP
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_bcc_w:
     cond=COND_IR_CC, goto=u_bra_w
     au=AU_CONSUME_EXT16
-    au=AU_NOP
-    au=AU_NOP
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_bcc_l:
     cond=COND_IR_CC, goto=u_bra_l
@@ -1562,22 +1542,18 @@ u_scc_ea_set:
 
 # JMP / JSR / RTS / RTR / RTD / CALLM / RTM
 u_jmp:
-    a=SEL_TMP2, eu=EU_PASS_A, au=AU_LOAD_PC_A
-    seq=SEQ_END_INST
+    a=SEL_TMP2, eu=EU_PASS_A, au=AU_LOAD_PC_A, seq=SEQ_END_INST
 
 u_jsr:
     a=SEL_EA_PC, d=SEL_TMP3, eu=EU_PASS_A
     a=SEL_A7_ACT, sz=SZ_LONG, au=AU_PREDEC
-    a=SEL_AU_OUT, d=SEL_A7_ACT, eu=EU_PASS_A
-    a=SEL_TMP3, b=SEL_TMP3, sz=SZ_LONG, mem=MEM_WR_DATA, wait=1
-    a=SEL_TMP2, eu=EU_PASS_A, au=AU_LOAD_PC_A
-    seq=SEQ_END_INST
+    a=SEL_AU_OUT, b=SEL_TMP3, d=SEL_A7_ACT, eu=EU_PASS_A, sz=SZ_LONG, mem=MEM_WR_DATA, wait=1
+    a=SEL_TMP2, eu=EU_PASS_A, au=AU_LOAD_PC_A, seq=SEQ_END_INST
 
 u_rts:
     a=SEL_A7_ACT, sz=SZ_LONG, au=AU_POSTINC
     a=SEL_AU_OUT, d=SEL_A7_ACT, eu=EU_PASS_A, mem=MEM_RD_DATA, sz=SZ_LONG, wait=1, mdr=1
-    a=SEL_MDR, eu=EU_PASS_A, au=AU_LOAD_PC_A
-    seq=SEQ_END_INST
+    a=SEL_MDR, eu=EU_PASS_A, au=AU_LOAD_PC_A, seq=SEQ_END_INST
 
 u_rtr:
     a=SEL_A7_ACT, sz=SZ_WORD, au=AU_POSTINC
@@ -1588,21 +1564,18 @@ u_rtd:
     a=SEL_PIPE_EXT_SX, d=SEL_TMP1, eu=EU_PASS_A, au=AU_CONSUME_EXT16
     a=SEL_A7_ACT, sz=SZ_LONG, au=AU_POSTINC
     a=SEL_AU_OUT, b=SEL_TMP1, d=SEL_A7_ACT, eu=EU_ADD, mem=MEM_RD_DATA, sz=SZ_LONG, wait=1, mdr=1
-    a=SEL_MDR, eu=EU_PASS_A, au=AU_LOAD_PC_A
-    seq=SEQ_END_INST
+    a=SEL_MDR, eu=EU_PASS_A, au=AU_LOAD_PC_A, seq=SEQ_END_INST
 
 u_callm:
     a=SEL_PIPE_EXT_SX, d=SEL_TMP1, eu=EU_PASS_A, au=AU_CONSUME_EXT16
     a=SEL_TMP2, au=AU_LOAD_MAR_A
     mem=MEM_RD_DATA, sz=SZ_LONG, wait=1, mdr=1
-    a=SEL_MDR, eu=EU_PASS_A, au=AU_LOAD_PC_A
-    seq=SEQ_END_INST
+    a=SEL_MDR, eu=EU_PASS_A, au=AU_LOAD_PC_A, seq=SEQ_END_INST
 
 u_rtm:
     a=SEL_A7_ACT, sz=SZ_LONG, au=AU_POSTINC
     a=SEL_AU_OUT, d=SEL_A7_ACT, eu=EU_PASS_A, mem=MEM_RD_DATA, sz=SZ_LONG, wait=1, mdr=1
-    a=SEL_MDR, eu=EU_PASS_A, au=AU_LOAD_PC_A
-    seq=SEQ_END_INST
+    a=SEL_MDR, eu=EU_PASS_A, au=AU_LOAD_PC_A, seq=SEQ_END_INST
 
 # ---------------------------------------------------------------------------
 # Traps, Status Register, USP, STOP, RESET, NOP, RTE
@@ -1638,7 +1611,7 @@ u_bkpt:
 u_move_to_ccr_dn:
     a=SEL_IR_DN_2_0, d=SEL_CCR, eu=EU_PASS_A, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 u_move_to_ccr_ea:
-    a=SEL_TMP0, d=SEL_CCR, eu=EU_PASS_A, au=AU_ADVANCE_IR, seq=SEQ_END_INST
+    a=SEL_MDR, d=SEL_CCR, eu=EU_PASS_A, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
 u_move_from_ccr_dn:
     a=SEL_CCR, d=SEL_IR_DN_2_0, sz=SZ_WORD, eu=EU_PASS_A, au=AU_ADVANCE_IR, seq=SEQ_END_INST
@@ -1651,7 +1624,7 @@ u_move_to_sr_dn:
     a=SEL_EA_PC, eu=EU_PASS_A, au=AU_LOAD_PC_A, priv=1
     seq=SEQ_END_INST
 u_move_to_sr_ea:
-    priv=1, a=SEL_TMP0, d=SEL_SR, eu=EU_PASS_A
+    priv=1, a=SEL_MDR, d=SEL_SR, eu=EU_PASS_A
     a=SEL_EA_PC, eu=EU_PASS_A, au=AU_LOAD_PC_A, priv=1
     seq=SEQ_END_INST
 
@@ -1798,160 +1771,116 @@ u_rte_fmt_a_loop:
 # CPU Space FC=7, A[19:16]=4'h2, A[15:13]=IR[11:9]
 # ---------------------------------------------------------------------------
 
+u_cpgen_badea:
 u_cpgen:
     a=SEL_PIPE_EXT_SX, d=SEL_TMP7, eu=EU_PASS_A, au=AU_CONSUME_EXT16
     a=SEL_UIMM16_ZX, imm=0x000A, au=AU_LOAD_MAR_A
     a=SEL_TMP7, b=SEL_TMP7, sz=SZ_WORD, mem=MEM_CIR_WR, wait=1, seq=SEQ_FAULT_FRAME, imm=0xC000
 u_cp_poll:
     a=SEL_NONE, au=AU_LOAD_MAR_A
+u_cp_poll_rd:
     mem=MEM_CIR_RD, sz=SZ_WORD, wait=1, mdr=1, seq=SEQ_FAULT_FRAME, imm=0xC000
-    a=SEL_MDR, d=SEL_TMP5, eu=EU_PASS_A
-    a=SEL_TMP5, b=SEL_UIMM16_ZX, imm=0x4000, eu=EU_AND, cc=CC_KEEP
-    cond=COND_EU_Z, goto=u_cp_decode
-    a=SEL_UIMM16_ZX, imm=0x0018, au=AU_LOAD_MAR_A
-    a=SEL_PC, b=SEL_PC, sz=SZ_LONG, mem=MEM_CIR_WR, wait=1, seq=SEQ_FAULT_FRAME, imm=0xC001
-u_cp_decode:
-    cond=COND_CIR_BUSY, goto=u_cp_poll
-    cond=COND_CIR_EXC, goto=u_cp_exc
-    a=SEL_TMP5, b=SEL_UIMM16_ZX, imm=0x1E00, d=SEL_TMP0, eu=EU_AND, cc=CC_KEEP
-    a=SEL_TMP0, b=SEL_UIMM16_ZX, imm=0x0800, eu=EU_CMP, cc=CC_KEEP
-    cond=COND_EU_Z, goto=u_cp_done
-    a=SEL_TMP5, b=SEL_UIMM16_ZX, imm=0x1F00, d=SEL_TMP0, eu=EU_AND, cc=CC_KEEP
-    a=SEL_TMP0, b=SEL_UIMM16_ZX, imm=0x0C00, eu=EU_CMP, cc=CC_KEEP
-    cond=COND_EU_Z, goto=u_cp_xfer_cpu_reg
-    a=SEL_TMP0, b=SEL_UIMM16_ZX, imm=0x0100, eu=EU_CMP, cc=CC_KEEP
-    cond=COND_EU_Z, goto=u_cp_xfer_mult
-    a=SEL_TMP5, b=SEL_UIMM16_ZX, imm=0x1800, d=SEL_TMP0, eu=EU_AND, cc=CC_KEEP
-    a=SEL_TMP0, b=SEL_UIMM16_ZX, imm=0x1000, eu=EU_CMP, cc=CC_KEEP
-    cond=COND_EU_Z, goto=u_cp_xfer_ea
-    cond=COND_ALWAYS, goto=u_linef_trap
+u_cp_disp:
+    a=SEL_MDR, d=SEL_TMP5, eu=EU_PASS_A, seq=SEQ_FAULT_FRAME, imm=0xC800, cond=COND_ALWAYS, goto=u_cp_disp_tbl
 
-u_cp_xfer_cpu_reg:
-    a=SEL_UIMM16_ZX, imm=0x0010, au=AU_LOAD_MAR_A
-    a=SEL_EXT_RN_15_12, b=SEL_EXT_RN_15_12, sz=SZ_LONG, mem=MEM_CIR_WR, wait=1, seq=SEQ_FAULT_FRAME, imm=0xC003
-    cond=COND_ALWAYS, goto=u_cp_after_service
-
-u_cp_xfer_mult:
-    a=SEL_UIMM16_ZX, imm=0x0014, au=AU_LOAD_MAR_A
-    mem=MEM_CIR_RD, sz=SZ_WORD, wait=1, mdr=1
-    seq=SEQ_FAULT_FRAME, imm=0xC002
-    cond=COND_ALWAYS, goto=u_cp_eval_mem_ea
-
-u_cp_xfer_ea:
-    seq=SEQ_FAULT_FRAME, imm=0xC002
-    cond=COND_EA_IS_REG, goto=u_cp_xfer_ea_reg
-    a=SEL_IR_QUICK, b=SEL_UIMM16_ZX, imm=0x003F, d=SEL_TMP0, eu=EU_AND, cc=CC_KEEP
-    a=SEL_TMP0, b=SEL_UIMM16_ZX, imm=0x003C, eu=EU_CMP, cc=CC_KEEP
-    cond=COND_EU_Z, goto=u_cp_xfer_ea_imm
-    cond=COND_ALWAYS, goto=u_cp_eval_mem_ea
-
-u_cp_xfer_ea_reg:
-    a=SEL_TMP5, b=SEL_UIMM16_ZX, imm=0x2000, eu=EU_AND, cc=CC_KEEP
-    cond=COND_EU_NZ, goto=u_cp_xfer_ea_reg_out
-    a=SEL_UIMM16_ZX, imm=0x0010, au=AU_LOAD_MAR_A
-    a=SEL_IR_RN_3_0, b=SEL_IR_RN_3_0, sz=SZ_DEC, mem=MEM_CIR_WR, wait=1, seq=SEQ_FAULT_FRAME, imm=0xC004
-    cond=COND_ALWAYS, goto=u_cp_after_service
-u_cp_xfer_ea_reg_out:
-    a=SEL_UIMM16_ZX, imm=0x0010, au=AU_LOAD_MAR_A
-    mem=MEM_CIR_RD, sz=SZ_DEC, wait=1, mdr=1, seq=SEQ_FAULT_FRAME, imm=0xC004
-    a=SEL_MDR, d=SEL_IR_RN_3_0, sz=SZ_DEC, eu=EU_PASS_A, seq=SEQ_FAULT_FRAME, imm=0xC004
-    cond=COND_ALWAYS, goto=u_cp_after_service
-
-u_cp_xfer_ea_imm:
-    a=SEL_FAULT_INFO, b=SEL_UIMM16_ZX, imm=0x0000, eu=EU_CMP, cc=CC_KEEP
-    cond=COND_EU_Z, goto=u_cp_after_service
-    a=SEL_FAULT_INFO, b=SEL_UIMM16_ZX, imm=0x0004, eu=EU_CMP, cc=CC_KEEP
-    cond=COND_EU_NC, goto=u_cp_xfer_imm_32
-    a=SEL_PIPE_EXT_SX, d=SEL_TMP0, eu=EU_PASS_A, au=AU_CONSUME_EXT16
-    a=SEL_UIMM16_ZX, imm=0x0010, au=AU_LOAD_MAR_A
-    a=SEL_TMP0, b=SEL_TMP0, sz=SZ_DEC, mem=MEM_CIR_WR, wait=1, seq=SEQ_FAULT_FRAME, imm=0xC005
-    cond=COND_ALWAYS, goto=u_cp_after_service
-u_cp_xfer_imm_32:
-    au=AU_CONSUME_EXT32, a=SEL_AU_OUT, d=SEL_TMP0, eu=EU_PASS_A
-    a=SEL_UIMM16_ZX, imm=0x0010, au=AU_LOAD_MAR_A
-    a=SEL_TMP0, b=SEL_TMP0, sz=SZ_LONG, mem=MEM_CIR_WR, wait=1, seq=SEQ_FAULT_FRAME, imm=0xC005
-    cond=COND_ALWAYS, goto=u_cp_xfer_ea_imm
-
-u_cp_eval_mem_ea:
-    a=SEL_IR_QUICK, b=SEL_UIMM16_ZX, imm=0x0038, d=SEL_TMP0, eu=EU_AND, cc=CC_KEEP
-    a=SEL_TMP0, b=SEL_UIMM16_ZX, imm=0x0010, eu=EU_CMP, cc=CC_KEEP
-    cond=COND_EU_Z, goto=u_cp_ea_ind
-    a=SEL_TMP0, b=SEL_UIMM16_ZX, imm=0x0018, eu=EU_CMP, cc=CC_KEEP
-    cond=COND_EU_Z, goto=u_cp_ea_pi
-    a=SEL_TMP0, b=SEL_UIMM16_ZX, imm=0x0020, eu=EU_CMP, cc=CC_KEEP
-    cond=COND_EU_Z, goto=u_cp_ea_pd
-    a=SEL_TMP0, b=SEL_UIMM16_ZX, imm=0x0028, eu=EU_CMP, cc=CC_KEEP
-    cond=COND_EU_Z, goto=u_cp_ea_d16
-    a=SEL_TMP0, b=SEL_UIMM16_ZX, imm=0x0030, eu=EU_CMP, cc=CC_KEEP
-    cond=COND_EU_Z, goto=u_cp_ea_idx
-    a=SEL_IR_QUICK, b=SEL_UIMM16_ZX, imm=0x0007, d=SEL_TMP0, eu=EU_AND, cc=CC_KEEP
-    a=SEL_TMP0, b=SEL_UIMM16_ZX, imm=0x0000, eu=EU_CMP, cc=CC_KEEP
-    cond=COND_EU_Z, goto=u_cp_ea_absw
-    a=SEL_TMP0, b=SEL_UIMM16_ZX, imm=0x0001, eu=EU_CMP, cc=CC_KEEP
-    cond=COND_EU_Z, goto=u_cp_ea_absl
-    a=SEL_TMP0, b=SEL_UIMM16_ZX, imm=0x0002, eu=EU_CMP, cc=CC_KEEP
-    cond=COND_EU_Z, goto=u_cp_ea_pcd16
-    cond=COND_ALWAYS, goto=u_cp_ea_pcidx
-
-u_cp_ea_ind:
-    a=SEL_IR_AN_2_0, d=SEL_TMP2, eu=EU_PASS_A, cond=COND_ALWAYS, goto=u_cp_mem_loop
-u_cp_ea_pi:
-    a=SEL_IR_AN_2_0, d=SEL_TMP2, eu=EU_PASS_A
-    a=SEL_IR_AN_2_0, b=SEL_FAULT_INFO, d=SEL_IR_AN_2_0, eu=EU_ADD, seq=SEQ_FAULT_FRAME, imm=0xC006, cond=COND_ALWAYS, goto=u_cp_mem_loop
-u_cp_ea_pd:
-    a=SEL_IR_AN_2_0, d=SEL_TMP3, eu=EU_PASS_A
-    a=SEL_TMP3, b=SEL_FAULT_INFO, d=SEL_IR_AN_2_0, eu=EU_SUB, seq=SEQ_FAULT_FRAME, imm=0xC006
-    a=SEL_TMP3, b=SEL_FAULT_INFO, d=SEL_TMP2, eu=EU_SUB, seq=SEQ_FAULT_FRAME, imm=0xC007, cond=COND_ALWAYS, goto=u_cp_mem_loop
-u_cp_ea_d16:
-    a=SEL_IR_AN_2_0, au=AU_DISP16
-    a=SEL_MAR, d=SEL_TMP2, eu=EU_PASS_A, cond=COND_ALWAYS, goto=u_cp_mem_loop
-u_cp_ea_idx:
-    cond=COND_EXT_FULL, goto=u_cp_ea_idx_full
-    a=SEL_IR_AN_2_0, b=SEL_EXT_RN_15_12, au=AU_BRIEF_IDX
-    a=SEL_MAR, d=SEL_TMP2, eu=EU_PASS_A, cond=COND_ALWAYS, goto=u_cp_mem_loop
-u_cp_ea_idx_full:
-    a=SEL_IR_AN_2_0, d=SEL_TMP2, eu=EU_PASS_A, seq=SEQ_CALL, cond=COND_ALWAYS, goto=u_ea_full_sub
-    cond=COND_ALWAYS, goto=u_cp_mem_loop
-u_cp_ea_absw:
-    a=SEL_PIPE_EXT_SX, d=SEL_TMP2, eu=EU_PASS_A, au=AU_CONSUME_EXT16, cond=COND_ALWAYS, goto=u_cp_mem_loop
-u_cp_ea_absl:
-    au=AU_CONSUME_EXT32, a=SEL_AU_OUT, d=SEL_TMP2, eu=EU_PASS_A, cond=COND_ALWAYS, goto=u_cp_mem_loop
-u_cp_ea_pcd16:
-    au=AU_PC_DISP16
-    a=SEL_MAR, d=SEL_TMP2, eu=EU_PASS_A, cond=COND_ALWAYS, goto=u_cp_mem_loop
-u_cp_ea_pcidx:
-    cond=COND_EXT_FULL, goto=u_cp_ea_pcidx_full
-    a=SEL_EA_PC, b=SEL_EXT_RN_15_12, au=AU_BRIEF_IDX
-    a=SEL_MAR, d=SEL_TMP2, eu=EU_PASS_A, cond=COND_ALWAYS, goto=u_cp_mem_loop
-u_cp_ea_pcidx_full:
-    a=SEL_EA_PC, d=SEL_TMP2, eu=EU_PASS_A, seq=SEQ_CALL, cond=COND_ALWAYS, goto=u_ea_full_sub
-
-u_cp_mem_loop:
-    a=SEL_FAULT_INFO, b=SEL_UIMM16_ZX, imm=0x0000, eu=EU_CMP, cc=CC_KEEP
-    cond=COND_EU_Z, goto=u_cp_after_service
-    a=SEL_TMP5, b=SEL_UIMM16_ZX, imm=0x2000, eu=EU_AND, cc=CC_KEEP
-    cond=COND_EU_NZ, goto=u_cp_mem_wr_step
-    a=SEL_TMP2, au=AU_LOAD_MAR_A
-    mem=MEM_RD_DATA, sz=SZ_DEC, wait=1, mdr=1, seq=SEQ_FAULT_FRAME, imm=0xC004
-    a=SEL_UIMM16_ZX, imm=0x0010, au=AU_LOAD_MAR_A
-    a=SEL_MDR, b=SEL_MDR, sz=SZ_DEC, mem=MEM_CIR_WR, wait=1, seq=SEQ_FAULT_FRAME, imm=0xC004
-    a=SEL_TMP2, b=SEL_FAULT_INFO, d=SEL_TMP2, eu=EU_ADD, seq=SEQ_FAULT_FRAME, imm=0xC008, cond=COND_ALWAYS, goto=u_cp_mem_loop
-u_cp_mem_wr_step:
-    a=SEL_UIMM16_ZX, imm=0x0010, au=AU_LOAD_MAR_A
-    mem=MEM_CIR_RD, sz=SZ_DEC, wait=1, mdr=1, seq=SEQ_FAULT_FRAME, imm=0xC004
-    a=SEL_TMP2, au=AU_LOAD_MAR_A
-    a=SEL_MDR, b=SEL_MDR, sz=SZ_DEC, mem=MEM_WR_DATA, wait=1, seq=SEQ_FAULT_FRAME, imm=0xC004
-    a=SEL_TMP2, b=SEL_FAULT_INFO, d=SEL_TMP2, eu=EU_ADD, seq=SEQ_FAULT_FRAME, imm=0xC008, cond=COND_ALWAYS, goto=u_cp_mem_loop
-
-u_cp_after_service:
-    a=SEL_TMP5, b=SEL_UIMM16_ZX, imm=0x8000, eu=EU_AND, cc=CC_KEEP
-    cond=COND_EU_NZ, goto=u_cp_poll
-    cond=COND_CIR_BUSY, goto=u_cp_poll
+# 8-entry hardware CIR response dispatch table (0xC800, indexed by cir_disp_idx[2:0])
+u_cp_disp_tbl:
+    a=SEL_UIMM16_ZX, imm=0x0018, au=AU_LOAD_MAR_A, cond=COND_ALWAYS, goto=u_cp_wr_pc
+    a=SEL_NONE, au=AU_LOAD_MAR_A, cond=COND_ALWAYS, goto=u_cp_poll_rd
+    a=SEL_UIMM16_ZX, imm=0x0002, au=AU_LOAD_MAR_A, cond=COND_ALWAYS, goto=u_cp_exc_body
 u_cp_done:
+    au=AU_ADVANCE_IR, seq=SEQ_END_INST
+    a=SEL_UIMM16_ZX, imm=0x0010, au=AU_LOAD_MAR_A, cond=COND_ALWAYS, goto=u_cp_xfer_cpu_reg_wr
+    a=SEL_UIMM16_ZX, imm=0x0014, au=AU_LOAD_MAR_A, cond=COND_ALWAYS, goto=u_cp_xfer_mult_rd
+u_cp_disp_ea:
+    seq=SEQ_FAULT_FRAME, imm=0xC802, cond=COND_ALWAYS, goto=u_cp_ea_tbl
+    a=SEL_UIMM16_ZX, imm=0x0002, au=AU_LOAD_MAR_A, cond=COND_ALWAYS, goto=u_cp_abort_linef_body
+
+u_cp_wr_pc:
+    a=SEL_PC, b=SEL_PC, sz=SZ_LONG, mem=MEM_CIR_WR, wait=1, seq=SEQ_FAULT_FRAME, imm=0xC001, cond=COND_ALWAYS, goto=u_cp_disp
+
+u_cp_xfer_cpu_reg_wr:
+    a=SEL_EXT_RN_15_12, b=SEL_EXT_RN_15_12, sz=SZ_LONG, mem=MEM_CIR_WR, wait=1, seq=SEQ_FAULT_FRAME, imm=0xC003, cond=COND_CIR_AGAIN, goto=u_cp_poll
+    au=AU_ADVANCE_IR, seq=SEQ_END_INST
+
+u_cp_xfer_mult_rd:
+    mem=MEM_CIR_RD, sz=SZ_WORD, wait=1, mdr=1, cond=COND_ALWAYS, goto=u_cp_disp_ea
+
+# 12-entry hardware <ea> dispatch table (0xC802, indexed by cp_ea_disp_idx[3:0])
+u_cp_ea_tbl:
+    a=SEL_UIMM16_ZX, imm=0x0010, au=AU_LOAD_MAR_A, cond=COND_ALWAYS, goto=u_cp_ea_reg_in
+    a=SEL_UIMM16_ZX, imm=0x0010, au=AU_LOAD_MAR_A, cond=COND_ALWAYS, goto=u_cp_ea_reg_out
+    a=SEL_IR_AN_2_0, d=SEL_TMP2, eu=EU_PASS_A, cond=COND_ALWAYS, goto=u_cp_mem_entry
+    a=SEL_IR_AN_2_0, d=SEL_TMP2, eu=EU_PASS_A, cond=COND_ALWAYS, goto=u_cp_ea_pi_upd
+    a=SEL_IR_AN_2_0, d=SEL_TMP3, eu=EU_PASS_A, cond=COND_ALWAYS, goto=u_cp_ea_pd_upd
+    a=SEL_IR_AN_2_0, au=AU_DISP16, cond=COND_ALWAYS, goto=u_cp_ea_mar_to_tmp2
+    a=SEL_IR_AN_2_0, d=SEL_TMP2, eu=EU_PASS_A, cond=COND_ALWAYS, goto=u_cp_ea_idx_common
+    a=SEL_PIPE_EXT_SX, d=SEL_TMP2, eu=EU_PASS_A, au=AU_CONSUME_EXT16, cond=COND_ALWAYS, goto=u_cp_mem_entry
+    au=AU_CONSUME_EXT32, a=SEL_AU_OUT, d=SEL_TMP2, eu=EU_PASS_A, cond=COND_ALWAYS, goto=u_cp_mem_entry
+    au=AU_PC_DISP16, cond=COND_ALWAYS, goto=u_cp_ea_mar_to_tmp2
+    a=SEL_EA_PC, d=SEL_TMP2, eu=EU_PASS_A, cond=COND_ALWAYS, goto=u_cp_ea_idx_common
+    a=SEL_UIMM16_ZX, imm=0x0010, au=AU_LOAD_MAR_A
+    imm=0x0004, cond=COND_CP_MORE, goto=u_cp_imm_32_loop
+    cond=COND_CP_MORE, goto=u_cp_imm_16
+    cond=COND_CIR_AGAIN, goto=u_cp_poll
+    au=AU_ADVANCE_IR, seq=SEQ_END_INST
+
+u_cp_ea_reg_in:
+    a=SEL_IR_RN_3_0, b=SEL_IR_RN_3_0, sz=SZ_DEC, mem=MEM_CIR_WR, wait=1, seq=SEQ_FAULT_FRAME, imm=0xC004, cond=COND_CIR_AGAIN, goto=u_cp_poll
+    au=AU_ADVANCE_IR, seq=SEQ_END_INST
+u_cp_ea_reg_out:
+    mem=MEM_CIR_RD, sz=SZ_DEC, wait=1, mdr=1, seq=SEQ_FAULT_FRAME, imm=0xC004
+    a=SEL_MDR, d=SEL_IR_RN_3_0, sz=SZ_DEC, eu=EU_PASS_A, seq=SEQ_FAULT_FRAME, imm=0xC004, cond=COND_CIR_AGAIN, goto=u_cp_poll
+    au=AU_ADVANCE_IR, seq=SEQ_END_INST
+
+u_cp_imm_16:
+    a=SEL_PIPE_EXT_SX, d=SEL_TMP0, eu=EU_PASS_A, au=AU_CONSUME_EXT16
+    a=SEL_TMP0, b=SEL_TMP0, sz=SZ_DEC, mem=MEM_CIR_WR, wait=1, seq=SEQ_FAULT_FRAME, imm=0xC005, cond=COND_CIR_AGAIN, goto=u_cp_poll
+    au=AU_ADVANCE_IR, seq=SEQ_END_INST
+u_cp_imm_32_loop:
+    au=AU_CONSUME_EXT32, a=SEL_AU_OUT, d=SEL_TMP0, eu=EU_PASS_A
+    a=SEL_TMP0, b=SEL_TMP0, sz=SZ_LONG, mem=MEM_CIR_WR, wait=1, seq=SEQ_FAULT_FRAME, imm=0xC005, cond=COND_CP_MORE, goto=u_cp_imm_32_loop
+    cond=COND_CIR_AGAIN, goto=u_cp_poll
+    au=AU_ADVANCE_IR, seq=SEQ_END_INST
+
+u_cp_ea_pi_upd:
+    a=SEL_IR_AN_2_0, b=SEL_FAULT_INFO, d=SEL_IR_AN_2_0, eu=EU_ADD, seq=SEQ_FAULT_FRAME, imm=0xC006, cond=COND_ALWAYS, goto=u_cp_mem_entry
+u_cp_ea_pd_upd:
+    a=SEL_TMP3, b=SEL_FAULT_INFO, d=SEL_IR_AN_2_0, eu=EU_SUB, seq=SEQ_FAULT_FRAME, imm=0xC006
+    a=SEL_TMP3, b=SEL_FAULT_INFO, d=SEL_TMP2, eu=EU_SUB, seq=SEQ_FAULT_FRAME, imm=0xC007, cond=COND_ALWAYS, goto=u_cp_mem_entry
+u_cp_ea_idx_common:
+    cond=COND_EXT_FULL, goto=u_cp_ea_full_common
+    a=SEL_TMP2, b=SEL_EXT_RN_15_12, au=AU_BRIEF_IDX
+u_cp_ea_mar_to_tmp2:
+    a=SEL_MAR, d=SEL_TMP2, eu=EU_PASS_A, cond=COND_ALWAYS, goto=u_cp_mem_entry
+u_cp_ea_full_common:
+    seq=SEQ_CALL, cond=COND_ALWAYS, goto=u_ea_full_sub
+
+u_cp_mem_entry:
+    a=SEL_TMP2, au=AU_LOAD_MAR_A, imm=0x0002, cond=COND_CIR_BIT, goto=u_cp_mem_wr_or_zero
+u_cp_mem_rd_body:
+    mem=MEM_RD_DATA, sz=SZ_DEC, wait=1, mdr=1, seq=SEQ_FAULT_FRAME, imm=0xC004
+    a=SEL_MDR, b=SEL_MDR, sz=SZ_DEC, mem=MEM_CIR_WR, wait=1, seq=SEQ_FAULT_FRAME, imm=0xC004
+    a=SEL_TMP2, b=SEL_FAULT_INFO, d=SEL_TMP2, eu=EU_ADD, au=AU_INC_MAR, seq=SEQ_FAULT_FRAME, imm=0xC008, cond=COND_CP_MORE, goto=u_cp_mem_rd_body
+    cond=COND_CIR_AGAIN, goto=u_cp_poll
+    au=AU_ADVANCE_IR, seq=SEQ_END_INST
+
+u_cp_mem_wr_or_zero:
+    cond=COND_CP_MORE, goto=u_cp_mem_wr_body
+    cond=COND_CIR_AGAIN, goto=u_cp_poll
+    au=AU_ADVANCE_IR, seq=SEQ_END_INST
+u_cp_mem_wr_loop:
+    a=SEL_TMP2, au=AU_LOAD_MAR_A
+u_cp_mem_wr_body:
+    mem=MEM_CIR_RD, sz=SZ_DEC, wait=1, mdr=1, seq=SEQ_FAULT_FRAME, imm=0xC004
+    a=SEL_MDR, b=SEL_MDR, sz=SZ_DEC, mem=MEM_WR_DATA, wait=1, seq=SEQ_FAULT_FRAME, imm=0xC004
+    a=SEL_TMP2, b=SEL_FAULT_INFO, d=SEL_TMP2, eu=EU_ADD, seq=SEQ_FAULT_FRAME, imm=0xC008, cond=COND_CP_MORE, goto=u_cp_mem_wr_loop
+    cond=COND_CIR_AGAIN, goto=u_cp_poll
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
 u_cp_exc:
     a=SEL_UIMM16_ZX, imm=0x0002, au=AU_LOAD_MAR_A
+u_cp_exc_body:
     a=SEL_UIMM16_ZX, imm=0x0002, d=SEL_TMP0, eu=EU_PASS_A
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_WORD, mem=MEM_CIR_WR, wait=1
     a=SEL_TMP5, b=SEL_UIMM16_ZX, imm=0x00FF, d=SEL_TMP0, eu=EU_AND, cc=CC_KEEP
@@ -1970,49 +1899,28 @@ u_cp_exc_pre:
     seq=SEQ_FAULT_FRAME, imm=0x0000
     cond=COND_ALWAYS, goto=u_exc_fmt0
 
-u_cpgen_badea:
-    a=SEL_PIPE_EXT_SX, d=SEL_TMP6, eu=EU_PASS_A, au=AU_CONSUME_EXT16
-    a=SEL_UIMM16_ZX, imm=0x000A, au=AU_LOAD_MAR_A
-    a=SEL_TMP6, b=SEL_TMP6, sz=SZ_WORD, mem=MEM_CIR_WR, wait=1, seq=SEQ_FAULT_FRAME, imm=0xC000
-u_cpgen_badea_poll:
-    a=SEL_NONE, au=AU_LOAD_MAR_A
-    mem=MEM_CIR_RD, sz=SZ_WORD, wait=1, mdr=1, seq=SEQ_FAULT_FRAME, imm=0xC000
-    a=SEL_MDR, d=SEL_TMP5, eu=EU_PASS_A
-    a=SEL_TMP5, b=SEL_UIMM16_ZX, imm=0x4000, eu=EU_AND, cc=CC_KEEP
-    cond=COND_EU_Z, goto=u_cpgen_badea_dec
-    a=SEL_UIMM16_ZX, imm=0x0018, au=AU_LOAD_MAR_A
-    a=SEL_PC, b=SEL_PC, sz=SZ_LONG, mem=MEM_CIR_WR, wait=1, seq=SEQ_FAULT_FRAME, imm=0xC001
-u_cpgen_badea_dec:
-    cond=COND_CIR_BUSY, goto=u_cpgen_badea_poll
-    cond=COND_CIR_EXC, goto=u_cp_exc
-    a=SEL_TMP5, b=SEL_UIMM16_ZX, imm=0x1C00, eu=EU_AND, cc=CC_KEEP
-    cond=COND_EU_NZ, goto=u_cp_abort_linef
-    au=AU_ADVANCE_IR, seq=SEQ_END_INST
-u_cp_abort_linef:
-    a=SEL_UIMM16_ZX, imm=0x0002, au=AU_LOAD_MAR_A
+u_cp_abort_linef_body:
     a=SEL_UIMM16_ZX, imm=0x0001, d=SEL_TMP0, eu=EU_PASS_A
     a=SEL_TMP0, b=SEL_TMP0, sz=SZ_WORD, mem=MEM_CIR_WR, wait=1, cond=COND_ALWAYS, goto=u_linef_trap
 
 u_cp_cond_poll_sub:
     a=SEL_NONE, au=AU_LOAD_MAR_A
     mem=MEM_CIR_RD, sz=SZ_WORD, wait=1, mdr=1, seq=SEQ_FAULT_FRAME, imm=0xC000
-    a=SEL_MDR, d=SEL_TMP5, eu=EU_PASS_A
-    a=SEL_TMP5, b=SEL_UIMM16_ZX, imm=0x4000, eu=EU_AND, cc=CC_KEEP
-    cond=COND_EU_Z, goto=u_cp_cond_dec
-    a=SEL_UIMM16_ZX, imm=0x0018, au=AU_LOAD_MAR_A
-    a=SEL_PC, b=SEL_PC, sz=SZ_LONG, mem=MEM_CIR_WR, wait=1, seq=SEQ_FAULT_FRAME, imm=0xC001
+    a=SEL_MDR, d=SEL_TMP5, eu=EU_PASS_A, imm=0x0003, cond=COND_CIR_BIT, goto=u_cp_cond_wr_pc
 u_cp_cond_dec:
     cond=COND_CIR_BUSY, goto=u_cp_cond_poll_sub
+    cond=COND_CIR_EXC, goto=u_cp_exc
     seq=SEQ_RET, cond=COND_ALWAYS
+u_cp_cond_wr_pc:
+    a=SEL_UIMM16_ZX, imm=0x0018, au=AU_LOAD_MAR_A
+    a=SEL_PC, b=SEL_PC, sz=SZ_LONG, mem=MEM_CIR_WR, wait=1, seq=SEQ_FAULT_FRAME, imm=0xC001, cond=COND_ALWAYS, goto=u_cp_cond_dec
 
 u_cpbcc_w:
     a=SEL_UIMM16_ZX, imm=0x000E, au=AU_LOAD_MAR_A
     a=SEL_IR_QUICK, b=SEL_IR_QUICK, sz=SZ_WORD, mem=MEM_CIR_WR, wait=1, seq=SEQ_FAULT_FRAME, imm=0xC000
 u_cpbcc_w_resume:
     seq=SEQ_CALL, cond=COND_ALWAYS, goto=u_cp_cond_poll_sub
-    cond=COND_CIR_EXC, goto=u_cp_exc
-    a=SEL_TMP5, b=SEL_UIMM16_ZX, imm=0x0001, eu=EU_AND, cc=CC_KEEP
-    cond=COND_EU_NZ, goto=u_bra_w
+    imm=0x0001, cond=COND_CIR_BIT, goto=u_bra_w
     au=AU_CONSUME_EXT16
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
@@ -2021,9 +1929,7 @@ u_cpbcc_l:
     a=SEL_IR_QUICK, b=SEL_IR_QUICK, sz=SZ_WORD, mem=MEM_CIR_WR, wait=1, seq=SEQ_FAULT_FRAME, imm=0xC000
 u_cpbcc_l_resume:
     seq=SEQ_CALL, cond=COND_ALWAYS, goto=u_cp_cond_poll_sub
-    cond=COND_CIR_EXC, goto=u_cp_exc
-    a=SEL_TMP5, b=SEL_UIMM16_ZX, imm=0x0001, eu=EU_AND, cc=CC_KEEP
-    cond=COND_EU_NZ, goto=u_bra_l
+    imm=0x0001, cond=COND_CIR_BIT, goto=u_bra_l
     au=AU_CONSUME_EXT32
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
@@ -2033,16 +1939,13 @@ u_cpdbcc:
     a=SEL_TMP6, b=SEL_TMP6, sz=SZ_WORD, mem=MEM_CIR_WR, wait=1, seq=SEQ_FAULT_FRAME, imm=0xC000
 u_cpdbcc_resume:
     seq=SEQ_CALL, cond=COND_ALWAYS, goto=u_cp_cond_poll_sub
-    cond=COND_CIR_EXC, goto=u_cp_exc
-    a=SEL_TMP5, b=SEL_UIMM16_ZX, imm=0x0001, eu=EU_AND, cc=CC_KEEP
-    cond=COND_EU_NZ, goto=u_dbcc_true
+    imm=0x0001, cond=COND_CIR_BIT, goto=u_dbcc_true
     au=AU_PC_DISP16
     a=SEL_MAR, d=SEL_TMP2, eu=EU_PASS_A
     a=SEL_IR_DN_2_0, b=SEL_UIMM16_ZX, imm=0x0001, d=SEL_IR_DN_2_0, sz=SZ_WORD, eu=EU_SUB, cc=CC_KEEP
     a=SEL_IR_DN_2_0, b=SEL_UIMM16_SX, imm=0xFFFF, sz=SZ_WORD, eu=EU_CMP, cc=CC_KEEP
     cond=COND_EU_Z, goto=u_dbcc_expired
-    a=SEL_TMP2, eu=EU_PASS_A, au=AU_LOAD_PC_A
-    seq=SEQ_END_INST
+    a=SEL_TMP2, eu=EU_PASS_A, au=AU_LOAD_PC_A, seq=SEQ_END_INST
 
 u_cpscc_resume:
     cond=COND_EA_IS_REG, goto=u_cpscc_dn_resume
@@ -2054,9 +1957,7 @@ u_cpscc_dn:
     a=SEL_TMP6, b=SEL_TMP6, sz=SZ_WORD, mem=MEM_CIR_WR, wait=1, seq=SEQ_FAULT_FRAME, imm=0xC000
 u_cpscc_dn_resume:
     seq=SEQ_CALL, cond=COND_ALWAYS, goto=u_cp_cond_poll_sub
-    cond=COND_CIR_EXC, goto=u_cp_exc
-    a=SEL_TMP5, b=SEL_UIMM16_ZX, imm=0x0001, eu=EU_AND, cc=CC_KEEP
-    cond=COND_EU_NZ, goto=u_scc_dn_set
+    imm=0x0001, cond=COND_CIR_BIT, goto=u_scc_dn_set
     a=SEL_NONE, d=SEL_IR_DN_2_0, sz=SZ_BYTE, eu=EU_PASS_A, au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
 u_cpscc_ea:
@@ -2064,10 +1965,7 @@ u_cpscc_ea:
     a=SEL_TMP7, b=SEL_TMP7, sz=SZ_WORD, mem=MEM_CIR_WR, wait=1, seq=SEQ_FAULT_FRAME, imm=0xC000
 u_cpscc_ea_resume:
     seq=SEQ_CALL, cond=COND_ALWAYS, goto=u_cp_cond_poll_sub
-    cond=COND_CIR_EXC, goto=u_cp_exc
-    a=SEL_TMP2, au=AU_LOAD_MAR_A
-    a=SEL_TMP5, b=SEL_UIMM16_ZX, imm=0x0001, eu=EU_AND, cc=CC_KEEP
-    cond=COND_EU_NZ, goto=u_scc_ea_set
+    a=SEL_TMP2, au=AU_LOAD_MAR_A, imm=0x0001, cond=COND_CIR_BIT, goto=u_scc_ea_set
     a=SEL_NONE, b=SEL_NONE, sz=SZ_BYTE, mem=MEM_WR_DATA, wait=1
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
@@ -2085,9 +1983,7 @@ u_cptrapcc_eval:
     a=SEL_TMP6, b=SEL_TMP6, sz=SZ_WORD, mem=MEM_CIR_WR, wait=1, seq=SEQ_FAULT_FRAME, imm=0xC000
 u_cptrapcc_resume:
     seq=SEQ_CALL, cond=COND_ALWAYS, goto=u_cp_cond_poll_sub
-    cond=COND_CIR_EXC, goto=u_cp_exc
-    a=SEL_TMP5, b=SEL_UIMM16_ZX, imm=0x0001, eu=EU_AND, cc=CC_KEEP
-    cond=COND_EU_NZ, goto=u_trapcc_take
+    imm=0x0001, cond=COND_CIR_BIT, goto=u_trapcc_take
     au=AU_ADVANCE_IR, seq=SEQ_END_INST
 
 # FSAVE / FRESTORE (CpID=1: Null $0000, Idle $1F38 56B, Busy $1FD4 212B, Format Error Vec 14)

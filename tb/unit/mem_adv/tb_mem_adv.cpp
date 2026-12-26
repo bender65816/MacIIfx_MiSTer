@@ -50,6 +50,10 @@ struct FmcHarness {
     uint32_t rom_burst_line   = 0;
     int      rom_burst_beat   = 0;
 
+    // Configurable multi-cycle SDRAM write latency (clk_80 cycles before sdram_ack)
+    int      sdram_wr_delay_cfg = 0;
+    int      sdram_wr_timer     = 0;
+
     FmcHarness() {
         reset();
     }
@@ -111,15 +115,22 @@ struct FmcHarness {
             sdram_burst_beat   = 0;
             ++sdram_rd_count;
         } else if (dut.sdram_wr_req) {
-            dut.sdram_ack = 1;
-            uint32_t cur  = sdram.count(dut.sdram_addr) ? sdram[dut.sdram_addr] : 0u;
-            uint32_t mask = 0;
-            if (dut.sdram_be & 0x8) mask |= 0xFF000000u;
-            if (dut.sdram_be & 0x4) mask |= 0x00FF0000u;
-            if (dut.sdram_be & 0x2) mask |= 0x0000FF00u;
-            if (dut.sdram_be & 0x1) mask |= 0x000000FFu;
-            sdram[dut.sdram_addr] = (cur & ~mask) | (dut.sdram_wdata & mask);
-            ++sdram_wr_count;
+            if (sdram_wr_timer < sdram_wr_delay_cfg) {
+                ++sdram_wr_timer;
+            } else {
+                sdram_wr_timer = 0;
+                dut.sdram_ack  = 1;
+                uint32_t cur   = sdram.count(dut.sdram_addr) ? sdram[dut.sdram_addr] : 0u;
+                uint32_t mask  = 0;
+                if (dut.sdram_be & 0x8) mask |= 0xFF000000u;
+                if (dut.sdram_be & 0x4) mask |= 0x00FF0000u;
+                if (dut.sdram_be & 0x2) mask |= 0x0000FF00u;
+                if (dut.sdram_be & 0x1) mask |= 0x000000FFu;
+                sdram[dut.sdram_addr] = (cur & ~mask) | (dut.sdram_wdata & mask);
+                ++sdram_wr_count;
+            }
+        } else {
+            sdram_wr_timer = 0;
         }
 
         if (rom_burst_active) {
@@ -321,6 +332,78 @@ struct FmcHarness {
         dut.dma_we  = 0;
         tick_40();
         return acked;
+    }
+
+    bool dma_read(uint32_t addr, uint32_t& rdata_out) {
+        dut.dma_req  = 1;
+        dut.dma_we   = 0;
+        dut.dma_addr = addr;
+        dut.dma_be   = 0xF;
+        bool acked   = false;
+        for (int cyc = 0; cyc < 128; ++cyc) {
+            tick_40();
+            if (dut.dma_ack) {
+                rdata_out = dut.dma_rdata;
+                acked     = true;
+                break;
+            }
+        }
+        dut.dma_req = 0;
+        tick_40();
+        return acked;
+    }
+
+    // Cycle-exact MC68030 synchronous bus write (S0->S1->S2->S3, zero idle gap for back-to-back stores)
+    bool cpu_write_sync_b2b(uint32_t addr, uint8_t siz, uint32_t wdata, int& bclks_out) {
+        // S0 (clk_40 high): drive address, size, direction, write data
+        dut.cpu_addr    = addr;
+        dut.cpu_siz     = siz & 3;
+        dut.cpu_rw      = 0;
+        dut.cpu_wdata   = wdata;
+        dut.cpu_mem_sel = 1;
+        dut.cpu_as_n    = 1;
+        dut.cpu_ds_n    = 1;
+        dut.eval();
+        half_s0_s2();
+
+        // S1 (clk_40 low): assert /AS on S0->S1 falling edge
+        dut.cpu_as_n = 0;
+        dut.eval();
+        half_s1_s3();
+
+        int bclks = 1;
+        bool ok   = false;
+        for (int wait_cyc = 0; wait_cyc < 64; ++wait_cyc) {
+            bool pre_sterm = !dut.cpu_sterm_n;
+            // Rising clk_40 edge (S1->S2 or Sw->S2): MC68030 samples /STERM
+            half_s0_s2();
+            ++bclks;
+            if (pre_sterm) {
+                // S2->S3 falling edge: assert /DS during S2/S3, then end cycle after S3
+                dut.cpu_ds_n = 0;
+                dut.eval();
+                half_s1_s3();
+                ok = true;
+                break;
+            }
+            if (!dut.cpu_berr_n) {
+                half_s1_s3();
+                break;
+            }
+            // Wait state: /DS asserted at S2->S3 falling edge
+            dut.cpu_ds_n = 0;
+            dut.eval();
+            half_s1_s3();
+        }
+
+        // End of S3: negate /AS and /DS ready for immediate next S0
+        dut.cpu_as_n    = 1;
+        dut.cpu_ds_n    = 1;
+        dut.cpu_mem_sel = 0;
+        dut.cpu_rw      = 1;
+        dut.eval();
+        bclks_out = bclks;
+        return ok;
     }
 };
 
@@ -609,6 +692,122 @@ static void test_ddram_arb() {
           vscan_acks, rom_beats, vcpu_acks, flp_acks);
 }
 
+// ---------------------------------------------------------------------------
+// 6. Authentic 4-Longword Zero-Wait-State Write FIFO + L2/DMA Coherency
+// ---------------------------------------------------------------------------
+static void test_fmc_4lw_write_fifo() {
+    FmcHarness h;
+    h.dut.cfg_ram_size_sel = 1; // 8 MB
+    h.sdram_wr_delay_cfg   = 16; // 17 clk_80 cycles per SDRAM write (refresh/row-miss stall > 8 BCLKs)
+    h.tick_40();
+
+    // 6a. 4 back-to-back CPU stores must ALL complete in 2 clk_40 cycles (0 wait states via /STERM)
+    uint64_t wr_before = h.sdram_wr_count;
+    int bclks[5]       = {0, 0, 0, 0, 0};
+    const uint32_t base_a = 0x00010000u;
+    const uint32_t vals[5] = {
+        0xA0A00001u, 0xB1B10002u, 0xC2C20003u, 0xD3D30004u, 0xE4E40005u
+    };
+
+    for (int i = 0; i < 4; ++i) {
+        bool ok = h.cpu_write_sync_b2b(base_a + i * 4u, 0, vals[i], bclks[i]);
+        CHECK(ok && bclks[i] == 2,
+              "FMC 4-LW FIFO: back-to-back write %d took %d BCLKs (expected 2 BCLKs / 0-WS)",
+              i, bclks[i]);
+    }
+    // Verify all 4 writes are genuinely buffered in the 4-entry FIFO before any SDRAM write completes
+    uint64_t drained_after_4 = h.sdram_wr_count - wr_before;
+    CHECK(drained_after_4 == 0,
+          "FMC 4-LW FIFO: expected all 4 writes buffered in-flight after 8 BCLKs (drained=%llu)",
+          (unsigned long long)drained_after_4);
+
+    // 5th immediate back-to-back write when FIFO is full must stall cleanly (>2 BCLKs) without data loss
+    bool ok5 = h.cpu_write_sync_b2b(base_a + 16u, 0, vals[4], bclks[4]);
+    CHECK(ok5 && bclks[4] > 2,
+          "FMC 4-LW FIFO: 5th write into full FIFO should insert wait states (got %d BCLKs)",
+          bclks[4]);
+
+    // Immediate L2-miss burst read of the just-written line BEFORE FIFO has finished draining!
+    // Must drain all pending FIFO writes to SDRAM first and return 100% coherent data.
+    auto r_burst = h.cpu_read_with_retry(base_a, 0, true);
+    CHECK(r_burst.ok && r_burst.beats == 4 &&
+          r_burst.data[0] == vals[0] && r_burst.data[1] == vals[1] &&
+          r_burst.data[2] == vals[2] && r_burst.data[3] == vals[3],
+          "FMC 4-LW FIFO: immediate L2-miss burst read-after-write stale data "
+          "(%08X %08X %08X %08X)",
+          r_burst.data[0], r_burst.data[1], r_burst.data[2], r_burst.data[3]);
+
+    auto r_fifth = h.cpu_read_with_retry(base_a + 16u, 0, false);
+    CHECK(r_fifth.ok && r_fifth.data[0] == vals[4],
+          "FMC 4-LW FIFO: 5th waited write readback mismatch (got 0x%08X)", r_fifth.data[0]);
+
+    // 6b. L2 hit write-through + aliased L2 write-miss invalidation across 4 zero-WS writes
+    // Line base_a ($0001_0000..0C) is now resident in L2. Alias at $0001_8000 maps to same L2 index.
+    const uint32_t alias_a = base_a + 0x8000u;
+    h.sdram[(alias_a + 0u) >> 2]  = 0x11112222u;
+    h.sdram[(alias_a + 4u) >> 2]  = 0x33334444u;
+    h.sdram[(alias_a + 8u) >> 2]  = 0x55556666u;
+    h.sdram[(alias_a + 12u) >> 2] = 0x77778888u;
+
+    int b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+    CHECK(h.cpu_write_sync_b2b(base_a + 0u,  0, 0xCAFE0000u, b0) && b0 == 2, "4-LW mix wr0");
+    CHECK(h.cpu_write_sync_b2b(base_a + 4u,  0, 0xCAFE0004u, b1) && b1 == 2, "4-LW mix wr1");
+    // Partial word write to aliased line invalidates L2 index while queuing byte-lane merge to SDRAM
+    CHECK(h.cpu_write_sync_b2b(alias_a + 4u, 2, 0x99AA0000u, b2) && b2 == 2, "4-LW mix wr2");
+    CHECK(h.cpu_write_sync_b2b(alias_a + 10u, 2, 0x0000BBCCu, b3) && b3 == 2, "4-LW mix wr3");
+
+    auto r_alias = h.cpu_read_with_retry(alias_a + 4u, 0, true);
+    CHECK(r_alias.ok && r_alias.beats == 4 &&
+          r_alias.data[0] == 0x99AA4444u && r_alias.data[1] == 0x5555BBCCu &&
+          r_alias.data[2] == 0x77778888u && r_alias.data[3] == 0x11112222u,
+          "FMC 4-LW FIFO: aliased partial-write invalidation + refill mismatch "
+          "(%08X %08X %08X %08X)",
+          r_alias.data[0], r_alias.data[1], r_alias.data[2], r_alias.data[3]);
+
+    // 6c. SCSI DMA read & DMA partial-write coherency while 4 CPU writes are still in flight in wbuf
+    const uint32_t dma_base = 0x00024000u;
+    for (int i = 0; i < 4; ++i) {
+        int bc = 0;
+        bool ok = h.cpu_write_sync_b2b(dma_base + i * 4u, 0, 0x44000010u + i, bc);
+        CHECK(ok && bc == 2, "FMC 4-LW DMA-read setup write %d not 0-WS", i);
+    }
+    // Immediate DMA read of 4th word while wbuf is still draining
+    uint32_t dma_rd_val = 0;
+    CHECK(h.dma_read(dma_base + 12u, dma_rd_val) && dma_rd_val == 0x44000013u,
+          "FMC 4-LW FIFO: DMA read saw stale SDRAM before wbuf drained (got 0x%08X)", dma_rd_val);
+
+    // Now 4 back-to-back 0-WS CPU writes followed immediately by a DMA partial-byte write to the 4th word
+    for (int i = 0; i < 4; ++i) {
+        int bc = 0;
+        bool ok = h.cpu_write_sync_b2b(dma_base + i * 4u, 0, 0x88112230u + i, bc);
+        CHECK(ok && bc == 2, "FMC 4-LW DMA-write setup write %d not 0-WS", i);
+    }
+    CHECK(h.dma_write(dma_base + 12u, 0x6, 0x00EEFF00u),
+          "FMC 4-LW FIFO: DMA partial write after 4 CPU stores failed to ack");
+    auto r_after_dma = h.cpu_read_with_retry(dma_base + 12u, 0, false, false);
+    CHECK(r_after_dma.ok && r_after_dma.data[0] == 0x88EEFF33u,
+          "FMC 4-LW FIFO: buffered CPU write overwrote newer DMA write (got 0x%08X)",
+          r_after_dma.data[0]);
+
+    // 6d. Simultaneous push + pop stress: SDRAM drain rate == CPU 2-BCLK store rate (4 clk_80 cycles)
+    h.sdram_wr_delay_cfg = 3; // 4 clk_80 cycles per SDRAM write
+    for (int i = 0; i < 8; ++i) h.tick_40(); // Ensure FIFO starts empty
+    const uint32_t stream_base = 0x00030000u;
+    for (int i = 0; i < 16; ++i) {
+        int bc = 0;
+        bool ok = h.cpu_write_sync_b2b(stream_base + i * 4u, 0, 0xF00D0000u | i, bc);
+        CHECK(ok && bc == 2,
+              "FMC 4-LW simultaneous push/pop stream write %d stalled (%d BCLKs)", i, bc);
+    }
+    for (int i = 0; i < 8; ++i) h.tick_40();
+    for (int i = 0; i < 16; ++i) {
+        uint32_t waddr = (stream_base + i * 4u) >> 2;
+        uint32_t got   = h.sdram.count(waddr) ? h.sdram[waddr] : 0u;
+        CHECK(got == (0xF00D0000u | static_cast<uint32_t>(i)),
+              "FMC 4-LW simultaneous push/pop word %d mismatch (got 0x%08X)", i, got);
+    }
+}
+
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
 
@@ -617,6 +816,7 @@ int main(int argc, char** argv) {
     test_l2_cache();
     test_rpu();
     test_ddram_arb();
+    test_fmc_4lw_write_fifo();
 
     std::printf("SUMMARY: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

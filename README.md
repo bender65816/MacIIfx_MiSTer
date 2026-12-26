@@ -1,82 +1,73 @@
 # MacIIfx_MiSTer
 
-Apple Macintosh IIfx (820-0318-A, March 1990) and Macintosh Display Card 8•24 (820-0396, NuBus Slot 9) core for MiSTer FPGA (DE10-Nano, Cyclone V SE 5CSEBA6U23I7).
+Apple Macintosh IIfx and Macintosh Display Card 8•24 (NuBus Slot 9) core for MiSTer FPGA on the DE10-Nano Cyclone V SE board.
 
-Built from original Apple and Motorola hardware documentation, schematics, ASIC specifications, and IC datasheets. Runs unmodified Macintosh IIfx system firmware (ROM version 067C, checksum 4147DD77), passes all critical and non-critical Power-On Self-Tests (POST), and boots Classic Mac OS (System 6.0.7, System 7.1, System 7.5.5) and Apple A/UX 3.0.1 (SVR2 mc68030).
+Built from original Apple and Motorola hardware documentation, schematics, custom chip specifications, and datasheets. The core runs the unmodified 512 KB Macintosh IIfx system ROM (version 067C, checksum 4147DD77), passes all critical and non-critical Power-On Self-Tests, and boots Classic Mac OS (System 6.0.7, System 7.1, System 7.5.5) as well as Apple A/UX 3.0.1 (SVR2 UNIX).
 
 ## Quick Start
 
 1. Copy `MacIIfx_YYYYMMDD.rbf` from `releases/` to `/media/fat/_Computer/`.
-2. Create `/media/fat/games/MacIIfx/` and place the unmodified 512 KB Macintosh IIfx System ROM (524,288 bytes, ROM 067C, checksum 4147DD77) at `/media/fat/games/MacIIfx/boot.rom`.
+2. Create `/media/fat/games/MacIIfx/` and place the unmodified 512 KB Macintosh IIfx System ROM (524,288 bytes, version 067C, checksum 4147DD77) at `/media/fat/games/MacIIfx/boot.rom`.
 3. Launch MacIIfx from the Computer menu, open the OSD (F12), mount floppy, SCSI hard disk, or CD-ROM images, and reset if media were mounted after ROM boot started.
 
 ## OSD Options
 
 | Option | Values | Notes |
 | --- | --- | --- |
-| Floppy 1 / Floppy 2 | .dsk, .img, .dc42 | Dual internal FDHD drives (400 KB / 800 KB GCR, 720 KB / 1.44 MB MFM) |
+| Floppy 1 / Floppy 2 | .dsk, .img, .dc42 | Dual internal high-density drives (400 KB / 800 KB GCR, 720 KB / 1.44 MB MFM) |
 | SCSI ID 0 / 1 / 2 HDD | .img, .vhd, .dav, .hd | Raw SCSI hard disk images |
-| SCSI ID 3 CD-ROM | .iso, .toast | AppleCD 300 2048-byte sector CD-ROM |
+| SCSI ID 3 CD-ROM | .iso, .toast | 2048-byte sector AppleCD 300 CD-ROM |
 | Memory Size | 128 MB, 64 MB, 32 MB, 16 MB, 8 MB, 4 MB | 128 MB requires a dual-rank 128 MB SDRAM module; latched on reset |
-| Monitor (8-24) | 640x480 to 1152x870, Portrait, NTSC, PAL | Apple monitor sense strap on JMFB; latched on reset |
-| RAM Parity (RPU) | Off, On | Optional parity ASIC at 0x50F1E000; latched on reset |
+| Monitor (8-24) | 640x480 to 1152x870, Portrait, NTSC, PAL | Apple monitor sense strap on the Slot 9 video card; latched on reset |
+| RAM Parity (RPU) | Off, On | Optional RAM parity controller at 0x50F1E000; latched on reset |
 | 32-Bit Addressing | Off, On | Sets XPRAM 0x8A; enable for System 7.1/7.5.5 with RPU On and >= 16 MB RAM, disable for System 6.0.7 |
 | XPRAM NVRAM | .nvr, .sav | Auto-mounts `/media/fat/saves/MacIIfx/MacIIfx.nvr` and auto-saves XPRAM writes after 0.5 s |
 | Save XPRAM NVRAM | Trigger | Immediately flushes the 256-byte XPRAM to the mounted save file |
 
 ## Hardware Architecture
 
-- CPU and PMMU (40.0000 MHz, `rtl/cpu/mc68030/`): Clean-sheet M10K-microcoded Motorola MC68030 with on-die PMMU (22-entry fully associative CAM ATC and table walker), 256-byte instruction and data caches with 4-longword burst fill, dynamic bus sizing, and Format A/B bus-error continuation and retry (see Clean-Sheet MC68030 Core below).
-- Floating-Point Coprocessor (40.0000 MHz, `rtl/fpu/mc68882/`): Clean-sheet M10K-microcoded Motorola MC68882 on the 68030 FC=7 (CpID=001) coprocessor interface (76/88-bit mantissa ALU, 86-bit bidirectional barrel shifter and LZC, 18-bit exponent ALU, IEEE-754 rounder, zero DSPs). Implements integer, single, double, extended-real, and Packed-Decimal formats, 22 FMOVECR ROM constants, 19 CORDIC transcendentals, and Null, 56-byte Idle (0x1F38), and 212-byte Busy (0x1FD4) FSAVE/FRESTORE state frames.
-- Fast Memory Controller (FMC, 344S1028-A at 0x50F1C000): 16-bit serial configuration shift register and active configuration latch, dynamic Bank A / Bank B DRAM stitching across 4 MB to 128 MB, and a 32 KB direct-mapped write-through L2 SRAM cache in M10Ks (0-wait-state 2-clock /STERM hits, 4-clock /BERR + /HALT miss retry overlapped with 4-longword burst linefill, 1-deep posted write buffer, MAP1 ROM overlay decoding, and Bus-Master SCSI-DMA write snoop invalidation).
-- RAM Parity Unit (RPU at 0x50F1E000): Optional parity ASIC supporting WWP fault-injection writes, parity error address latching, /RPUIRQ reporting to OSS bit 14, and /BERR response when disabled.
-- Operating System Support (OSS, 344S0076-A at 0x50F1A000): I/O decoder across 0x50000000-0x53FFFFFF, undecoded /BERR generation across 0x54000000-0x8FFFFFFF, 16 programmable 3-bit interrupt priority masks, 16-bit pending status, MAP1 ROM overlay and soft power-off control, 60.00 Hz system timer, and 56-bit 15.6672 MHz counter with parallel test mode.
-- Bus Interface Unit (BIU30, 344S0074-A at 0x50F18000): MC68030-to-NuBus bridge with byte-lane invariance steering, transfer status reporting, and empty-slot /BERR timeout.
-- Dual I/O Processors (IOP 0 at 0x50F04000 and IOP 1 at 0x50F12000, 344S1021-A): Two independent 1.9584 MHz CMOS 65C02 processors, each with 32 KB dual-port M10K SRAM, auto-increment host RAM data/address ports, 16-bit timer, and dual chained DMA channels. IOP 0 supports both Bypass mode and Enhanced IOP mode driving the Z8530 SCC. IOP 1 runs the unmodified Apple SWIMIOP and ADBDriver 65C02 downloaded firmware, bit-banging ADB to virtual Extended Keyboard and Mouse devices and driving SWIM floppy DMA.
-- SCSI-DMA (344S0064-C at 0x50F08000) and SCSI-2 Targets: Embedded NCR 53C80 with loopback, initiator arbitration, hardware auto-arbitration, and 1-byte TX ODR prefetch, paired with the 32-bit GDU DMA engine (PIO, unhandshaked pDMA, DRQ-handshaked slave pDMA with 10 MHz watchdog, and 32-bit Bus-Master DMA to FMC RAM). Provides three virtual hard drives (IDs 0-2) and one AppleCD 300 CD-ROM (ID 3).
-- SWIM (343S0061-A) and Dual FDHD SuperDrives: IWM and ISM modes, 2-entry data/mark/CRC FIFO, CCITT-16 CRC generator/checker, 16-byte parameter RAM, Sony FDHD sense mux, and 400 KB / 800 KB Apple 6-and-2 GCR plus 720 KB / 1.44 MB IBM MFM read and writeback.
-- VIA1 (6522 at 0x50F00000), RTC/XPRAM (343-0042-B), and ASC (344S0063 at 0x50F10000): 783.36 kHz E-clock VIA1 with IIfx CPU ID strapping, 32-bit real-time clock initialized from MiSTer's host timestamp with 256-byte XPRAM, and Apple Sound Chip supporting stereo/mono FIFO PCM and 4-voice wavetable synthesis resampled to 48 kHz HDMI and I2S audio.
-- NuBus Slot 9 Macintosh Display Card 8•24 (JMFB + Stopwatch + AC842 at 0xF9000000): Drives 1 MB VRAM across 1, 2, 4, and 8-bpp indexed CLUT modes and 24-bpp Direct Color (4:3 Chunky-Planar VRAM packing per US Patent 5,162,788) from 512x384 up to 1152x870.
+The Macintosh IIfx was Apple's fastest 68030 machine and had a fairly exotic system architecture compared to other Mac II models. Instead of hanging peripherals directly off the CPU bus with standard VIAs, it introduced a custom memory controller with a 32 KB write-through L2 SRAM cache, a dedicated operating system support interrupt and timer controller, a 68030-to-NuBus bridge with posted writes, a custom Bus-Master SCSI DMA chip, and two dedicated 65C02 I/O processors running downloaded firmware to offload serial, floppy, and ADB traffic.
 
-## Clean-Sheet MC68030 Core
+In `rtl/`, the chipset is broken down along those same functional boundaries. The Fast Memory Controller (`rtl/mem/iifx_fmc.sv`) stitches Bank A and Bank B RAM from 4 MB up to 128 MB, holds the 32 KB direct-mapped write-through L2 cache in M10K blocks for zero-wait 2-clock /STERM read hits and 4-longword burst linefills, absorbs bursts of up to four back-to-back CPU writes at zero wait states in a 4-longword write FIFO, and invalidates stale L2 lines on Bus-Master SCSI DMA writes. Next to it, the optional RAM Parity Unit (`rtl/mem/iifx_rpu.sv`) supports wrong-parity fault injection, error address latching, and parity interrupt reporting.
 
-The CPU in `rtl/cpu/mc68030/` is a from-scratch SystemVerilog implementation of the Motorola MC68030 written specifically for Cyclone V FPGAs, paired with a custom Python microassembler in `tools/ucode/mc68030_uasm.py` and microcode source in `tools/ucode/mc68030.uasm`. The goal was to get full silicon-level 68030 behavior — on-die PMMU, instruction and data caches, burst linefills, dynamic bus sizing, and mid-instruction Format B page-fault recovery — while keeping logic small enough to close 40 MHz / 80 MHz timing comfortably alongside the rest of the Macintosh IIfx chipset. The entire processor, PMMU, and cache subsystem comes in at roughly 6,880 ALMs, 27 M10K blocks, and zero DSPs (about 16% of the DE10-Nano), and can also be parameterized down to an MC68020 or MC68EC030.
+The Operating System Support block (`rtl/bus/iifx_oss.sv`) decodes the I/O space across 0x50000000-0x53FFFFFF, generates /BERR across undecoded regions, manages 16 programmable 3-bit interrupt priority masks alongside the 60 Hz system timer and 56-bit 15.6672 MHz free-running counter, and handles ROM overlay and soft power-off control. NuBus traffic goes through the Bus Interface Unit (`rtl/bus/iifx_biu30.sv`), which handles byte-lane steering, empty-slot /BERR timeouts, and a 10 MHz-paced posted write latch into NuBus Slot 9. Slot 9 houses the Macintosh Display Card 8•24 (`rtl/nubus/nubus_jmfb_824.sv`), driving 1 MB of VRAM across 1, 2, 4, and 8-bpp indexed modes plus 24-bpp Chunky-Planar direct color from 512x384 up to 1152x870, with its declaration ROM initialized directly in on-chip M10K memory.
 
-A big reason the core stays compact is how instruction decoding and control are structured:
+Peripheral I/O runs through two independent 1.9584 MHz CMOS 65C02 I/O processors (`rtl/iop/iifx_iop_344s1021.sv`), each backed by 32 KB of dual-port M10K SRAM and dual chained DMA channels. IOP 0 drives the dual-channel serial controller (`rtl/io/z8530_scc.sv`) in both Bypass mode (for early ROM boot and A/UX) and Enhanced IOP mode. IOP 1 executes Apple's unmodified downloaded 65C02 firmware to bit-bang ADB (`rtl/iop/iifx_adb_devices.sv`) for virtual Extended Keyboard and Mouse devices while driving the dual high-density floppy subsystem (`rtl/floppy/iifx_floppy_subsys.sv`) across 400 KB / 800 KB GCR and 720 KB / 1.44 MB MFM disks. Storage runs through the custom SCSI-DMA engine (`rtl/scsi/scsi_dma_344s0064.sv`) and virtual target layer (`rtl/scsi/scsi_targets.sv`), supporting PIO, handshaked and unhandshaked pseudo-DMA with a 10 MHz watchdog timer, and 32-bit Bus-Master DMA across three hard disk targets (IDs 0-2) and an AppleCD 300 CD-ROM (ID 3). Rounding out the board are VIA1 and the real-time clock with 256-byte XPRAM (`rtl/io/iifx_via1_rtc.sv`) plus the four-voice wavetable and stereo FIFO sound chip (`rtl/io/asc_344s0063.sv`) resampled cleanly to 48 kHz HDMI and I2S audio.
 
-- Two-stage opcode compression and horizontal microcode (`rtl/cpu/mc68030/mc68030_ucode_rom.sv`): A raw 64K-entry lookup table for 16-bit M68000 opcodes would burn dozens of BRAMs. Instead, a small combinational equivalence encoder folds the 16-bit opcode space down into 163 instruction classes crossed with 12 effective-address shapes (under 2,048 entries total). That feeds a 2048x36 M10K entry decode table (8 M10Ks) and a 2048x80 horizontal microROM (16 M10Ks) with a two-level hardware return stack, letting complex 68020/68030 memory-indirect addressing modes and nested PMMU table walks share micro-subroutines rather than duplicating microcode.
-- Three-stage B/C/D pipe and autonomous Address Unit (`rtl/cpu/mc68030/mc68030_pipe_au.sv`): Models the 68030 three-word instruction pipe backed by a 32-bit prefetch buffer. Bus errors and MMU faults on prefetched words travel lazily down the pipe with the words themselves, so speculative prefetches across unmapped guard pages never trigger false traps unless execution actually reaches them. Effective addresses are calculated ahead in a dedicated Address Unit.
-- MLAB register file and zero-DSP Execution Unit (`rtl/cpu/mc68030/mc68030_regfile.sv`, `rtl/cpu/mc68030/mc68030_eu.sv`): A 32x32 dual-read, single-write MLAB array holds D0-D7, A0-A6, all three hardware stack pointers (USP, ISP, and MSP with live A7 banking), internal scratch registers, and four dedicated PMMU walk registers so transparent ATC misses never clobber in-flight instruction temporaries. One shared 32/64-bit barrel shifter handles standard shifts and rotates, all 68020/68030 bitfield instructions, and PMMU table-index slicing. Multiplication and division run on an iterative radix-4 Booth multiplier and a non-restoring 64/32-bit divider using zero DSP blocks, matching undocumented 68030 condition-code behavior on overflow and divide-by-zero.
-- On-die PMMU (`rtl/cpu/mc68030/mc68030_pmmu.sv`): Implements TC, SRP, CRP, TT0, TT1, and MMUSR with zero-wait combinational address translation through a 22-entry fully associative CAM ATC with pseudo-LRU replacement. ATC misses and first-write M-bit updates trap transparently into microcode to walk 1-to-4-level short and long page tables, supporting early-termination page descriptors, indirect descriptors, limit checks, and PLOAD, PFLUSH, and PTEST.
-- On-chip I/D caches and pure-posedge S0-S5 bus unit (`rtl/cpu/mc68030/mc68030_cache_biu.sv`): Includes the 256-byte instruction cache and 256-byte write-through data cache (16 lines of 4 longwords each, write-allocate support, byte-lane masking, physical DMA snoop invalidation, and a 1-deep write-pending buffer). Rather than clocking bus pins on falling clock edges, the BIU runs synchronously on posedge of the 80 MHz clock (2x CPU clock, zero negedge flip-flops anywhere in the core) to step through real 68030 S0-S5 bus states. It handles 2-clock synchronous /STERM hits, 4-longword /CBREQ and /CBACK burst fills, asynchronous /DSACKx dynamic bus sizing across 8/16/32-bit ports and misaligned accesses, FC=7 coprocessor dialogs with the MC68882, and hardware /BERR + /HALT bus retries (which the IIfx FMC L2 cache relies on heavily every time an L2 read misses).
-- Format A and Format B bus-error continuation (`rtl/cpu/mc68030/mc68030_top.sv`): Demand-paged UNIX (A/UX 3.0.1) routinely page-faults mid-instruction — partway through double memory-indirect moves, MOVEM bursts, misaligned page crossings, or posted writes sitting in the write-pending buffer. On a fault, the core packs its internal microsequencer return stack, B/C/D pipe words, scratch state, and pending write buffer into architectural 16-word Format A or 46-word Format B stack frames, and unpacks them on RTE to pick right back up at the interrupted micro-step once the OS maps the page in.
+## Clean-Sheet MC68030 and MC68882 Cores
+
+Both the 40 MHz MC68030 CPU (`rtl/cpu/mc68030/`) and the 40 MHz MC68882 floating-point coprocessor (`rtl/fpu/mc68882/`) are clean-sheet SystemVerilog designs written specifically for Cyclone V FPGAs, aiming for cycle-accurate 40 MHz hardware speed and full silicon edge-case fidelity while still fitting comfortably alongside the rest of the IIfx chipset.
+
+The MC68030 core (`tools/ucode/mc68030.uasm` and `tools/ucode/mc68030_uasm.py`) comes in at 6,722 ALMs, 27 M10K blocks, and zero DSPs, and can be parameterized down to an MC68020 or MC68EC030. Rather than burning dozens of block RAMs on a raw 64K opcode table, a compact combinational equivalence encoder (`rtl/cpu/mc68030/mc68030_ucode_rom.sv`) folds the 16-bit M68000 opcode space into 163 instruction classes crossed with 12 effective-address shapes (2,037 active classes), feeding a 2048x36 M10K decode table and a 2048x80 horizontal microROM (1,467 words used) with a two-level hardware return stack. Hardware multi-way dispatch tables resolve FC=7 coprocessor response primitives, coprocessor effective addresses, and 68020/030 scaled full-extension addressing modes in a single clock. Memory operands forward directly from the Memory Data Register into the Execution Unit without extra scratch-register bounce cycles, register and postincrement/predecrement stores overlap address writebacks with memory writes, and cached short/word branches match the 4-clock not-taken and 6-clock taken timings of original 68030 silicon.
+
+Under the hood, a three-stage B/C/D instruction pipe and autonomous Address Unit (`rtl/cpu/mc68030/mc68030_pipe_au.sv`) carry prefetch bus and MMU faults lazily with each word so speculative fetches across unmapped guard pages never trip false exceptions. A 32x32 dual-read, single-write MLAB register file (`rtl/cpu/mc68030/mc68030_regfile.sv`) banks USP, ISP, and MSP in hardware and reserves dedicated PMMU table-walk registers so transparent ATC misses never clobber in-flight temporaries. The zero-DSP Execution Unit (`rtl/cpu/mc68030/mc68030_eu.sv`) shares one 32/64-bit barrel shifter across shifts, rotates, bitfields, and PMMU table-index extraction, paired with an iterative radix-4 Booth multiplier and non-restoring 64/32-bit divider matching undocumented 68030 overflow and divide-by-zero flags. The on-die PMMU (`rtl/cpu/mc68030/mc68030_pmmu.sv`) provides zero-wait translation through a 22-entry fully associative CAM ATC and 1-to-4-level hardware-assisted page table walks. An 80 MHz pure-posedge S0-S5 bus unit (`rtl/cpu/mc68030/mc68030_cache_biu.sv`) drives the 256-byte instruction and data caches, 4-longword burst fills, dynamic bus sizing, and /BERR + /HALT retries, while full 16-word Format A and 46-word Format B stack frames (`rtl/cpu/mc68030/mc68030_top.sv`) let demand-paged UNIX resume mid-instruction page faults on RTE.
+
+The companion 40 MHz MC68882 FPU (`rtl/fpu/mc68882/`) sits on the 68030 FC=7 coprocessor interface at 7,040 ALMs, 76 M10K blocks, and 3 DSP blocks. It runs a single-cycle 88-bit parallel mantissa ALU, 86-bit bidirectional barrel shifter with sticky-bit generation, 86-bit leading-zero counter, and 18-bit exponent unit (`rtl/fpu/mc68882/mc68882_apu.sv`), backed by a pipelined 3-DSP 76x76 hardware multiplier, a dedicated 80 MHz 77-bit non-restoring division and square-root stepper, and a 2-cycle-per-iteration CORDIC engine for all 19 transcendental functions. It supports integer, single, double, 80-bit extended-real, and Packed-Decimal formats, 22 ROM constants, and hardware pacer matching against Motorola's 40 MHz MC68882 cycle counts (21-clock FMOVE, 56-clock FADD/FSUB/FSGLMUL, 76-clock FMUL, 108-clock FDIV, 110-clock FSQRT, and 394-to-500-clock FSIN/FCOS/FATAN/FETOX). Just like a real 68882 rather than a 68881, its Conversion Unit and FP0-FP7 hazard scoreboard (`rtl/fpu/mc68882/mc68882_cir_biu.sv`) stage incoming instructions concurrently while the arithmetic unit is busy and preserve in-flight state across Null, 56-byte Idle (0x1F38), and 212-byte Busy (0x1FD4) FSAVE and FRESTORE context switches.
 
 ## Accuracy, Tradeoffs, and Limitations
 
-- Memory hierarchy: Main RAM (4-128 MB) uses MiSTer's external 16-bit 80 MHz SDRAM module while the 32 KB FMC L2 write-through cache resides in on-chip M10Ks for 0-wait-state 2-clock /STERM hits at 40 MHz. Uncached burst linefills take more 40 MHz clocks than the original 64-bit fast-page SIMM array, while L2 hit timing matches original hardware. The 512 KB System ROM, 1 MB JMFB VRAM, and floppy track buffers share HPS DDR3 (0x24000000-0x24FFFFFF, isolated from the HDMI scaler buffer) through a 4-port arbiter.
-- RPU parity storage: Because MiSTer SDRAM lacks 9th parity DRAM pins, `rtl/mem/iifx_rpu.sv` tracks WWP wrong-parity writes and read-fault /RPUIRQ traps in an 8-entry address CAM rather than storing per-byte physical parity across 128 MB.
-- Floppy media: Sector-backed 512-byte disk images (.dsk, .img, .dc42) are encoded and decoded on the fly into GCR nibbles or MFM frames with sector writeback. Flux/bitstream copy-protected formats (.woz, .scp) are not supported.
-- SCSI features: Virtual SCSI-2 targets execute asynchronous transfers without disconnect/reselect; CD-DA Redbook audio streaming is not implemented (HFS/ISO data tracks and TOC queries are supported).
-- NuBus and networking: NuBus Slot 9 provides the non-accelerated Macintosh Display Card 8•24 (JMFB). The Am29C890-based 8•24 GC accelerator, NuBus Ethernet cards, PDS cards, and LocalTalk/SDLC networking are not implemented (Z8530 Channel A asynchronous serial connects to MiSTer UART lines in both IOP and Bypass modes).
+Main RAM (4-128 MB) uses MiSTer's external 16-bit 80 MHz SDRAM module while the 32 KB write-through L2 cache and 4-longword write FIFO live in on-chip M10K memory. L2 read hits and posted write bursts run at authentic zero-wait 2-clock /STERM speed at 40 MHz, whereas uncached L2 read misses over 16-bit SDRAM take more 40 MHz clocks than the original 64-bit fast-page SIMM banks. The 512 KB System ROM, 1 MB Slot 9 VRAM, and floppy track buffers share HPS DDR3 (0x24000000-0x24FFFFFF, isolated from the HDMI scaler buffer) through a 4-port arbiter.
+
+Because MiSTer SDRAM lacks 9th physical parity pins, `rtl/mem/iifx_rpu.sv` tracks deliberate wrong-parity test writes and parity-fault interrupts in an 8-entry address CAM rather than storing per-byte parity across 128 MB. Floppy drives encode and decode standard 512-byte sector images (.dsk, .img, .dc42) into GCR nibbles or MFM frames on the fly with sector writeback, so raw flux copy-protected images (.woz, .scp) are not supported. Virtual SCSI-2 targets run asynchronous transfers without disconnect/reselect or CD-DA Redbook audio streaming (HFS and ISO data tracks and TOC queries work normally). NuBus Slot 9 provides the unaccelerated Macintosh Display Card 8•24; the optional RISC QuickDraw accelerator card, NuBus Ethernet cards, PDS cards, and LocalTalk/SDLC networking are not implemented, though Channel A asynchronous serial connects to MiSTer UART lines in both IOP and Bypass modes.
 
 ## Cyclone V Fit and 4-Corner Timing
 
-Synthesized and fitted with Quartus Prime 17.0.2 Lite Edition for Cyclone V SE 5CSEBA6U23I7 (SEED 4, placement effort 2.5, multicorner TimeQuest analysis enabled).
+Synthesized and fitted with Quartus Prime 17.0.2 Lite Edition for the DE10-Nano Cyclone V SE (SEED 1, placement effort 2.5, multicorner TimeQuest analysis enabled).
 
 ### Resource Utilization
 
 | Resource | Used | Available | Utilization |
 | --- | ---: | ---: | ---: |
-| Logic Utilization (ALMs) | 26,390 | 41,910 | 62.97% |
-| Total Registers | 25,860 | — | — |
-| M10K RAM Blocks | 311 | 553 | 56.24% |
-| Block Memory Bits | 2,460,468 | 5,662,720 | 43.45% |
-| DSP Blocks | 24 | 112 | 21.43% |
+| Logic Utilization (ALMs) | 30,147 | 41,910 | 71.93% |
+| Total Registers | 27,688 | — | — |
+| M10K RAM Blocks | 306 | 553 | 55.33% |
+| Block Memory Bits | 2,443,828 | 5,662,720 | 43.16% |
+| DSP Blocks | 27 | 112 | 24.11% |
 | PLLs | 3 | 6 | 50.00% |
 
 Processor subsystem breakdown:
-- `mc68030_top` (`rtl/cpu/mc68030/`): 6,877.7 ALMs, 27 M10Ks (225,280 bits), 0 DSPs.
-- `mc68882_top` (`rtl/fpu/mc68882/`): 3,211.0 ALMs, 81 M10Ks (717,400 bits), 0 DSPs.
+- `mc68030_top` (`rtl/cpu/mc68030/`): 6,722.4 ALMs, 27 M10Ks (225,280 bits), 0 DSPs.
+- `mc68882_top` (`rtl/fpu/mc68882/`): 7,040.0 ALMs, 76 M10Ks (700,760 bits), 3 DSPs.
 
 ### 4-Corner TimeQuest Timing Summary (0.000 ns TNS)
 
@@ -84,30 +75,30 @@ Closed across all four industrial voltage-temperature corners (Slow 1100mV 100C,
 
 | Clock Domain | Frequency | Worst Setup Slack | Worst Hold Slack | Setup TNS | Hold TNS |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| clk_40 (CPU, FPU, FMC, NuBus, I/O) | 40.000 MHz | +0.212 ns | +0.121 ns | 0.000 ns | 0.000 ns |
-| clk_80 (SDRAM, L2, DDR3 Arb, RPU) | 80.000 MHz | +0.386 ns | +0.164 ns | 0.000 ns | 0.000 ns |
-| clk_vid_100 (Video Pixel Mux) | 100.000 MHz | +0.556 ns | +0.120 ns | 0.000 ns | 0.000 ns |
-| pll_hdmi (1080p60 HDMI Scaler) | 148.500 MHz | +0.333 ns | +0.100 ns | 0.000 ns | 0.000 ns |
-| h2f_user0_clk (HPS sysmem) | 100.000 MHz | +3.585 ns | +0.109 ns | 0.000 ns | 0.000 ns |
-| pll_audio (Audio Out) | 24.576 MHz | +14.102 ns | +0.167 ns | 0.000 ns | 0.000 ns |
-| FPGA_CLK1_50 / FPGA_CLK2_50 | 50.000 MHz | +6.934 ns | +0.120 ns | 0.000 ns | 0.000 ns |
-| Design-Wide Worst-Case | — | +0.212 ns | +0.100 ns | 0.000 ns | 0.000 ns |
+| clk_40 (CPU, FPU, FMC, NuBus, I/O) | 40.000 MHz | +0.026 ns | +0.126 ns | 0.000 ns | 0.000 ns |
+| clk_80 (SDRAM, L2, FPU Div/Sqrt, DDR3 Arb) | 80.000 MHz | +0.445 ns | +0.164 ns | 0.000 ns | 0.000 ns |
+| clk_vid_100 (Video Pixel Mux) | 100.000 MHz | +1.009 ns | +0.079 ns | 0.000 ns | 0.000 ns |
+| pll_hdmi (1080p60 HDMI Scaler) | 148.500 MHz | +0.430 ns | +0.099 ns | 0.000 ns | 0.000 ns |
+| h2f_user0_clk (HPS sysmem) | 100.000 MHz | +4.213 ns | +0.152 ns | 0.000 ns | 0.000 ns |
+| pll_audio (Audio Out) | 24.576 MHz | +12.853 ns | +0.125 ns | 0.000 ns | 0.000 ns |
+| FPGA_CLK1_50 / FPGA_CLK2_50 | 50.000 MHz | +6.066 ns | +0.118 ns | 0.000 ns | 0.000 ns |
+| Design-Wide Worst-Case | — | +0.026 ns | +0.079 ns | 0.000 ns | 0.000 ns |
 
 ## Verification
 
-Verified across Verilator unit and full-system testbenches and real Cyclone V MiSTer hardware:
+Verified across 23 Verilator unit, cycle-accuracy, and full-system testbenches plus real Cyclone V MiSTer hardware:
 
-- Unit and adversarial Verilator suites (`tb/unit/`) covering MC68030 microcode, EU, BIU, PMMU, and Format A/B bus-error exception frames; MC68882 IEEE-754 arithmetic, Packed-Decimal, CORDIC transcendentals, and FSAVE/FRESTORE frames; FMC/L2/RPU/SDRAM/DDR3; OSS/BIU30; dual 65C02 IOPs and ADB; VIA1/RTC/SCC/ASC; 344S0064-C SCSI-DMA and SCSI-2 targets; SWIM and dual FDHD GCR/MFM; and NuBus 8•24 JMFB video.
-- Real-silicon MC68030 test corpus verification (721/721 CPU instruction and exception tests with unmasked CCR and 40/40 on-die PMMU hardware tests, passing in both Verilator and bootable disk runs on Cyclone V hardware).
-- Full Macintosh IIfx ROM POST (#84-#93) and 48 kHz 4-voice ASC BootBeep chord.
+- Unit, adversarial, and cycle-accuracy Verilator suites (`tb/unit/`) covering MC68030 microcode, EU, BIU, PMMU, Format A/B bus-error exception frames, and Chapter 11 instruction/bus cycle timings (21/21 checks); MC68882 IEEE-754 arithmetic, Packed-Decimal, CORDIC transcendentals, FSAVE/FRESTORE frames, and 40 MHz instruction and Conversion Unit overlap cycle timings (41/41 checks); FMC/L2/write-FIFO/RPU/SDRAM/DDR3; OSS/BIU30; dual 65C02 IOPs and ADB; VIA1/RTC/SCC/ASC; SCSI-DMA and SCSI-2 targets; SWIM and dual high-density GCR/MFM floppies; and NuBus 8•24 video.
+- Real-silicon MC68030 test corpus verification (721/721 CPU instruction and exception tests with unmasked CCR, 40/40 on-die PMMU hardware tests, and Format B continue-past bus-error RTE recovery, passing in both Verilator and bootable disk runs on Cyclone V hardware).
+- Full Macintosh IIfx ROM POST (#84-#93) and 48 kHz 4-voice boot chord.
 - System 6.0.7, System 7.1, and System 7.5.5 across 1, 2, 4, 8, and 24 bpp (640x480 to 1152x870), up to 128 MB dual-rank SDRAM, RPU parity On/Off, 24-bit and 32-bit addressing, dual 800 KB GCR and 1.44 MB MFM floppies, AppleCD 300 CD-ROM, and IIfx Serial Switch modes.
-- Apple A/UX 3.0.1bc (SVR2 mc68030) via 32-bit Bus-Master SCSI-DMA and 68030 PMMU demand paging into multi-user CommandShell and 32-bit Finder, including C libm/libc floating-point tests and preemptive fork() FSAVE/FRESTORE context switching.
+- Apple A/UX 3.0.1bc (SVR2 mc68030) via 32-bit Bus-Master SCSI-DMA and 68030 PMMU demand paging into multi-user CommandShell and 32-bit Finder, including native C `cc -O -lm` floating-point compilation and concurrent `fork()` FSAVE/FRESTORE context switching.
 
 ## License and Attribution
 
 Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later); see [LICENSE](LICENSE).
 
 - MC68030 CPU and PMMU (`rtl/cpu/mc68030/`) and MC68882 FPU (`rtl/fpu/mc68882/`): Clean-sheet SystemVerilog (GPL-3.0-or-later) written from Motorola MC68030UM/AD, M68000PM/AD, MC68881UM/AD, and IEEE-754 hardware documentation.
-- VIA 6522 (`rtl/io/via6522.sv`) and Z8530 SCC (`rtl/io/z8530_scc.sv`): Adapted from Gideon Zweijtzer's GPL-2.0-or-later 6522 VIA implementation and open-source GPL-2.0-or-later Z8530 SCC RTL.
+- VIA (`rtl/io/via6522.sv`) and SCC (`rtl/io/z8530_scc.sv`): Adapted from Gideon Zweijtzer's GPL-2.0-or-later VIA implementation and open-source GPL-2.0-or-later SCC RTL.
 - MiSTer framework (`sys/`): Verbatim [MiSTer-devel/Template_MiSTer](https://github.com/MiSTer-devel/Template_MiSTer) framework by Alexey Melnikov (Sorgelig) and contributors.
 - Firmware and media: Users must supply their own legally obtained 512 KB Macintosh IIfx System ROM and operating system disk images.

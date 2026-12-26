@@ -1,3 +1,5 @@
+#include "Viifx_biu30.h"
+#include "Viifx_clocks.h"
 #include "Vnubus_jmfb_824.h"
 #include "verilated.h"
 
@@ -155,16 +157,17 @@ struct TestHarness {
 		step_clk40(10);
 	}
 
-	bool nubus_write(uint32_t addr, uint32_t data, uint8_t be = 0xF) {
+	bool nubus_write(uint32_t addr, uint32_t data, uint8_t be = 0xF, int *ack_cycles_out = nullptr) {
 		dut.slot_req = 1;
 		dut.slot_we = 1;
 		dut.slot_addr = addr & 0xFFFFFF;
 		dut.slot_be = be & 0xF;
 		dut.slot_wdata = data;
 
-		for (int t = 0; t < 200; ++t) {
+		for (int t = 1; t <= 200; ++t) {
 			step_clk40(1);
 			if (dut.slot_ack || dut.slot_berr) {
+				if (ack_cycles_out) *ack_cycles_out = t;
 				bool ok = dut.slot_ack && !dut.slot_berr;
 				dut.slot_req = 0;
 				dut.slot_we = 0;
@@ -177,15 +180,16 @@ struct TestHarness {
 		return false;
 	}
 
-	bool nubus_read(uint32_t addr, uint32_t &data, uint8_t be = 0xF) {
+	bool nubus_read(uint32_t addr, uint32_t &data, uint8_t be = 0xF, int *ack_cycles_out = nullptr) {
 		dut.slot_req = 1;
 		dut.slot_we = 0;
 		dut.slot_addr = addr & 0xFFFFFF;
 		dut.slot_be = be & 0xF;
 
-		for (int t = 0; t < 200; ++t) {
+		for (int t = 1; t <= 200; ++t) {
 			step_clk40(1);
 			if (dut.slot_ack || dut.slot_berr) {
+				if (ack_cycles_out) *ack_cycles_out = t;
 				bool ok = dut.slot_ack && !dut.slot_berr;
 				data = dut.slot_rdata;
 				dut.slot_req = 0;
@@ -306,8 +310,20 @@ void test_chunky_planar_24bpp(TestHarness &tb) {
 	tb.check(tb.nubus_write(0x000A00, 0xFF000000u, 0x8), "Pad-only sub-pixel write");
 
 	uint32_t rdata = 0;
-	tb.check(tb.nubus_read(0x000A00, rdata, 0xF), "Sub-pixel readback");
+	int wr24_cyc = 0, rd24_cyc = 0;
+	tb.check(tb.nubus_write(0x000A04, 0xBB445566u, 0xF, &wr24_cyc), "24-bpp timed write");
+	tb.check(tb.nubus_read(0x000A00, rdata, 0xF, &rd24_cyc), "Sub-pixel readback");
 	tb.check(rdata == 0x00EE2255u, "Sub-pixel R/B/Pad mask mismatch");
+	// Verify synchronous 1:2 clk_40 <-> clk_80 VRAM bridge removed ~8-clk_40 async toggle lag
+	int wr8_cyc = 0, rd8_cyc = 0;
+	tb.check(tb.nubus_write(kRegJmfbCsr, 0x00), "Switch to 8-bpp for timing check");
+	tb.check(tb.nubus_write(0x000100, 0x12345678u, 0xF, &wr8_cyc), "8-bpp timed write");
+	tb.check(tb.nubus_read(0x000100, rdata, 0xF, &rd8_cyc) && rdata == 0x12345678u, "8-bpp timed read");
+	std::printf("    JMFB slot_req->slot_ack clk_40 cycles: 8bpp_wr=%d 8bpp_rd=%d 24bpp_wr=%d 24bpp_rd=%d\n",
+	            wr8_cyc, rd8_cyc, wr24_cyc, rd24_cyc);
+	tb.check(wr8_cyc <= 3 && rd8_cyc <= 4, "Synchronous 1:2 VRAM bridge 8-bpp latency too high");
+	tb.check(wr24_cyc <= 4, "Synchronous 1:2 VRAM bridge 24-bpp write > 4 clk_40 cycles");
+	tb.check(rd24_cyc <= 5, "Synchronous 1:2 VRAM bridge 24-bpp 2-word read > 5 clk_40 cycles");
 }
 
 void test_scanout_and_vbl(TestHarness &tb) {
@@ -376,6 +392,426 @@ void test_scanout_and_vbl(TestHarness &tb) {
 	tb.check(saw_vsync, "SWStatusReg in_vsync (bit 2) not observed");
 }
 
+// Integrated BIU30 + iifx_clocks (ce_10m) + JMFB 8-24 Slot $9 harness
+struct BiuJmfbHarness {
+	Viifx_clocks    clks{"clks"};
+	Viifx_biu30     biu{"biu"};
+	Vnubus_jmfb_824 jmfb{"jmfb"};
+	uint8_t         ddr3_vram[kVramBytes];
+	bool            vcpu_read_pending = false;
+	uint32_t        vcpu_read_word    = 0;
+	bool            inject_slot9_berr = false;
+	int             failures          = 0;
+
+	BiuJmfbHarness() {
+		std::memset(ddr3_vram, 0, sizeof(ddr3_vram));
+		clks.clk_40 = 0;
+		clks.reset  = 1;
+
+		biu.clk_40         = 0;
+		biu.reset          = 1;
+		biu.ce_10m         = 0;
+		biu.reg_cs         = 0;
+		biu.reg_as_n       = 1;
+		biu.reg_ds_n       = 1;
+		biu.reg_rw         = 1;
+		biu.reg_din_d25_24 = 0;
+		biu.cpu_nubus_sel  = 0;
+		biu.cpu_addr       = 0;
+		biu.cpu_siz        = 0;
+		biu.cpu_rw         = 1;
+		biu.cpu_as_n       = 1;
+		biu.cpu_ds_n       = 1;
+		biu.cpu_wdata      = 0;
+		biu.slot9_rdata    = 0;
+		biu.slot9_ack      = 0;
+		biu.slot9_berr     = 0;
+
+		jmfb.clk_80            = 0;
+		jmfb.clk_40            = 0;
+		jmfb.clk_vid_100       = 0;
+		jmfb.reset             = 1;
+		jmfb.cfg_monitor_sense = kMon13_640x480;
+		jmfb.declrom_wr        = 0;
+		jmfb.declrom_addr      = 0;
+		jmfb.declrom_wdata     = 0;
+		jmfb.slot_req          = 0;
+		jmfb.slot_we           = 0;
+		jmfb.slot_addr         = 0;
+		jmfb.slot_be           = 0;
+		jmfb.slot_wdata        = 0;
+		jmfb.vcpu_ack          = 0;
+		jmfb.vcpu_rvalid       = 0;
+		jmfb.vcpu_rdata        = 0;
+		jmfb.vscan_rd_ack      = 0;
+		jmfb.vscan_rd_valid    = 0;
+		jmfb.vscan_rd_data     = 0;
+		wire_comb();
+	}
+
+	void check(bool cond, const char *msg) {
+		if (!cond) {
+			std::printf("FAIL: %s\n", msg);
+			++failures;
+		}
+	}
+
+	void wire_comb() {
+		clks.eval();
+		biu.ce_10m      = (clks.ce >> 14) & 1;
+		biu.slot9_rdata = jmfb.slot_rdata;
+		biu.slot9_ack   = inject_slot9_berr ? 0 : jmfb.slot_ack;
+		biu.slot9_berr  = inject_slot9_berr ? biu.slot9_req : jmfb.slot_berr;
+		biu.eval();
+
+		jmfb.slot_req   = inject_slot9_berr ? 0 : biu.slot9_req;
+		jmfb.slot_we    = biu.slot9_we;
+		jmfb.slot_addr  = biu.slot9_addr;
+		jmfb.slot_be    = biu.slot9_be;
+		jmfb.slot_wdata = biu.slot9_wdata;
+		jmfb.eval();
+
+		biu.slot9_rdata = jmfb.slot_rdata;
+		biu.slot9_ack   = inject_slot9_berr ? 0 : jmfb.slot_ack;
+		biu.slot9_berr  = inject_slot9_berr ? biu.slot9_req : jmfb.slot_berr;
+		biu.eval();
+	}
+
+	void service_ddr3_clk80() {
+		jmfb.vcpu_ack    = 0;
+		jmfb.vcpu_rvalid = 0;
+		if (vcpu_read_pending) {
+			uint64_t q    = 0;
+			uint32_t base = (vcpu_read_word * 8u) & (kVramBytes - 1u);
+			for (int b = 0; b < 8; ++b) {
+				q |= static_cast<uint64_t>(ddr3_vram[base + b]) << ((7 - b) * 8);
+			}
+			jmfb.vcpu_rvalid  = 1;
+			jmfb.vcpu_rdata   = q;
+			vcpu_read_pending = false;
+		} else if (jmfb.vcpu_req) {
+			jmfb.vcpu_ack = 1;
+			uint32_t base = (jmfb.vcpu_word_addr * 8u) & (kVramBytes - 1u);
+			if (jmfb.vcpu_we) {
+				for (int b = 0; b < 8; ++b) {
+					if ((jmfb.vcpu_be >> (7 - b)) & 1) {
+						ddr3_vram[base + b] =
+							static_cast<uint8_t>((jmfb.vcpu_wdata >> ((7 - b) * 8)) & 0xFF);
+					}
+				}
+			} else {
+				vcpu_read_pending = true;
+				vcpu_read_word    = jmfb.vcpu_word_addr;
+			}
+		}
+	}
+
+	// Half-cycle S0/S2/S4: posedge clk_80 + posedge clk_40
+	void half_pos40() {
+		wire_comb();
+		service_ddr3_clk80();
+		clks.clk_40 = 1;
+		biu.clk_40  = 1;
+		jmfb.clk_40 = 1;
+		jmfb.clk_80 = 1;
+		clks.eval();
+		biu.eval();
+		jmfb.eval();
+		wire_comb();
+
+		jmfb.clk_80 = 0;
+		jmfb.eval();
+		wire_comb();
+	}
+
+	// Half-cycle S1/S3/S5: posedge clk_80 + negedge clk_40
+	void half_neg40() {
+		wire_comb();
+		service_ddr3_clk80();
+		clks.clk_40 = 0;
+		biu.clk_40  = 0;
+		jmfb.clk_40 = 0;
+		jmfb.clk_80 = 1;
+		clks.eval();
+		biu.eval();
+		jmfb.eval();
+		wire_comb();
+
+		jmfb.clk_80 = 0;
+		jmfb.eval();
+		wire_comb();
+	}
+
+	void step_clk40(int n = 1) {
+		for (int i = 0; i < n; ++i) {
+			half_pos40();
+			half_neg40();
+		}
+	}
+
+	void reset() {
+		clks.reset = 1;
+		biu.reset  = 1;
+		jmfb.reset = 1;
+		step_clk40(8);
+		clks.reset = 0;
+		biu.reset  = 0;
+		jmfb.reset = 0;
+		step_clk40(4);
+	}
+
+	// Cycle-exact MC68030 asynchronous /DSACK write bus cycle (S0->S1 /AS, S2->S3 /DS)
+	// Returns total clk_40 cycles consumed by the 68030 bus cycle (S0 through S5).
+	bool cpu_nubus_write(uint32_t addr, uint8_t siz, uint32_t wdata, int &bclks_out,
+	                     bool early_ds_s1 = false) {
+		// S0 (clk_40 high): drive A, SIZ, R/W=0
+		biu.cpu_addr      = addr;
+		biu.cpu_siz       = siz & 3;
+		biu.cpu_rw        = 0;
+		biu.cpu_wdata     = wdata;
+		biu.cpu_nubus_sel = 0;
+		biu.cpu_as_n      = 1;
+		biu.cpu_ds_n      = 1;
+		half_pos40();
+
+		// S1 (clk_40 low): assert /AS (and /DS if early_ds_s1, else /DS waits for S2->S3)
+		biu.cpu_nubus_sel = 1;
+		biu.cpu_as_n      = 0;
+		biu.cpu_ds_n      = early_ds_s1 ? 0 : 1;
+		wire_comb();
+		bool dsack_sampled = (!biu.cpu_dsack0_n && !biu.cpu_dsack1_n);
+		bool berr_sampled  = !biu.cpu_berr_n;
+		half_neg40();
+
+		int bclks = 1;
+		bool ok   = false;
+		for (int w = 0; w < 64; ++w) {
+			// S2 / S4 (clk_40 high): if /DSACK or /BERR was sampled on prior falling edge, enter S4->S5
+			half_pos40();
+			++bclks;
+			if (dsack_sampled || berr_sampled) {
+				ok = dsack_sampled && !berr_sampled;
+				// S5 (clk_40 low): negate /AS and /DS at end of S5
+				half_neg40();
+				biu.cpu_nubus_sel = 0;
+				biu.cpu_as_n      = 1;
+				biu.cpu_ds_n      = 1;
+				biu.cpu_rw        = 1;
+				biu.cpu_addr      = 0;
+				biu.cpu_wdata     = 0;
+				wire_comb();
+				bclks_out = bclks;
+				return ok;
+			}
+			// S2->S3 / Sw_odd (clk_40 low): assert /DS on S2->S3 falling edge & sample /DSACK
+			biu.cpu_ds_n = 0;
+			wire_comb();
+			dsack_sampled = (!biu.cpu_dsack0_n && !biu.cpu_dsack1_n);
+			berr_sampled  = !biu.cpu_berr_n;
+			half_neg40();
+		}
+		biu.cpu_nubus_sel = 0;
+		biu.cpu_as_n      = 1;
+		biu.cpu_ds_n      = 1;
+		biu.cpu_rw        = 1;
+		wire_comb();
+		bclks_out = bclks;
+		return false;
+	}
+
+	// Cycle-exact MC68030 asynchronous /DSACK read bus cycle (S0->S1 /AS & /DS)
+	bool cpu_nubus_read(uint32_t addr, uint8_t siz, uint32_t &rdata_out, int &bclks_out) {
+		biu.cpu_addr      = addr;
+		biu.cpu_siz       = siz & 3;
+		biu.cpu_rw        = 1;
+		biu.cpu_nubus_sel = 0;
+		biu.cpu_as_n      = 1;
+		biu.cpu_ds_n      = 1;
+		half_pos40();
+
+		// S1: assert /AS and /DS
+		biu.cpu_nubus_sel = 1;
+		biu.cpu_as_n      = 0;
+		biu.cpu_ds_n      = 0;
+		wire_comb();
+		bool dsack_sampled = (!biu.cpu_dsack0_n && !biu.cpu_dsack1_n);
+		bool berr_sampled  = !biu.cpu_berr_n;
+		half_neg40();
+
+		int bclks = 1;
+		for (int w = 0; w < 64; ++w) {
+			half_pos40();
+			++bclks;
+			if (dsack_sampled || berr_sampled) {
+				rdata_out = biu.cpu_rdata;
+				bool ok   = dsack_sampled && !berr_sampled;
+				half_neg40();
+				biu.cpu_nubus_sel = 0;
+				biu.cpu_as_n      = 1;
+				biu.cpu_ds_n      = 1;
+				wire_comb();
+				bclks_out = bclks;
+				return ok;
+			}
+			dsack_sampled = (!biu.cpu_dsack0_n && !biu.cpu_dsack1_n);
+			berr_sampled  = !biu.cpu_berr_n;
+			half_neg40();
+		}
+		biu.cpu_nubus_sel = 0;
+		biu.cpu_as_n      = 1;
+		biu.cpu_ds_n      = 1;
+		wire_comb();
+		bclks_out = bclks;
+		return false;
+	}
+
+	// Synchronous /STERM read of BIU30 status register ($50F1_8000, D25:24 = last_tm)
+	uint8_t cpu_read_biu_status(int &bclks_out) {
+		biu.reg_cs   = 0;
+		biu.reg_as_n = 1;
+		biu.reg_ds_n = 1;
+		biu.reg_rw   = 1;
+		half_pos40();
+
+		biu.reg_cs   = 1;
+		biu.reg_as_n = 0;
+		biu.reg_ds_n = 0;
+		wire_comb();
+		half_neg40();
+
+		int bclks  = 1;
+		uint8_t tm = 0;
+		for (int w = 0; w < 32; ++w) {
+			bool pre_sterm = !biu.reg_sterm_n;
+			tm             = biu.reg_dout_d25_24 & 3;
+			half_pos40();
+			++bclks;
+			half_neg40();
+			if (pre_sterm) break;
+		}
+		biu.reg_cs   = 0;
+		biu.reg_as_n = 1;
+		biu.reg_ds_n = 1;
+		wire_comb();
+		bclks_out = bclks;
+		return tm;
+	}
+};
+
+void test_biu30_posted_write_and_pacing(TestHarness &tb) {
+	std::printf("[5/6] BIU30 1-LW posted Slot $9 write latency & 10 MHz NuBus pacing test...\n");
+	BiuJmfbHarness h;
+	h.reset();
+
+	// 1st posted write (S2->S3 /DS): must release 68030 in 4 clk_40 cycles (3 clk_40 with S1 /DS)
+	int cyc_first_s2 = 0;
+	bool ok1 = h.cpu_nubus_write(0xF9000000u, 0, 0x11223344u, cyc_first_s2, false);
+	h.check(ok1 && cyc_first_s2 == 4, "1st posted Slot $9 write (S2->S3 /DS) != 4 clk_40 cycles");
+
+	h.step_clk40(10); // let background posted write finish completely
+	int cyc_first_s1 = 0;
+	bool ok1_s1 = h.cpu_nubus_write(0xF9000004u, 0, 0x55667788u, cyc_first_s1, true);
+	h.check(ok1_s1 && cyc_first_s1 == 3, "1st posted Slot $9 write (S1 /DS) != 3 clk_40 cycles");
+	h.step_clk40(10);
+
+	// Back-to-back posted writes: 1st write completes in 4 clk_40 cycles, subsequent writes
+	// pace to authentic 10 MHz NuBus (>= 2 x ce_10m = 8 clk_40 cycles per NuBus transaction)!
+	int b2b_cyc[4] = {0, 0, 0, 0};
+	for (int i = 0; i < 4; ++i) {
+		bool ok = h.cpu_nubus_write(0xF9000100u + i * 4u, 0, 0xA0000000u | i, b2b_cyc[i], false);
+		h.check(ok, "Back-to-back posted Slot $9 write failed");
+	}
+	std::printf("    BIU30+JMFB MC68030 bus clk_40 cycles: 1st_wr(S1_DS)=%d 1st_wr(S2_DS)=%d b2b=[%d,%d,%d,%d]\n",
+	            cyc_first_s1, cyc_first_s2, b2b_cyc[0], b2b_cyc[1], b2b_cyc[2], b2b_cyc[3]);
+	h.check(b2b_cyc[0] == 4, "1st write in back-to-back burst != 4 clk_40 cycles");
+	h.check(b2b_cyc[1] == 8 && b2b_cyc[2] == 8 && b2b_cyc[3] == 8,
+	        "Back-to-back posted Slot $9 writes not paced to 8 clk_40 cycles (2x ce_10m)");
+
+	// Local BIU30 status read ($50F1_8000) immediately after a posted write must wait
+	// until the in-flight posted write finishes and reflect accurate last_tm!
+	h.step_clk40(10);
+	int wr_c = 0, st_c = 0;
+	h.check(h.cpu_nubus_write(0xF9000200u, 0, 0xCAFEBABEu, wr_c, false) && wr_c == 4,
+	        "Posted write before status check");
+	uint8_t tm_ok = h.cpu_read_biu_status(st_c);
+	h.check(tm_ok == 0 && st_c > 2,
+	        "BIU30 reg_cs status read did not wait for in-flight posted write");
+
+	// Injected slave BERR on posted write: CPU write still posts immediately, then status read
+	// waits for background completion and reports last_tm == 2'b10!
+	h.step_clk40(4);
+	h.inject_slot9_berr = true;
+	h.check(h.cpu_nubus_write(0xF9000204u, 0, 0xBAD0BEEFu, wr_c, false) && wr_c == 4,
+	        "Posted write with background BERR should still release CPU in 4 clk_40");
+	uint8_t tm_berr = h.cpu_read_biu_status(st_c);
+	h.inject_slot9_berr = false;
+	h.check(tm_berr == 2 && st_c > 2,
+	        "BIU30 reg_cs status read after posted-write BERR did not return last_tm=2'b10");
+
+	// Slot $0 immediate /BERR (last_tm = 2'b01) and empty-slot 4x ce_10m timeout /BERR (last_tm = 2'b10)
+	uint32_t dummy = 0;
+	int err_c = 0;
+	bool s0_ok = h.cpu_nubus_read(0xF0000000u, 0, dummy, err_c);
+	int tm_c = 0;
+	h.check(!s0_ok && err_c <= 3 && h.cpu_read_biu_status(tm_c) == 1,
+	        "Slot $0 immediate /BERR or last_tm=2'b01 broken");
+
+	bool empty_ok = h.cpu_nubus_read(0xFA000000u, 0, dummy, err_c);
+	h.check(!empty_ok && err_c >= 14 && h.cpu_read_biu_status(tm_c) == 2,
+	        "Empty NuBus slot 4x ce_10m timeout /BERR or last_tm=2'b10 broken");
+
+	tb.failures += h.failures;
+}
+
+void test_biu30_raw_coherency_8bpp_and_24bpp(TestHarness &tb) {
+	std::printf("[6/6] BIU30 + JMFB strict read-after-posted-write coherency (8-bpp & 24-bpp)...\n");
+	BiuJmfbHarness h;
+	h.reset();
+
+	int cyc = 0;
+	uint32_t rd = 0;
+
+	// 1. 8-bpp Linear VRAM mode (JMFBCSR[2] = 0): immediate read after posted write + sub-word lanes
+	h.check(h.cpu_nubus_write(0xF9000000u + kRegJmfbCsr, 0, 0x00000000u, cyc), "Set 8-bpp mode");
+	h.step_clk40(8);
+	for (uint32_t i = 0; i < 8; ++i) {
+		uint32_t addr = 0xF9001000u + i * 4u;
+		uint32_t val  = 0x13579BDFu ^ (i * 0x11111111u);
+		h.check(h.cpu_nubus_write(addr, 0, val, cyc) && cyc == 4, "8-bpp posted write");
+		// Issue read on the VERY NEXT clk_40 cycle while posted write is still in flight!
+		h.check(h.cpu_nubus_read(addr, 0, rd, cyc) && rd == val,
+		        "8-bpp immediate read-after-posted-write mismatch");
+	}
+	// Sub-word byte (siz=1) and word (siz=2) posted writes followed immediately by longword readback
+	h.check(h.cpu_nubus_write(0xF9001000u, 0, 0x11223344u, cyc), "8-bpp base long write");
+	h.check(h.cpu_nubus_write(0xF9001001u, 1, 0x99999999u, cyc), "8-bpp byte +1 posted write");
+	h.check(h.cpu_nubus_write(0xF9001002u, 2, 0xAABBAABBu, cyc), "8-bpp word +2 posted write");
+	h.check(h.cpu_nubus_read(0xF9001000u, 0, rd, cyc) && rd == 0x1199AABBu,
+	        "8-bpp sub-word posted writes + immediate readback mismatch");
+
+	// 2. 24-bpp Chunky-Planar VRAM mode (JMFBCSR[2] = 1): immediate read after posted write
+	h.check(h.cpu_nubus_write(0xF9000000u + kRegJmfbCsr, 0, 0x00000004u, cyc), "Set 24-bpp mode");
+	const uint32_t px24[8] = {
+		0xFF102030u, 0xAA405060u, 0x55708090u, 0xCC112233u,
+		0x99445566u, 0x77778899u, 0x33AABBCCu, 0x11DDEEFFu
+	};
+	for (uint32_t i = 0; i < 8; ++i) {
+		uint32_t addr = 0xF9000A00u + i * 4u;
+		h.check(h.cpu_nubus_write(addr, 0, px24[i], cyc), "24-bpp posted write");
+		// Immediate read-after-posted-write across 2-word chunky-planar DDR3 transactions!
+		h.check(h.cpu_nubus_read(addr, 0, rd, cyc) && rd == (px24[i] & 0x00FFFFFFu),
+		        "24-bpp immediate read-after-posted-write mismatch");
+	}
+	// Sub-pixel byte posted writes (Red +1, Blue +3, Pad +0 ignored) + immediate readback
+	h.check(h.cpu_nubus_write(0xF9000A01u, 1, 0xEEEEEEEEu, cyc), "24-bpp Red byte posted write");
+	h.check(h.cpu_nubus_write(0xF9000A03u, 1, 0x55555555u, cyc), "24-bpp Blue byte posted write");
+	h.check(h.cpu_nubus_write(0xF9000A00u, 1, 0xFFFFFFFFu, cyc), "24-bpp Pad byte posted write");
+	h.check(h.cpu_nubus_read(0xF9000A00u, 0, rd, cyc) && rd == 0x00EE2055u,
+	        "24-bpp sub-pixel posted write + immediate readback mismatch");
+
+	tb.failures += h.failures;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -387,6 +823,8 @@ int main(int argc, char **argv) {
 	test_monitor_sense(tb);
 	test_chunky_planar_24bpp(tb);
 	test_scanout_and_vbl(tb);
+	test_biu30_posted_write_and_pacing(tb);
+	test_biu30_raw_coherency_8bpp_and_24bpp(tb);
 
 	if (tb.failures == 0) {
 		std::printf("PASS: all nubus_jmfb_824 adversarial tests passed\n");

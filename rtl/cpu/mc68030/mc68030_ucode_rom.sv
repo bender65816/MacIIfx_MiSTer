@@ -499,6 +499,9 @@ module mc68030_ucode_rom
 				SEQ_DISPATCH_EXEC: upc_normal_next = dec_entry.exec_uaddr;
 				SEQ_CALL:          upc_normal_next = eff_cond ? uword_cur.target_upc : (upc_q + 11'd1);
 				SEQ_RET:           upc_normal_next = eff_cond ? uret0_q              : (upc_q + 11'd1);
+				SEQ_FAULT_FRAME:   upc_normal_next = (uword_cur.imm16[15:11] == 5'b11001)
+				                                   ? fault_target_upc
+				                                   : (eff_cond ? uword_cur.target_upc : (upc_q + 11'd1));
 				default:           upc_normal_next = eff_cond ? uword_cur.target_upc : (upc_q + 11'd1);
 			endcase
 		end

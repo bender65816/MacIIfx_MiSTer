@@ -321,7 +321,10 @@ package mc68030_pkg;
 		COND_PMMU_LONG_DESC = 5'd25, // Current table/page descriptor is 8-byte Long format
 		COND_BF_MEM_5B      = 5'd26, // Memory bitfield spans 5 bytes ((bit_off + width) > 32)
 		COND_RTE_FMT_SHORT  = 5'd27, // Frame format == $0 or $1
-		COND_RTE_FMT_LONG   = 5'd28  // Frame format == $A or $B
+		COND_RTE_FMT_LONG   = 5'd28, // Frame format == $A or $B
+		COND_CIR_BIT        = 5'd29, // CIR response bit test (imm[1:0]: 0=DR, 1=TF, 2=DR|(rem==0), 3=PC)
+		COND_CP_MORE        = 5'd30, // Coprocessor operand bytes remaining after chunk
+		COND_CIR_AGAIN      = 5'd31  // Coprocessor service requires CIR_RESPONSE re-poll (CA=1 or T1 trace)
 	} cond_sel_t;
 
 	// Entry Decode M10K Entry (36 bits -> fits 2048 x 36b in 8 M10Ks)

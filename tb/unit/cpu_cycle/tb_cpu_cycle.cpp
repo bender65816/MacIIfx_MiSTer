@@ -337,6 +337,65 @@ int main(int argc, char **argv) {
 		a.w16(0xD280u);                 // ADD.L D0, D1 (overlaps with posted write!)
 	});
 
+	// 13) Re-enable I-cache + D-cache + WA for memory-<ea>, branch, call/return, and full-ext benchmarks
+	cb.move_l_imm_dn(4, 0x00003919u); // EI + CI + IBE + ED + CD + DBE + WA
+	cb.movec_to_cacr(4);
+	cb.movea_l_imm(0, DATA_BASE + 0x80u);
+	cb.movea_l_imm(1, DATA_BASE + 0x90u);
+
+	// ADD.L (A0), D1 (cached D$ hit)
+	emit_timed_loop(cb, RESULTS_BASE + 0x48u, 16, [](AsmBuf &a) {
+		a.w16(0xD290u); // ADD.L (A0), D1
+	});
+
+	// MOVE.L (A0), D1 (cached D$ hit)
+	emit_timed_loop(cb, RESULTS_BASE + 0x4Cu, 16, [](AsmBuf &a) {
+		a.w16(0x2210u); // MOVE.L (A0), D1
+	});
+
+	// MOVE.L D1, (A0) (cached WA D$ hit + posted write)
+	emit_timed_loop(cb, RESULTS_BASE + 0x50u, 16, [](AsmBuf &a) {
+		a.w16(0x2081u); // MOVE.L D1, (A0)
+	});
+
+	// MOVE.L (A0)+, (A1)+ / MOVE.L -(A1), -(A0) block copy (4 fwd + 4 rev = 8 moves/iter)
+	emit_timed_loop(cb, RESULTS_BASE + 0x54u, 1, [](AsmBuf &a) {
+		for (int k = 0; k < 4; k++) a.w16(0x22D8u); // MOVE.L (A0)+, (A1)+
+		for (int k = 0; k < 4; k++) a.w16(0x2121u); // MOVE.L -(A1), -(A0)
+	});
+
+	// BEQ.S not-taken (emit_timed_loop's MOVEQ #99, D7 sets Z=0, preserved across DBRA)
+	emit_timed_loop(cb, RESULTS_BASE + 0x58u, 16, [](AsmBuf &a) {
+		a.w16(0x6702u); // BEQ.S $+4 (falls through when Z=0; would hit ILLEGAL if taken on odd slot)
+	});
+	cb.nop(); // guard word for last BEQ.S $+4 target offset
+
+	// BNE.S taken (Z=0 preserved across DBRA)
+	cb.moveq(0, 1); // Z = 0
+	emit_timed_loop(cb, RESULTS_BASE + 0x5Cu, 16, [](AsmBuf &a) {
+		a.w16(0x6602u); // BNE.S $+4 (jumps over ILLEGAL word)
+		a.w16(0x4AFCu); // skipped if branch is taken
+	});
+
+	// JSR (A2) + RTS pair (subroutine sits immediately before loop in same 256B I-cache region)
+	uint32_t skip_sub = cb.pc();
+	cb.w16(0x6002u); // BRA.S +2 over RTS
+	uint32_t sub_rts_pc = cb.pc();
+	(void)skip_sub;
+	cb.w16(0x4E75u); // RTS
+	cb.movea_l_imm(2, sub_rts_pc);
+	emit_timed_loop(cb, RESULTS_BASE + 0x60u, 8, [](AsmBuf &a) {
+		a.w16(0x4E92u); // JSR (A2) -> RTS
+	});
+
+	// Full-extension scaled index MOVE.L (16, A0, D2.L*4), D1 (A0 + 16 + 2*4 = DATA_BASE + 0x98)
+	cb.moveq(2, 2);
+	emit_timed_loop(cb, RESULTS_BASE + 0x64u, 8, [](AsmBuf &a) {
+		a.w16(0x2230u); // MOVE.L (bd,A0,Xn), D1
+		a.w16(0x2D20u); // Full ext: D2.L * 4, BS=0, IS=0, BD=word (10), I/IS=000
+		a.w16(0x0010u); // bd16 = +16
+	});
+
 	cb.finish_ok();
 	h.load_code(cb);
 	h.reset_cpu(CODE_BASE);
@@ -379,6 +438,14 @@ int main(int argc, char **argv) {
 		{"MOVEM.L rd (D$ hit)",    0x3Cu,  8, 100, 12.0, 4.0},
 		{"MOVEM.L rd (STERM)",     0x40u,  8, 100, 12.0, 4.0},
 		{"MOVEM.L wr+ADD overlap", 0x44u,  8, 100, 12.0, 6.0},
+		{"ADD.L (A0),D1 (D$ hit)", 0x48u, 16, 100,  4.0, 1.5},
+		{"MOVE.L (A0),D1 (D$ hit)",0x4Cu, 16, 100,  4.0, 1.5},
+		{"MOVE.L D1,(A0) (posted)",0x50u, 16, 100,  4.0, 1.5},
+		{"MOVE.L (A0)+,(A1)+ blk", 0x54u,  8, 100,  7.0, 1.5},
+		{"BEQ.S not-taken (I$)",   0x58u, 16, 100,  4.0, 0.5},
+		{"BNE.S taken (I$)",       0x5Cu, 16, 100,  6.0, 1.5},
+		{"JSR (A2) + RTS pair",    0x60u,  8, 100, 15.0, 2.0},
+		{"MOVE.L (16,A0,D2.L*4)",  0x64u,  8, 100, 10.0, 2.0},
 	};
 
 	std::printf("\nInstruction timing (net BCLKs/op after subtracting empty loop %u BCLKs):\n", base_total);
