@@ -335,6 +335,90 @@ module mc68882_apu
 	                           : ((cmd_opmode_q == 7'h18) ? 1'b0
 	                           : ((cmd_opmode_q == 7'h1A) ? ~rdata_src80_w[79] : rdata_src80_w[79])));
 
+	logic        fast_r2m_q;
+	logic        fast_r2m_ok_w, fast_r2m_inex_w;
+	logic [31:0] fast_r2m_w0_w, fast_r2m_w1_w, fast_r2m_w2_w;
+	always_comb begin
+		logic        s_w, rem11_nz_w, rem40_nz_w, inc_dbl_w, inc_sgl_w, carry_dbl_w, carry_sgl_w;
+		logic [51:0] frac52_w;
+		logic [22:0] frac23_w;
+		logic [10:0] ed11_w;
+		logic  [7:0] es8_w;
+
+		s_w         = rdata_src80_w[79];
+		rem11_nz_w  = (fast_rr_m64_w[10:0] != 11'd0);
+		rem40_nz_w  = (fast_rr_m64_w[39:0] != 40'd0);
+		case (fpcr_rnd_mode_q)
+			RND_NEAR: begin
+				inc_dbl_w = fast_rr_m64_w[10] && ((fast_rr_m64_w[9:0]  != 10'd0) || fast_rr_m64_w[11]);
+				inc_sgl_w = fast_rr_m64_w[39] && ((fast_rr_m64_w[38:0] != 39'd0) || fast_rr_m64_w[40]);
+			end
+			RND_ZERO: begin
+				inc_dbl_w = 1'b0;
+				inc_sgl_w = 1'b0;
+			end
+			RND_MINF: begin
+				inc_dbl_w = s_w && rem11_nz_w;
+				inc_sgl_w = s_w && rem40_nz_w;
+			end
+			default: begin
+				inc_dbl_w = !s_w && rem11_nz_w;
+				inc_sgl_w = !s_w && rem40_nz_w;
+			end
+		endcase
+
+		{carry_dbl_w, frac52_w} = {1'b0, fast_rr_m64_w[62:11]} + {52'd0, inc_dbl_w};
+		{carry_sgl_w, frac23_w} = {1'b0, fast_rr_m64_w[62:40]} + {23'd0, inc_sgl_w};
+		ed11_w                  = (fast_rr_e15_w[10:0] + 11'h400) + {10'd0, carry_dbl_w};
+		es8_w                   = (fast_rr_e15_w[7:0]  + 8'h80)   + {7'd0,  carry_sgl_w};
+
+		fast_r2m_ok_w   = 1'b0;
+		fast_r2m_inex_w = 1'b0;
+		fast_r2m_w0_w   = {s_w, fast_rr_e15_w, 16'd0};
+		fast_r2m_w1_w   = fast_rr_m64_w[63:32];
+		fast_r2m_w2_w   = fast_rr_m64_w[31:0];
+
+		if (fast_r2m_q) begin
+			case (cmd_fmt_q)
+				FMT_EXT: begin
+					fast_r2m_ok_w = fast_rr_zero_w || fast_rr_norm_w || fast_rr_inf_w || fast_rr_qnan_w;
+				end
+				FMT_DOUBLE: begin
+					fast_r2m_ok_w   = fast_rr_zero_w || fast_rr_inf_w || fast_rr_qnan_w ||
+					                  (fast_rr_norm_w && (fast_rr_e15_w >= 15'd15361) && (fast_rr_e15_w <= 15'd17405));
+					fast_r2m_inex_w = fast_rr_norm_w && rem11_nz_w;
+					if (fast_rr_zero_w) begin
+						fast_r2m_w1_w = {s_w, 11'h000, 20'd0};
+						fast_r2m_w2_w = 32'd0;
+					end else if (fast_rr_inf_w) begin
+						fast_r2m_w1_w = {s_w, 11'h7FF, 20'd0};
+						fast_r2m_w2_w = 32'd0;
+					end else if (fast_rr_qnan_w) begin
+						fast_r2m_w1_w = {s_w, 11'h7FF, 1'b1, fast_rr_m64_w[61:43]};
+						fast_r2m_w2_w = fast_rr_m64_w[42:11];
+					end else begin
+						fast_r2m_w1_w = {s_w, ed11_w, frac52_w[51:32]};
+						fast_r2m_w2_w = frac52_w[31:0];
+					end
+				end
+				FMT_SINGLE: begin
+					fast_r2m_ok_w   = fast_rr_zero_w || fast_rr_inf_w || fast_rr_qnan_w ||
+					                  (fast_rr_norm_w && (fast_rr_e15_w >= 15'd16257) && (fast_rr_e15_w <= 15'd16509));
+					fast_r2m_inex_w = fast_rr_norm_w && rem40_nz_w;
+					if (fast_rr_zero_w)
+						fast_r2m_w1_w = {s_w, 8'h00, 23'd0};
+					else if (fast_rr_inf_w)
+						fast_r2m_w1_w = {s_w, 8'hFF, 23'd0};
+					else if (fast_rr_qnan_w)
+						fast_r2m_w1_w = {s_w, 8'hFF, 1'b1, fast_rr_m64_w[61:40]};
+					else
+						fast_r2m_w1_w = {s_w, es8_w, frac23_w[22:0]};
+				end
+				default: ;
+			endcase
+		end
+	end
+
 	wire        fast_loop_q       = fmod_fast_q || mul_fast_q || div_fast_q || sqrt_fast_q || cordic_fast_q;
 	wire        mul_fast_cand_w   = urom_ctrl.is_mul_step_s0 && (loop_cnt_q == 7'd75);
 	wire        div_fast_cand_w   = (urom_word.apu_op == 6'd20) && urom_ctrl.is_step0 && (loop_cnt_q == 7'd75);
@@ -346,7 +430,7 @@ module mc68882_apu
 	wire        cordic_fast_done_w= cordic_fast_q && cordic_ph_q && (loop_cnt_q == 7'd0);
 
 	// MC68881UM/AD Section 8 Tail Cycle-Accuracy Pacer gate (holds at APU_SETUP before WRITE_T0/T1/CC/DONE)
-	wire pacer_gate_w = fast_fmovecr_q || fast_rr_ok_w ||
+	wire pacer_gate_w = fast_fmovecr_q || fast_rr_ok_w || fast_r2m_ok_w ||
 	                    (!t_written_q && (urom_ctrl.is_write_t0 || urom_ctrl.is_write_t1)) ||
 	                    (urom_word.apu_op == 6'd38) || (urom_word.apu_op == 6'd39) ||
 	                    ((cmd_kind_q == FPU_CMD_REG_TO_MEM) && (urom_word.seq_op == FSEQ_DONE));
@@ -360,9 +444,10 @@ module mc68882_apu
 	wire fast_fmovecr_done_w  = apu_active_w && (state_q == APU_EXEC)  && fast_fmovecr_q;
 	wire fast_rr_setup_w      = apu_active_w && (state_q == APU_SETUP) && !tail_hold_w && fast_rr_ok_w;
 	wire fast_rr_done_w       = apu_active_w && (state_q == APU_EXEC)  && (fast_fmove_rr_q || fast_mem_fmove_q);
-	wire fast_imm_op_q        = fast_fmovecr_q || fast_fmove_rr_q || fast_mem_fmove_q;
+	wire fast_r2m_setup_w     = apu_active_w && (state_q == APU_SETUP) && !tail_hold_w && fast_r2m_ok_w;
+	wire fast_imm_op_q        = fast_fmovecr_q || fast_fmove_rr_q || fast_mem_fmove_q || fast_r2m_q;
 	wire exec_step_w          = apu_active_w && (state_q == APU_EXEC)  && !fast_imm_op_q;
-	wire setup_step_w         = apu_active_w && (state_q == APU_SETUP) && !tail_hold_w && !short_op_w && !fast_fmovecr_q && !fast_rr_ok_w;
+	wire setup_step_w         = apu_active_w && (state_q == APU_SETUP) && !tail_hold_w && !short_op_w && !fast_fmovecr_q && !fast_rr_ok_w && !fast_r2m_ok_w;
 	wire exec_fin_w           = exec_step_w && (
 	                            fmod_fast_q   ? fmod_done_q :
 	                            mul_fast_q    ? mul_fast_done_w :
@@ -372,9 +457,9 @@ module mc68882_apu
 	logic [2:0] rnd_res_cls;
 	logic       rnd_need_renorm;
 	logic       sgl_dbl_cap_w;
-	wire substep_advance_w = apu_active_w && !fast_imm_op_q && (((state_q == APU_SETUP) && !tail_hold_w && !fast_rr_ok_w && short_op_w && !ret_hold_w) || exec_fin_w);
+	wire substep_advance_w = apu_active_w && !fast_imm_op_q && (((state_q == APU_SETUP) && !tail_hold_w && !fast_rr_ok_w && !fast_r2m_ok_w && short_op_w && !ret_hold_w) || exec_fin_w);
 	wire urom_adv_pred_w   = apu_active_w && !fast_imm_op_q && !fmod_fast_q &&
-	                         (((state_q == APU_SETUP) && !tail_hold_w && !fast_rr_ok_w && short_op_w && !ret_hold_w) ||
+	                         (((state_q == APU_SETUP) && !tail_hold_w && !fast_rr_ok_w && !fast_r2m_ok_w && short_op_w && !ret_hold_w) ||
 	                          (exec_step_w && (
 	                              mul_fast_q    ? mul_fast_done_w :
 	                              div_fast_q    ? div_fast_done_w :
@@ -521,12 +606,15 @@ module mc68882_apu
 	                      ? pow10_idx_q : bcd_ndig_q;
 	assign bcd_idx_m1_w   = bcd_idx_base_w - 5'd1;
 
-	assign raddr_a_comb = urom_ctrl.is_ph_m1 ? apu_raddr_a_q
-	                    : (a_is_spec_w ? raddr_a_spec_w : {1'b0, urom_word.a_sel});
+	assign raddr_a_comb = (upc_q == 11'h00D) ? {5'd0, cmd_dst_fp_q}
+	                    : (urom_ctrl.is_ph_m1 ? apu_raddr_a_q
+	                    : (a_is_spec_w ? raddr_a_spec_w : {1'b0, urom_word.a_sel}));
 	always_comb begin
 		if (!busy_q) begin
 			raddr_b_comb = (urom_word.b_sel == 7'd24) ? {5'd0, cmd_src_fp_q}
 			             : {1'b0, urom_word.b_sel};
+		end else if (upc_q == 11'h00D) begin
+			raddr_b_comb = {5'd0, cmd_dst_fp_q};
 		end else begin
 			case (urom_ctrl.b_addr_mode)
 				4'd1:    raddr_b_comb = {5'd0, cmd_src_fp_q};
@@ -554,6 +642,8 @@ module mc68882_apu
 	wire fast_fmove_rr_launch_w  = (cmd_kind == FPU_CMD_REG_OP) && (fpcr_rnd_prec == PREC_EXT) &&
 	                               ((cmd_opmode == 7'h00) || (cmd_opmode == 7'h18) || (cmd_opmode == 7'h1A));
 	wire fast_mem_fmove_launch_w = (cmd_kind == FPU_CMD_MEM_OP) && (fpcr_rnd_prec == PREC_EXT) && (cmd_opmode == 7'h00) &&
+	                               ((cmd_fmt == FMT_SINGLE) || (cmd_fmt == FMT_DOUBLE) || (cmd_fmt == FMT_EXT));
+	wire fast_r2m_launch_w       = (cmd_kind == FPU_CMD_REG_TO_MEM) && fpcr_exc_en_zero &&
 	                               ((cmd_fmt == FMT_SINGLE) || (cmd_fmt == FMT_DOUBLE) || (cmd_fmt == FMT_EXT));
 	wire is_monadic_launch_w     = !(((cmd_opmode[6:0] >= 7'h20) && (cmd_opmode[6:0] <= 7'h28)) || (cmd_opmode[6:0] == 7'h38));
 	wire is_monadic_op_w         = !(((cmd_opmode_q[6:0] >= 7'h20) && (cmd_opmode_q[6:0] <= 7'h28)) || (cmd_opmode_q[6:0] == 7'h38));
@@ -740,9 +830,10 @@ module mc68882_apu
 
 	logic [87:0] mem_unp88_w;
 	always_comb begin
-		logic sgl_imp, dbl_imp;
-		sgl_imp = (cmd_mem_hi32_q[30:23] != 8'h00);
-		dbl_imp = (cmd_mem_hi32_q[30:20] != 11'h000);
+		logic sgl_imp, dbl_imp, dbl_norm;
+		sgl_imp  = (cmd_mem_hi32_q[30:23] != 8'h00);
+		dbl_imp  = (cmd_mem_hi32_q[30:20] != 11'h000);
+		dbl_norm = dbl_imp && (cmd_mem_hi32_q[30:20] != 11'h7FF);
 		if (ld_m64_mode_q == 2'd1) begin
 			mem_unp88_w = {2'b00, cmd_mem_hi32_q[3:0], cmd_mem_w1_q, cmd_mem_w2_q, 18'd0};
 		end else if (ld_m64_mode_q == 2'd2) begin
@@ -750,7 +841,9 @@ module mc68882_apu
 		end else begin
 			case (cmd_fmt_q)
 				FMT_SINGLE: mem_unp88_w = {2'b00, sgl_imp, cmd_mem_hi32_q[22:0], 62'd0};
-				FMT_DOUBLE: mem_unp88_w = {13'd0, dbl_imp, cmd_mem_hi32_q[19:0], cmd_mem_w1_q, 22'd0};
+				FMT_DOUBLE: mem_unp88_w = dbl_norm
+				                        ? {2'b00, 1'b1, cmd_mem_hi32_q[19:0], cmd_mem_w1_q, 33'd0}
+				                        : {13'd0, dbl_imp, cmd_mem_hi32_q[19:0], cmd_mem_w1_q, 22'd0};
 				FMT_LONG:   mem_unp88_w = {2'b00, cmd_mem_hi32_q, 54'd0};
 				FMT_WORD:   mem_unp88_w = {2'b00, {16{int_sign_w}}, cmd_mem_hi32_q[31:16], 54'd0};
 				FMT_BYTE:   mem_unp88_w = {2'b00, {24{int_sign_w}}, cmd_mem_hi32_q[31:24], 54'd0};
@@ -1375,7 +1468,9 @@ module mc68882_apu
 			7'd5:  cond_base_w = !(cmd_fmt_q == FMT_PACKED || cmd_fmt_q == FMT_PACKDY);
 			7'd6:  cond_base_w = !(cmd_fmt_q == FMT_PACKED || cmd_fmt_q == FMT_PACKDY) &&
 			                     (mem_unpack_cls == CLS_NORM) &&
-			                     !(cmd_fmt_q == FMT_SINGLE && cmd_mem_hi32_q[30:23] != 8'd0);
+			                     !((cmd_fmt_q == FMT_SINGLE && cmd_mem_hi32_q[30:23] != 8'd0) ||
+			                       (cmd_fmt_q == FMT_DOUBLE && cmd_mem_hi32_q[30:20] != 11'd0 && cmd_mem_hi32_q[30:20] != 11'h7FF) ||
+			                       (cmd_fmt_q == FMT_EXT    && cmd_mem_w1_q[31]));
 			7'd7:  cond_base_w = (!aux_flag_q && alu_bit86) || (aux_flag_q && sticky_q);
 			7'd8:  cond_base_w = pow10_mask_q[0];
 			7'd9:  cond_base_w = (cls_a == CLS_NORM) && (cls_b == CLS_NORM);
@@ -1448,8 +1543,12 @@ module mc68882_apu
 	wire  [10:0] disp_upc_w = (cmd_opmode_q == 7'h22) ? 11'h140
 	                        : ((cmd_opmode_q == 7'h28) ? 11'h142 : {5'b00001, cmd_opmode_q[5:0]});
 	wire         fast_jmp_5e5_w = (upc_q == 11'h5E2) || (upc_q == 11'h5E3) || (upc_q == 11'h5E4);
+	wire         fast_00d_w     = (upc_q == 11'h00D) && !aux_flag_q;
 	wire         fast_jmp_012_w = (upc_q == 11'h00F) && is_monadic_op_w;
+	wire         fast_r2m_int_w = ((upc_q == 11'h605) || (upc_q == 11'h606) || (upc_q == 11'h607)) &&
+	                              (cmd_kind_q == FPU_CMD_REG_TO_MEM) && rnd_fmt_int_w;
 	wire         fast_jmp_174_w = ((upc_q == 11'h172) && (cls_a == CLS_NORM) && (cls_b == CLS_NORM)) || (upc_q == 11'h184);
+	wire         fast_jmp_62d_w = (upc_q == 11'h157);
 	wire         fast_ret_081_w = (upc_q == 11'h159) && (sp_q > 3'd0) && ((ret_tos_q == 11'h141) || (ret_tos_q == 11'h143));
 
 	always_comb begin
@@ -1492,14 +1591,18 @@ module mc68882_apu
 			                  : ((urom_word.seq_op == FSEQ_DISPATCH) ? disp_upc_w : 11'd0);
 		endcase
 		if (busy_q && !snap_freeze) begin
-			if (mul_fast_done_w)         upc_next = upc_q + 11'd2;
-			else if (div_fast_done_w)    upc_next = upc_q + 11'd3;
-			else if (sqrt_fast_done_w)   upc_next = upc_q + 11'd4;
-			else if (cordic_fast_done_w) upc_next = upc_q + 11'd6;
-			else if (fast_jmp_5e5_w)     upc_next = 11'h5E5;
-			else if (fast_jmp_012_w)     upc_next = 11'h012;
-			else if (fast_jmp_174_w)     upc_next = 11'h174;
-			else if (fast_ret_081_w)     upc_next = 11'h081;
+			if (mul_fast_done_w)              upc_next = upc_q + 11'd2;
+			else if (div_fast_done_w)         upc_next = upc_q + 11'd3;
+			else if (sqrt_fast_done_w)        upc_next = upc_q + 11'd4;
+			else if (cordic_fast_done_w)      upc_next = upc_q + 11'd6;
+			else if (fast_jmp_5e5_w)          upc_next = 11'h5E5;
+			else if (fast_00d_w)              upc_next = is_monadic_op_w ? 11'h012 : 11'h5F8;
+			else if (fast_jmp_012_w)          upc_next = 11'h012;
+			else if (fast_r2m_int_w)          upc_next = 11'h020;
+			else if (fast_jmp_174_w)          upc_next = 11'h174;
+			else if ((upc_q == 11'h155) && !cond_met) upc_next = 11'h628;
+			else if (fast_jmp_62d_w)          upc_next = 11'h62D;
+			else if (fast_ret_081_w)          upc_next = 11'h081;
 		end
 	end
 
@@ -1514,7 +1617,9 @@ module mc68882_apu
 			7'd5:    short_cond_base_w = !(cmd_fmt_q == FMT_PACKED || cmd_fmt_q == FMT_PACKDY);
 			7'd6:    short_cond_base_w = !(cmd_fmt_q == FMT_PACKED || cmd_fmt_q == FMT_PACKDY) &&
 			                             (mem_unpack_cls == CLS_NORM) &&
-			                             !(cmd_fmt_q == FMT_SINGLE && cmd_mem_hi32_q[30:23] != 8'd0);
+			                             !((cmd_fmt_q == FMT_SINGLE && cmd_mem_hi32_q[30:23] != 8'd0) ||
+			                               (cmd_fmt_q == FMT_DOUBLE && cmd_mem_hi32_q[30:20] != 11'd0 && cmd_mem_hi32_q[30:20] != 11'h7FF) ||
+			                               (cmd_fmt_q == FMT_EXT    && cmd_mem_w1_q[31]));
 			7'd9:    short_cond_base_w = (cls_a == CLS_NORM) && (cls_b == CLS_NORM);
 			7'd11:   short_cond_base_w = (cls_a == CLS_NORM) && !sign_a;
 			7'd33:   short_cond_base_w = (cls_a == CLS_SNAN);
@@ -1543,8 +1648,8 @@ module mc68882_apu
 			FPU_CMD_REG_OP:     launch_upc_w = (is_monadic_launch_w || fast_fmove_rr_launch_w) ? 11'h5E5 : 11'h5DD;
 			FPU_CMD_FMOVECR:    launch_upc_w = 11'h009;
 			FPU_CMD_MEM_OP,
-			FPU_CMD_FTST_MEM:   launch_upc_w = 11'h00C;
-			FPU_CMD_REG_TO_MEM: launch_upc_w = 11'h014;
+			FPU_CMD_FTST_MEM:   launch_upc_w = ((cmd_fmt == FMT_PACKED) || (cmd_fmt == FMT_PACKDY)) ? 11'h5F7 : 11'h5ED;
+			FPU_CMD_REG_TO_MEM: launch_upc_w = 11'h600;
 			default:            launch_upc_w = 11'd1;
 		endcase
 
@@ -1553,8 +1658,12 @@ module mc68882_apu
 		else if (sqrt_fast_done_w)   upc_pred_w = upc_q + 11'd4;
 		else if (cordic_fast_done_w) upc_pred_w = upc_q + 11'd6;
 		else if (fast_jmp_5e5_w)     upc_pred_w = 11'h5E5;
+		else if (fast_00d_w)         upc_pred_w = is_monadic_op_w ? 11'h012 : 11'h5F8;
 		else if (fast_jmp_012_w)     upc_pred_w = 11'h012;
+		else if (fast_r2m_int_w)     upc_pred_w = 11'h020;
 		else if (fast_jmp_174_w)     upc_pred_w = 11'h174;
+		else if (upc_q == 11'h155)   upc_pred_w = 11'h157;
+		else if (fast_jmp_62d_w)     upc_pred_w = 11'h62D;
 		else if (fast_ret_081_w)     upc_pred_w = 11'h081;
 		else begin
 			case (urom_word.seq_op)
@@ -1562,7 +1671,7 @@ module mc68882_apu
 				FSEQ_CALL:     upc_pred_w = urom_word.next_upc;
 				FSEQ_RET:      upc_pred_w = (sp_q > 3'd0) ? ret_tos_q : 11'd0;
 				FSEQ_LOOP:     upc_pred_w = (loop_cnt_q != 7'd0) ? urom_word.next_upc : upc_p1_w;
-				FSEQ_BR_COND:  upc_pred_w = (urom_ctrl.is_short_op && short_cond_pred_w) ? urom_word.next_upc : upc_p1_w;
+				FSEQ_BR_COND:  upc_pred_w = ((urom_ctrl.is_short_op || ({urom_ctrl.ext_rsv2[1], urom_word.cond_sel} == 7'd6)) && short_cond_pred_w) ? urom_word.next_upc : upc_p1_w;
 				FSEQ_DISPATCH: upc_pred_w = disp_upc_w;
 				default:       upc_pred_w = upc_p1_w;
 			endcase
@@ -1784,7 +1893,7 @@ module mc68882_apu
 		b_dbl_w       = (exp_b_mux4_w == 4'd5) ? eb_add_dbl_w : mem_unp_b_dbl_w;
 		b_nz_w        = (exp_b_mux4_w == 4'd5) ? 1'b1         : mem_unp_b_nz_w;
 		b_lsb_w       = (exp_b_mux4_w == 4'd5) ? 1'b1         : mem_unp_b_lsb_w;
-		b_unp_dbl11_w = (exp_b_mux4_w == 4'd0) && mem_unp_b_dbl_w && !mem_unp_b_ext_w;
+		b_unp_dbl11_w = (exp_b_mux4_w == 4'd0) && mem_unp_b_dbl_w && !mem_unp_b_ext_w && !mem_unp_b_lsb_w;
 		b_bias15_w    = {1'b0, {4{b_ext_w}}, {3{b_dbl_w}}, {3{b_nz_w}},
 		                 (b_unp_dbl11_w ? {1'b0, b_lsb_w, ~b_lsb_w, ~b_lsb_w} : {{3{b_nz_w}}, b_lsb_w})};
 		case (exp_b_mux4_w)
@@ -2636,6 +2745,10 @@ module mc68882_apu
 				6'd28: res_mem_w1_q <= snap_wdata;
 				default: res_mem_w2_q <= snap_wdata;
 			endcase
+		end else if (fast_r2m_setup_w) begin
+			res_mem_w0_q <= fast_r2m_w0_w;
+			res_mem_w1_q <= fast_r2m_w1_w;
+			res_mem_w2_q <= fast_r2m_w2_w;
 		end else if (fast_rr_setup_w) begin
 			res_mem_w0_q <= {16'd0, fast_rr_sign_w, (fast_mem_fmove_q ? fast_mem_e15_w : fast_rr_e15_w)};
 			res_mem_w1_q <= fast_mem_fmove_q ? fast_mem_m64_w[63:32] : fast_rr_m64_w[63:32];
@@ -2719,23 +2832,29 @@ module mc68882_apu
 			op_tail_w = 10'd12;
 
 		case (cmd_fmt)
-			FMT_EXT:    fmt_delta_w = 10'd4;
-			FMT_SINGLE: fmt_delta_w = 10'd8;
-			FMT_DOUBLE: fmt_delta_w = 10'd10;
+			FMT_EXT:    fmt_delta_w = (cmd_opmode[6:0] == 7'h00) ? 10'd5 : 10'd4;
+			FMT_SINGLE: fmt_delta_w = (cmd_opmode[6:0] == 7'h00) ? 10'd12 : 10'd8;
+			FMT_DOUBLE: fmt_delta_w = (cmd_opmode[6:0] == 7'h00) ? 10'd9 : 10'd6;
 			FMT_LONG,
 			FMT_WORD,
-			FMT_BYTE:   fmt_delta_w = 10'd20;
+			FMT_BYTE:   fmt_delta_w = 10'd16;
 			default:    fmt_delta_w = 10'd0;
 		endcase
 
-		post_clks_w = (fast_fmovecr_launch_w || fast_fmove_rr_launch_w || fast_mem_fmove_launch_w ||
+		post_clks_w = (fast_fmovecr_launch_w || fast_fmove_rr_launch_w || fast_mem_fmove_launch_w || fast_r2m_launch_w ||
 		               (cmd_opmode == 7'h38) || (cmd_opmode == 7'h3A)) ? 10'd4
 		            : (cmd_is_fsincos ? 10'd13 : 10'd5);
 
 		if (cmd_kind == FPU_CMD_REG_TO_MEM) begin
-			raw_target_w = 10'd0;
+			raw_target_w = !fast_r2m_launch_w        ? 10'd0
+			             : (cmd_fmt == FMT_SINGLE)   ? 10'd10
+			             : (cmd_fmt == FMT_DOUBLE)   ? 10'd9
+			             : ((cmd_fmt == FMT_LONG) || (cmd_fmt == FMT_WORD) || (cmd_fmt == FMT_BYTE)) ? 10'd32
+			             : 10'd0;
 		end else if ((cmd_kind == FPU_CMD_MEM_OP) || (cmd_kind == FPU_CMD_FTST_MEM)) begin
-			raw_target_w = op_tail_w + fmt_delta_w + 10'd2;
+			raw_target_w = cmd_from_cu
+			             ? ((op_tail_w > 10'd4) ? (op_tail_w - 10'd4) : 10'd0)
+			             : (op_tail_w + fmt_delta_w);
 		end else begin
 			raw_target_w = op_tail_w + (cmd_from_cu ? 10'd0 : (fpcr_exc_en_zero ? 10'd10 : 10'd8));
 		end
@@ -2752,12 +2871,14 @@ module mc68882_apu
 			fast_fmovecr_q   <= 1'b0;
 			fast_fmove_rr_q  <= 1'b0;
 			fast_mem_fmove_q <= 1'b0;
+			fast_r2m_q       <= 1'b0;
 			snap_armed_q     <= 1'b0;
 			apu_tail_cnt_q   <= 10'd0;
 		end else if (snap_freeze) begin
 			apu_done         <= 1'b0;
 			fast_fmove_rr_q  <= 1'b0;
 			fast_mem_fmove_q <= 1'b0;
+			fast_r2m_q       <= 1'b0;
 			apu_tail_cnt_q   <= 10'd0;
 			state_q          <= busy_q ? APU_FETCH : APU_IDLE;
 			if (!abort && snap_we && (snap_idx == 6'd31)) begin
@@ -2778,6 +2899,7 @@ module mc68882_apu
 				fast_fmovecr_q   <= fast_fmovecr_launch_w;
 				fast_fmove_rr_q  <= fast_fmove_rr_launch_w;
 				fast_mem_fmove_q <= fast_mem_fmove_launch_w;
+				fast_r2m_q       <= fast_r2m_launch_w;
 				apu_tail_cnt_q   <= pacer_init_cnt_w;
 				case (cmd_kind)
 					FPU_CMD_REG_OP,
@@ -2809,12 +2931,17 @@ module mc68882_apu
 					fast_fmove_rr_q  <= 1'b0;
 					fast_mem_fmove_q <= 1'b0;
 				end
-				if (!tail_hold_w && (fast_fmovecr_q || fast_rr_ok_w || !short_op_w))
+				if (fast_r2m_q && !fast_r2m_ok_w) begin
+					fast_r2m_q     <= 1'b0;
+					apu_tail_cnt_q <= 10'd0;
+				end
+				if (!tail_hold_w && (fast_fmovecr_q || fast_rr_ok_w || fast_r2m_ok_w || !short_op_w))
 					state_q <= APU_EXEC;
 			end else if (fast_imm_op_q) begin
 				fast_fmovecr_q   <= 1'b0;
 				fast_fmove_rr_q  <= 1'b0;
 				fast_mem_fmove_q <= 1'b0;
+				fast_r2m_q       <= 1'b0;
 				busy_q           <= 1'b0;
 				apu_done         <= 1'b1;
 				apu_dst_mask     <= 8'h00;
@@ -3142,6 +3269,10 @@ module mc68882_apu
 			res_cc_we <= 1'b1;
 			res_exc   <= {6'd0, |fmovecr_gs, 1'b0};
 			res_aexc  <= {4'd0, |fmovecr_gs};
+		end else if (fast_r2m_setup_w) begin
+			res_mem_valid_q <= 1'b1;
+			res_exc         <= fast_r2m_inex_w ? (8'd1 << EXC_INEX2) : 8'd0;
+			res_aexc        <= fast_r2m_inex_w ? (5'd1 << AEXC_INEX) : 5'd0;
 		end else if (fast_rr_setup_w) begin
 			res_cc    <= {fast_rr_sign_w,
 			              (fast_mem_fmove_q ? fast_mem_zero_w : fast_rr_zero_w),

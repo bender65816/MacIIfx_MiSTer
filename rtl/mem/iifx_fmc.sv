@@ -330,6 +330,8 @@ module iifx_fmc
 
 	// 16-byte (4-longword) miss fill buffer
 	logic        fill_valid;
+	logic        fill_latched;
+	logic  [3:0] fill_word_avail;
 	logic        fill_ready;
 	logic [31:4] fill_line_addr;
 	logic        fill_line_rom;
@@ -405,6 +407,8 @@ module iifx_fmc
 		wbuf_wr_ptr           = 2'd0;
 		wbuf_cnt              = 3'd0;
 		fill_valid            = 1'b0;
+		fill_latched          = 1'b0;
+		fill_word_avail       = 4'h0;
 		fill_ready            = 1'b0;
 		fill_line_addr        = 28'h0;
 		fill_line_rom         = 1'b0;
@@ -465,8 +469,12 @@ module iifx_fmc
 	wire        dma_pending    = dma_req && !dma_ack_r && !dma_berr_r;
 	wire        cpu_cyc_active = cpu_mem_sel && !cpu_as_n;
 
-	wire        fill_busy      = fill_sdram_pend || fill_sdram_inflight || fill_rom_pend || fill_rom_done;
-	wire        fill_matches   = fill_valid && cpu_rw && (cpu_addr[31:4] == fill_line_addr) && (req_is_rom == fill_line_rom);
+	wire        req_wants_burst   = (!cpu_cbreq_n && cpu_ciout_n);
+	wire        fill_busy         = fill_sdram_pend || fill_sdram_inflight || fill_rom_pend || fill_rom_done;
+	wire        fill_active_retry = fill_valid && !fill_latched;
+	wire        fill_matches      = fill_valid && fmc_addr_ok && cpu_rw &&
+	                                (cpu_addr[31:4] == fill_line_addr) && (req_is_rom == fill_line_rom) &&
+	                                (!fill_latched || (!req_wants_burst && fill_word_avail[cpu_addr[3:2]]));
 
 	wire        m10k_hit_ready = !l2_scrub_busy && m10k_raddr_valid && (m10k_last_raddr == cpu_addr[14:2]);
 	wire        l2_tag_match   = (l2_tag_q == {l2_cur_gen, cpu_addr[31:15]});
@@ -476,14 +484,17 @@ module iifx_fmc
 
 	// Fast 2-clock (S1 -> S2) read hit and write buffer accept signals
 	wire        fast_rd_hit = !reset && (state == FMC_IDLE) && cpu_cyc_active && fmc_addr_ok &&
-	                          cpu_rw && !fill_valid && cpu_ciout_n && m10k_hit_ready && l2_tag_match &&
+	                          cpu_rw && (!fill_valid || (fill_latched && !fill_matches)) &&
+	                          cpu_ciout_n && m10k_hit_ready && l2_tag_match &&
 	                          (req_is_rom || req_ram_pop);
 
 	wire        fast_wr_ok  = !reset && (state == FMC_IDLE) && cpu_cyc_active && fmc_addr_ok &&
-	                          !cpu_rw && !fill_valid && !wbuf_full && m10k_hit_ready;
+	                          !cpu_rw && (!fill_valid || (fill_latched && !fill_busy)) &&
+	                          !wbuf_full && m10k_hit_ready;
 
 	// M10K address & write-port muxes
-	wire  [1:0] fill_word_cur = ret_word_idx + burst_beat;
+	wire  [1:0] fill_word_cur   = ret_word_idx + burst_beat;
+	wire  [3:0] fill_next_avail = fill_word_avail & ~(4'b0001 << ret_word_idx);
 
 	always_comb begin
 		if (state == FMC_DMA_LOOKUP) begin
@@ -599,8 +610,8 @@ module iifx_fmc
 		if (!reset) begin
 			case (state)
 				FMC_IDLE: begin
-					if (!(dma_pending && !cpu_cyc_active && !fill_valid) &&
-					    cpu_cyc_active && ph_posedge40 && !fill_valid &&
+					if (!(dma_pending && !cpu_cyc_active && !fill_active_retry && !fill_busy) &&
+					    cpu_cyc_active && ph_posedge40 &&
 					    fmc_addr_ok && fast_rd_hit && !req_is_rom && req_ram_pop) begin
 						rpu_fire_rd   = 1'b1;
 						rpu_fire_addr = req_sdram_addr;
@@ -683,6 +694,8 @@ module iifx_fmc
 			wbuf_wr_ptr           <= 2'd0;
 			wbuf_cnt              <= 3'd0;
 			fill_valid            <= 1'b0;
+			fill_latched          <= 1'b0;
+			fill_word_avail       <= 4'h0;
 			fill_ready            <= 1'b0;
 			fill_line_addr        <= 28'h0;
 			fill_line_rom         <= 1'b0;
@@ -808,7 +821,9 @@ module iifx_fmc
 					berr_r  <= 1'b0;
 					halt_r  <= 1'b0;
 
-					if (dma_pending && !cpu_cyc_active && !fill_valid) begin
+					if (dma_pending && !cpu_cyc_active && !fill_active_retry && !fill_busy) begin
+						fill_valid         <= 1'b0;
+						fill_latched       <= 1'b0;
 						dma_we_lat         <= dma_we;
 						dma_addr_lat       <= dma_addr[31:2];
 						dma_be_lat         <= dma_be;
@@ -827,10 +842,11 @@ module iifx_fmc
 							state <= FMC_DMA_LOOKUP;
 						end
 					end else if (cpu_cyc_active && ph_posedge40) begin
-						if (fill_valid && !fill_matches) begin
+						if (fill_active_retry && !fill_matches) begin
 							// CPU changed address/direction after retry: discard fill once idle
 							if (!fill_busy) begin
-								fill_valid <= 1'b0;
+								fill_valid   <= 1'b0;
+								fill_latched <= 1'b0;
 							end
 						end else if (fill_valid && fill_matches) begin
 							ret_cpu_addr   <= cpu_addr[31:4];
@@ -844,13 +860,19 @@ module iifx_fmc
 							burst_beat     <= 2'd0;
 							state          <= FMC_RETRY_SERVE;
 						end else if (!fmc_addr_ok) begin
-							berr_r <= 1'b1;
-							halt_r <= 1'b0;
-							state  <= FMC_BERR_WAIT;
+							fill_valid   <= 1'b0;
+							fill_latched <= 1'b0;
+							berr_r       <= 1'b1;
+							halt_r       <= 1'b0;
+							state        <= FMC_BERR_WAIT;
 						end else if (fast_rd_hit) begin
-							rdata_hold <= l2_data_q;
-							state      <= FMC_HIT_S2;
+							fill_valid   <= 1'b0;
+							fill_latched <= 1'b0;
+							rdata_hold   <= l2_data_q;
+							state        <= FMC_HIT_S2;
 						end else if (fast_wr_ok) begin
+							fill_valid        <= 1'b0;
+							fill_latched      <= 1'b0;
 							wr_addr_lat       <= cpu_addr[14:2];
 							wr_be_lat         <= m68k_byte_en(cpu_siz, cpu_addr[1:0]);
 							wr_is_rom_lat     <= req_is_rom;
@@ -861,6 +883,8 @@ module iifx_fmc
 						end else if (cpu_rw && m10k_hit_ready && !fill_busy) begin
 							// Read miss or cache-inhibited read: assert /BERR + /HALT retry and prefetch line
 							fill_valid      <= 1'b1;
+							fill_latched    <= 1'b0;
+							fill_word_avail <= 4'b1111;
 							fill_ready      <= 1'b0;
 							fill_line_addr  <= cpu_addr[31:4];
 							fill_line_rom   <= req_is_rom;
@@ -882,6 +906,9 @@ module iifx_fmc
 							berr_r <= 1'b1;
 							halt_r <= 1'b1;
 							state  <= FMC_MISS_RETRY;
+						end else if (fill_latched && !fill_matches) begin
+							fill_valid   <= 1'b0;
+							fill_latched <= 1'b0;
 						end
 					end
 				end
@@ -933,17 +960,25 @@ module iifx_fmc
 
 				FMC_RETRY_SERVE: begin
 					if (cpu_as_n) begin
-						sterm_r    <= 1'b0;
-						cback_r    <= 1'b0;
-						fill_valid <= 1'b0;
-						state      <= FMC_IDLE;
+						sterm_r         <= 1'b0;
+						cback_r         <= 1'b0;
+						fill_valid      <= 1'b0;
+						fill_latched    <= 1'b0;
+						fill_word_avail <= 4'h0;
+						state           <= FMC_IDLE;
 					end else if (ph_negedge40 && fill_ready) begin
 						if (!ret_burst) begin
-							rdata_hold <= fill_buf[ret_word_idx];
-							sterm_r    <= 1'b1;
-							cback_r    <= 1'b0;
-							fill_valid <= 1'b0;
-							state      <= FMC_SINGLE_END;
+							rdata_hold      <= fill_buf[ret_word_idx];
+							sterm_r         <= 1'b1;
+							cback_r         <= 1'b0;
+							fill_word_avail <= fill_next_avail;
+							if (!ret_is_rom && ret_ram_pop && (fill_next_avail != 4'h0)) begin
+								fill_latched <= 1'b1;
+							end else begin
+								fill_valid   <= 1'b0;
+								fill_latched <= 1'b0;
+							end
+							state <= FMC_SINGLE_END;
 						end else begin
 							rdata_hold <= fill_buf[fill_word_cur];
 							sterm_r    <= 1'b1;
@@ -951,8 +986,10 @@ module iifx_fmc
 							if (burst_beat == 2'd0) begin
 								burst_beat <= 2'd1;
 							end else if (burst_beat == 2'd3) begin
-								fill_valid <= 1'b0;
-								state      <= FMC_SINGLE_END;
+								fill_valid      <= 1'b0;
+								fill_latched    <= 1'b0;
+								fill_word_avail <= 4'h0;
+								state           <= FMC_SINGLE_END;
 							end else begin
 								burst_beat <= burst_beat + 2'd1;
 							end

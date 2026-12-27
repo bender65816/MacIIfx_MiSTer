@@ -402,15 +402,18 @@ int main(int argc, char **argv) {
 		struct MemInCase {
 			const char *name;
 			int fmt;
+			uint8_t opmode;
 			uint32_t ref_head;
 			uint32_t ref_total;
 			uint32_t tol;
 		};
 		const MemInCase mem_in[] = {
-			{"FMOVE.S   (A0), FP2", FMT_S, 23, 35, 6},
-			{"FMOVE.D   (A0), FP2", FMT_D, 29, 39, 6},
-			{"FMOVE.X   (A0), FP2", FMT_X, 35, 42, 6},
-			{"FMOVE.L   (A0), FP2", FMT_L, 23, 47, 6},
+			{"FMOVE.S   (A0), FP2", FMT_S, 0x00, 23, 35, 6},
+			{"FMOVE.D   (A0), FP2", FMT_D, 0x00, 29, 39, 6},
+			{"FMOVE.X   (A0), FP2", FMT_X, 0x00, 35, 42, 6},
+			{"FMOVE.L   (A0), FP2", FMT_L, 0x00, 23, 47, 6},
+			{"FADD.D    (A0), FP2", FMT_D, 0x22, 29, 72, 6},
+			{"FMUL.D    (A0), FP2", FMT_D, 0x23, 29, 92, 6},
 		};
 		for (const auto &mc : mem_in) {
 			h.reset_and_init();
@@ -433,11 +436,12 @@ int main(int argc, char **argv) {
 
 			cb.moveq(7, 1);
 			uint32_t loop_pc = cb.pc();
+			cb.fop_ea_to_fp(EA_IND(0), FMT_S, 2, 0x00);
 			cb.fnop();
 			uint32_t pre_pc = cb.pc();
 			cb.moveq(4, 0);
 			uint32_t probe_pc = cb.pc();
-			cb.fop_ea_to_fp(EA_IND(0), mc.fmt, 2, 0x00);
+			cb.fop_ea_to_fp(EA_IND(0), mc.fmt, 2, mc.opmode);
 			uint32_t next_pc = cb.pc();
 			for (int i = 0; i < 80; ++i) cb.add_l_dn_dn(2, 3);
 			cb.fnop();
@@ -450,6 +454,44 @@ int main(int argc, char **argv) {
 			std::string t_lbl = std::string(mc.name) + " [Total]";
 			check_range(h_lbl.c_str(), s.head_clks, mc.ref_head, 6.0);
 			check_range(t_lbl.c_str(), s.total_clks, mc.ref_total, mc.tol);
+		}
+
+		// FMOVE.<S,D,X> FP2, (A0) store timing (MC68881UM/AD Table 8-3 ref = 33 / 39 / 37 BCLK)
+		struct MemOutCase {
+			const char *name;
+			int fmt;
+			double ref_total;
+		};
+		const MemOutCase mem_out[] = {
+			{"FMOVE.S   FP2, (A0) [Total]", FMT_S, 33.0},
+			{"FMOVE.D   FP2, (A0) [Total]", FMT_D, 39.0},
+			{"FMOVE.X   FP2, (A0) [Total]", FMT_X, 37.0},
+		};
+		for (const auto &mo : mem_out) {
+			h.reset_and_init();
+			h.wr_ext80(DATA_BASE + 0x20u, ld_to_ext80(3.25L));
+			CodeBuf cb;
+			cb.move_l_imm_dn(0, 0x00003111u);
+			cb.movec_to_cacr(0);
+			cb.movea_l_imm(0, DATA_BASE + 0x40u);
+			cb.movea_l_imm(1, DATA_BASE + 0x20u);
+			cb.fop_ea_to_fp(EA_IND(1), FMT_X, 2, 0x00);
+			cb.moveq(7, 1);
+			uint32_t loop_pc = cb.pc();
+			cb.fnop();
+			uint32_t pre_pc = cb.pc();
+			cb.moveq(4, 0);
+			uint32_t probe_pc = cb.pc();
+			cb.fmove_fp_to_ea(2, mo.fmt, EA_IND(0));
+			uint32_t next_pc = cb.pc();
+			for (int i = 0; i < 40; ++i) cb.add_l_dn_dn(2, 3);
+			cb.fnop();
+			cb.dbra(7, loop_pc);
+			cb.finish_ok();
+
+			h.load_code(cb);
+			TraceSample s = h.run_and_probe(pre_pc, probe_pc, next_pc);
+			check_range(mo.name, s.total_clks, mo.ref_total, 4.0);
 		}
 	}
 

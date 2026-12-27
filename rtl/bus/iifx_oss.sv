@@ -92,11 +92,15 @@ module iifx_oss
 	logic        irq_60hz_latch;
 	logic [55:0] counter_56;
 	logic [55:0] counter_hold_reg;
+	logic  [2:0] oss_ack_cnt;
+	logic        oss_cyc_done;
+
+	wire oss_active = oss_cs && !cpu_ds_n;
 
 	assign rom_overlay_map0 = ~rom_cntl[3];
 	assign rom_wait_cfg     = rom_cntl[2:0];
 	assign power_off_req    = power_off_req_r;
-	assign oss_dsack0_n     = !(oss_cs && !cpu_ds_n);
+	assign oss_dsack0_n     = !(oss_active && (oss_ack_cnt == 3'd4));
 
 	wire [15:0] raw_pend = {
 		irq_pds,         // 15
@@ -112,7 +116,6 @@ module iifx_oss
 		irq_nubus_slots  // 5:0
 	};
 
-	wire oss_active = oss_cs && !cpu_ds_n;
 	wire [3:0] reg_idx = oss_addr[3:0];
 
 	always_ff @(posedge clk_40) begin
@@ -125,6 +128,8 @@ module iifx_oss
 			irq_60hz_latch   <= 1'b0;
 			counter_56       <= 56'd0;
 			counter_hold_reg <= 56'd0;
+			oss_ack_cnt      <= 3'd0;
+			oss_cyc_done     <= 1'b0;
 		end else begin
 			// 56-bit upper counter ticks on 15.6672 MHz (bit 1 selects 4-bit parallel test)
 			if (ce_15m6) begin
@@ -139,7 +144,16 @@ module iifx_oss
 			if (ce_60hz)
 				irq_60hz_latch <= 1'b1;
 
-			if (oss_active) begin
+			if (!oss_active) begin
+				oss_ack_cnt  <= 3'd0;
+				oss_cyc_done <= 1'b0;
+			end else begin
+				oss_cyc_done <= 1'b1;
+				if (ce_20m && (oss_ack_cnt != 3'd4))
+					oss_ack_cnt <= oss_ack_cnt + 3'd1;
+			end
+
+			if (oss_active && !oss_cyc_done) begin
 				if (!oss_addr[9]) begin
 					if (oss_we)
 						msk[reg_idx] <= oss_din[2:0];
@@ -209,6 +223,6 @@ module iifx_oss
 	end
 	assign cpu_ipl_n = ~max_lvl;
 
-	wire _unused_ok = &{1'b0, ce_20m, cpu_rw, cpu_addr[25:18], cpu_addr[12:0],
+	wire _unused_ok = &{1'b0, cpu_rw, cpu_addr[25:18], cpu_addr[12:0],
 		oss_addr[12:10], oss_addr[8:4], oss_din[6:5]};
 endmodule

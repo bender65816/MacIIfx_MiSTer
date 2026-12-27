@@ -259,6 +259,8 @@ module mc68882_cir_biu
 	logic  [1:0] movem_word_idx_q;
 	logic        movem_rd_wait_q;
 	logic  [1:0] movem_wr_wait_q;
+	logic        biu_r2m_rdy_q;
+	logic        biu_r2m_ext_q;
 
 	// Active APU op metadata (used on apu_done for T0/T1 commit and exception framing)
 	logic        active_released_ca0_q;
@@ -377,8 +379,9 @@ module mc68882_cir_biu
 	                                 ((fsave_idx_q == 6'd4) || (fsave_idx_q == 6'd5));
 	wire        movem_in_wr_w      = bus_stb_w && !cpu_rw && (cpu_addr[4:1] == 4'h8 || cpu_addr[4:1] == 4'h9) &&
 	                                 !frest_is_data_w && (fsave_mode_q == FSAVE_NONE) && (biu_state_q == BIU_MOVEM_IN);
+	wire        movem_in_fast_w    = movem_in_wr_w && !apu_busy && (commit_state_q == COMMIT_IDLE);
 	wire        frest_movem_wr_w   = frest_busy_wr_w && frest_movem_cond_w;
-	wire        movem_wr_hold_w    = (movem_in_wr_w || frest_movem_wr_w) && (movem_wr_wait_q != 2'd2);
+	wire        movem_wr_hold_w    = ((movem_in_wr_w && !movem_in_fast_w) || frest_movem_wr_w) && (movem_wr_wait_q != 2'd2);
 	wire  [1:0] movem_widx_ff_w    = frest_movem_cond_w ? {1'b0, fsave_idx_q[0]} : movem_word_idx_q;
 
 	// Unified M10K read/write port (mutually exclusive with APU: never drive biu_we3 while apu_busy!)
@@ -404,6 +407,15 @@ module mc68882_cir_biu
 			biu_w_copy_ram = 1'b1;
 		end else if (biu_state_q == BIU_MOVEM_OUT) begin
 			biu_raddr = {5'd0, movem_cur_fp_w};
+		end else if (movem_in_fast_w) begin
+			biu_waddr   = {5'd0, movem_cur_fp_w};
+			biu_wdata32 = cpu_wdata;
+			case (movem_word_idx_q)
+				2'd0: begin biu_we3 = 3'b100; biu_wdata32 = {cpu_wdata[31:16], cpu_wdata[31:16]}; end
+				2'd1: begin biu_we3 = 3'b010; end
+				2'd2: begin biu_we3 = 3'b001; end
+				default: ;
+			endcase
 		end else if (movem_wr_wait_q == 2'd2) begin
 			biu_waddr = {5'd0, movem_cur_fp_w};
 			case (movem_widx_ff_w)
@@ -412,6 +424,10 @@ module mc68882_cir_biu
 				2'd2: begin biu_we3 = !apu_busy ? 3'b001 : 3'b000; end
 				default: ;
 			endcase
+		end else if (bus_stb_w && !cpu_rw && (cpu_addr[4:1] == 4'h5)) begin
+			biu_raddr = {5'd0, bus_wdata16_w[9:7]};
+		end else if ((biu_state_q == BIU_CMD_PEND) || ((biu_state_q == BIU_XFER_OUT) && biu_r2m_ext_q)) begin
+			biu_raddr = {5'd0, cur_cmd_q[9:7]};
 		end
 	end
 
@@ -509,6 +525,12 @@ module mc68882_cir_biu
 		endcase
 		xfer_be4_w = len4_w >> xfer_cnt_q[1:0];
 
+		case ((biu_state_q == BIU_MOVEM_OUT) ? movem_word_idx_q : xfer_cnt_q[3:2])
+			2'd0:    movem_word32_w = {biu_rdata[79:64], 16'h0000};
+			2'd1:    movem_word32_w = biu_rdata[63:32];
+			default: movem_word32_w = biu_rdata[31:0];
+		endcase
+
 		// Rotate only BIU_XFER_OUT operand/CR words BEFORE merging with FSAVE / MOVEM / RAM
 		if (cur_cmd_q[15:13] == 3'b101) begin
 			case (xfer_cnt_q[3:2])
@@ -517,7 +539,7 @@ module mc68882_cir_biu
 				default: xfer_out_pre_w32 = biu_ram_q;
 			endcase
 		end else begin
-			xfer_out_pre_w32 = apu_res_word;
+			xfer_out_pre_w32 = biu_r2m_ext_q ? movem_word32_w : apu_res_word;
 		end
 
 		rot_sel2_w = xfer_cnt_q[1:0];
@@ -532,7 +554,7 @@ module mc68882_cir_biu
 					biu_state_q, xfer_total_q, xfer_cnt_q, regselect_hi_q,
 					xfer_to_buf_q, ca0_null_pend_q, need_fpiar_q, exc_hold_is_post_q,
 					exc_hold_is_mid_q, fsave_pend_exc_v_q, cu_buf_valid_q, fsave_apu_busy_q,
-					active_released_ca0_q, post_exc_pend_q, cond_bsun_trap_q, 1'b0
+					active_released_ca0_q, post_exc_pend_q, cond_bsun_trap_q, biu_r2m_ext_q
 				};
 				3'h2: fsave_word32_w = {cur_cmd_q, cu_buf_cmd_q};
 				3'h3: fsave_word32_w = {
@@ -543,11 +565,6 @@ module mc68882_cir_biu
 				default: ;
 			endcase
 		end
-		case (movem_word_idx_q)
-			2'd0:    movem_word32_w = {biu_rdata[79:64], 16'h0000};
-			2'd1:    movem_word32_w = biu_rdata[63:32];
-			default: movem_word32_w = biu_rdata[31:0];
-		endcase
 
 	end
 	assign xfer_out_rot_w32 = {xfer_rot_w[31:16], xfer_out_pre_w32[15:0]};
@@ -634,8 +651,8 @@ module mc68882_cir_biu
 	wire bus_is_mem_in_w   = (cu_chk_cmd_w[15:13] == 3'b010) && (cu_chk_cmd_w[12:10] != 3'b111);
 	wire bus_no_cu_ovlp_w  = (cu_chk_cmd_w[6:0] == 7'h38) || (cu_chk_cmd_w[6:0] == 7'h3A);
 	wire cu_hazard_hit_w   = (bus_is_reg_op_w && active_src_busy_w) ||
-	                         active_dst_busy_w ||
-	                         ((cu_chk_cmd_w[6:3] == 4'b0110) && active_cos_busy_w);
+	                         (!bus_is_mem_in_w && active_dst_busy_w) ||
+	                         (!bus_is_mem_in_w && (cu_chk_cmd_w[6:3] == 4'b0110) && active_cos_busy_w);
 	wire cu_can_buf_w      = FPU_MODEL && (apu_active_w || commit_active_w) && !biu_ram_busy_w &&
 	                         fpcr_exc_en_zero_w && !cu_buf_valid_q && !pend_exc_valid_q &&
 	                         !bus_no_cu_ovlp_w &&
@@ -861,7 +878,12 @@ module mc68882_cir_biu
 	                                   (cu_buf_imm_go_w && cu_buf_is_reg_w);
 	wire        launch_is_fmovecr_w  = (biu_cmd_pend_go_w && !pend_exc_valid_q && (cur_cmd_q[15:13] == 3'b010) && (cur_cmd_q[12:10] == 3'b111)) ||
 	                                   (cu_buf_imm_go_w && cu_buf_is_fmovecr_w);
-	wire        launch_is_r2m_w      = biu_cmd_pend_go_w && !pend_exc_valid_q && (cur_cmd_q[15:13] == 3'b011) && (cur_cmd_q[12:10] != FMT_PACKDY);
+	wire        biu_rdata_snan_w     = (biu_rdata[78:64] == 15'h7FFF) && !biu_rdata[62] && (biu_rdata[61:0] != 62'd0);
+	wire        fast_biu_r2m_ext_w   = biu_cmd_pend_go_w && !pend_exc_valid_q && fpcr_exc_en_zero_w &&
+	                                   biu_r2m_rdy_q && (cur_cmd_q[15:13] == 3'b011) && (cur_cmd_q[12:10] == FMT_EXT) &&
+	                                   !biu_rdata_snan_w;
+	wire        launch_is_r2m_w      = biu_cmd_pend_go_w && !pend_exc_valid_q && (cur_cmd_q[15:13] == 3'b011) &&
+	                                   (cur_cmd_q[12:10] != FMT_PACKDY) && !fast_biu_r2m_ext_w;
 	wire        launch_fast_w        = launch_is_reg_w || launch_is_fmovecr_w || launch_is_r2m_w || dynk_wr_w || xfin_launch_w;
 	wire        launch_en_w          = cu_launch_w || launch_fast_w;
 	wire [12:0] launch_word_w        = (cu_launch_w || cu_buf_imm_go_w) ? cu_buf_cmd_q[12:0] : cur_cmd_q[12:0];
@@ -881,7 +903,7 @@ module mc68882_cir_biu
 	                                   (fsave_mode_q == FSAVE_NONE) && (biu_state_q == BIU_XFER_OUT) &&
 	                                   !(rd_needs_bram_w && !ram_rd_wait_q);
 	wire        xfer_in_step_wr_w    = wr_op_w && !frest_is_data_w && (biu_state_q == BIU_XFER_IN);
-	wire        movem_in_step_wr_w   = movem_in_wr_w && (movem_wr_wait_q == 2'd2);
+	wire        movem_in_step_wr_w   = movem_in_fast_w || (movem_in_wr_w && (movem_wr_wait_q == 2'd2));
 	wire        movem_get_mask_wr_w  = wr_op_w && !frest_is_data_w && (biu_state_q == BIU_MOVEM_GET_MASK);
 	wire        clr_biu_ctrl_w       = reset || cir_ctrl_xab_w || cir_rest_valid_hdr_w || fsave_busy_end_rd_w;
 	wire        frest_snap_hold_w    = (frest_snap_wait_q < (frest_snap_3cyc_w ? 3'd4 : 3'd2)) &&
@@ -952,7 +974,10 @@ module mc68882_cir_biu
 			xfer_total_q <= cpu_wdata[27:24];
 			xfer_cnt_q   <= cpu_wdata[23:20];
 		end else begin
-			if (biu_wait_apu_done_w && (active_kind_q == FPU_CMD_REG_TO_MEM)) begin
+			if (fast_biu_r2m_ext_w) begin
+				xfer_total_q <= 4'd12;
+				xfer_cnt_q   <= 4'd0;
+			end else if (biu_wait_apu_done_w && (active_kind_q == FPU_CMD_REG_TO_MEM)) begin
 				xfer_total_q <= fmt_bytes_shared_w;
 				xfer_cnt_q   <= 4'd0;
 			end else if (biu_cmd_pend_go_w && !pend_exc_valid_q) begin
@@ -1025,6 +1050,8 @@ module mc68882_cir_biu
 				fpsr_25_q[7:3]  <= fpsr_25_q[7:3] | res_aexc;
 				if (res_cc_we)   fpsr_25_q[27:24] <= res_cc;
 				if (res_quot_we) fpsr_25_q[23:16] <= res_quot;
+			end else if (fast_biu_r2m_ext_w) begin
+				fpsr_25_q[15:8] <= 8'h00;
 			end else if (biu_cond_pend_go_w && !pend_exc_valid_q && cond_bsun_hit_w) begin
 				fpsr_25_q[15] <= 1'b1; // EXC_BSUN
 				fpsr_25_q[7]  <= 1'b1; // AEXC_IOP
@@ -1128,7 +1155,27 @@ module mc68882_cir_biu
 			op_pop_from_cu_q <= 1'b0;
 			clr_ram_cnt_q    <= 2'd2;
 			movem_wr_wait_q  <= 2'd0;
+			biu_r2m_rdy_q    <= 1'b0;
+			biu_r2m_ext_q    <= 1'b0;
 		end else begin
+			if (clr_biu_ctrl_w) begin
+				biu_r2m_rdy_q <= 1'b0;
+				biu_r2m_ext_q <= 1'b0;
+			end else begin
+				if (cir_cmd_wr_w)
+					biu_r2m_rdy_q <= !apu_active_w && !commit_active_w && !cu_buf_valid_q && (biu_state_q != BIU_MOVEM_OUT) && !movem_in_fast_w && (movem_wr_wait_q != 2'd2);
+				else if (biu_state_q == BIU_CMD_PEND)
+					biu_r2m_rdy_q <= !apu_active_w && !commit_active_w && !cu_buf_valid_q && !movem_in_fast_w && (movem_wr_wait_q != 2'd2);
+				else
+					biu_r2m_rdy_q <= 1'b0;
+
+				if (frest_wr_1_w)
+					biu_r2m_ext_q <= cpu_wdata[0];
+				else if (fast_biu_r2m_ext_w)
+					biu_r2m_ext_q <= 1'b1;
+				else if (cir_cmd_wr_w || biu_cmd_pend_go_w || launch_en_w)
+					biu_r2m_ext_q <= 1'b0;
+			end
 			cmd_valid_q     <= launch_fast_w || ((op_pop_cnt_q == 3'd1) && !snap_freeze_q && !apu_abort_q);
 			cmd_from_cu_q   <= cu_buf_imm_go_w || cu_launch_w;
 			apu_abort_q     <= cir_rest_valid_hdr_w || fsave_busy_end_rd_w;
@@ -1156,7 +1203,7 @@ module mc68882_cir_biu
 				movem_wr_wait_q <= 2'd0;
 			end else if (movem_wr_wait_q == 2'd1) begin
 				movem_wr_wait_q <= 2'd2;
-			end else if (movem_in_wr_w || frest_movem_wr_w) begin
+			end else if ((movem_in_wr_w && !movem_in_fast_w) || frest_movem_wr_w) begin
 				movem_wr_wait_q <= 2'd1;
 			end
 
@@ -1285,9 +1332,12 @@ module mc68882_cir_biu
 						end
 						3'b011: begin
 							post_exc_pend_q <= 1'b0;
-							need_fpiar_q    <= !(FPU_MODEL && fpcr_exc_en_zero_w);
+							need_fpiar_q    <= !fast_biu_r2m_ext_w && !(FPU_MODEL && fpcr_exc_en_zero_w);
 							if (cur_cmd_q[12:10] == FMT_PACKDY) begin
 								biu_state_q <= BIU_GET_DYN_K;
+							end else if (fast_biu_r2m_ext_w) begin
+								active_released_ca0_q <= 1'b0;
+								biu_state_q           <= BIU_XFER_OUT;
 							end else begin
 								active_released_ca0_q <= 1'b0;
 								biu_state_q           <= BIU_WAIT_APU;
@@ -1436,7 +1486,11 @@ module mc68882_cir_biu
 				biu_state_q           <= BIU_WAIT_APU;
 			end
 			if (movem_get_mask_wr_w) begin
-				biu_state_q <= cur_cmd_q[13] ? BIU_MOVEM_OUT : BIU_MOVEM_IN;
+				movem_rd_wait_q <= 1'b0;
+				biu_state_q     <= cur_cmd_q[13] ? BIU_MOVEM_OUT : BIU_MOVEM_IN;
+			end
+			if ((biu_state_q == BIU_MOVEM_OUT) && (commit_state_q == COMMIT_IDLE) && !cir_op_rd_w && (movem_word_idx_q == 2'd0)) begin
+				movem_rd_wait_q <= 1'b1;
 			end
 			if (movem_in_step_wr_w && (movem_word_idx_q == 2'd2) && movem_last_reg_w) begin
 				biu_state_q <= BIU_IDLE;

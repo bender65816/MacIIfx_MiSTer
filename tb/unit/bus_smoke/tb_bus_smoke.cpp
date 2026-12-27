@@ -83,6 +83,11 @@ void oss_write(Vtb_bus_smoke *dut, uint32_t offset, uint8_t val) {
 	dut->cpu_as_n  = 0;
 	dut->cpu_ds_n  = 0;
 	dut->eval();
+	int wait_c = 0;
+	while (dut->oss_dsack0_n && wait_c < 20) {
+		tick(dut);
+		++wait_c;
+	}
 	CHECK(dut->oss_dsack0_n == 0, "OSS write dsack0_n should assert at off=0x%03X", offset);
 	tick(dut);
 	dut->cpu_as_n  = 1;
@@ -90,6 +95,7 @@ void oss_write(Vtb_bus_smoke *dut, uint32_t offset, uint8_t val) {
 	dut->cpu_rw    = 1;
 	dut->eval();
 	CHECK(dut->oss_dsack0_n == 1, "OSS write dsack0_n should deassert");
+	tick(dut);
 }
 
 uint8_t oss_read(Vtb_bus_smoke *dut, uint32_t offset) {
@@ -99,12 +105,18 @@ uint8_t oss_read(Vtb_bus_smoke *dut, uint32_t offset) {
 	dut->cpu_as_n = 0;
 	dut->cpu_ds_n = 0;
 	dut->eval();
+	int wait_c = 0;
+	while (dut->oss_dsack0_n && wait_c < 20) {
+		tick(dut);
+		++wait_c;
+	}
 	CHECK(dut->oss_dsack0_n == 0, "OSS read dsack0_n should assert at off=0x%03X", offset);
 	uint8_t val = dut->oss_dout;
 	tick(dut);
 	dut->cpu_as_n = 1;
 	dut->cpu_ds_n = 1;
 	dut->eval();
+	tick(dut);
 	return val;
 }
 
@@ -523,7 +535,7 @@ void test_biu30(Vtb_bus_smoke *dut) {
 		CHECK(dut->slot9_req == 0, "Read arriving during in-flight posted write pacing must wait");
 
 		int wait_rd = 0;
-		while (!dut->slot9_req && wait_rd < 32) {
+		while (!dut->slot9_req && wait_rd < 80) {
 			tick(dut);
 			wait_rd++;
 		}
@@ -536,7 +548,7 @@ void test_biu30(Vtb_bus_smoke *dut) {
 		CHECK(dut->slot9_req == 0, "Slot9 read req must deassert after ack");
 
 		int rd_pace = 0;
-		while (dut->biu_cpu_dsack0_n == 1 && rd_pace < 32) {
+		while (dut->biu_cpu_dsack0_n == 1 && rd_pace < 80) {
 			tick(dut);
 			rd_pace++;
 		}
@@ -571,15 +583,42 @@ void test_biu30(Vtb_bus_smoke *dut) {
 	dut->slot9_berr = 0;
 	CHECK(dut->slot9_req == 0, "Slot9 req must deassert immediately after slave BERR");
 	int berr_pace = 0;
-	while (dut->biu_cpu_berr_n == 1 && berr_pace < 32) {
+	while (dut->biu_cpu_berr_n == 1 && berr_pace < 80) {
 		tick(dut);
 		berr_pace++;
 	}
-	CHECK(dut->biu_cpu_berr_n == 0, "Slot9 slave BERR must assert cpu_berr_n after 2x ce_10m pacing");
+	CHECK(dut->biu_cpu_berr_n == 0, "Slot9 slave BERR must assert cpu_berr_n after Authentic NuBus pacing");
 	CHECK(dut->biu_reg_dout == 2,   "Slot9 slave BERR must latch last_tm == 2'b10");
 	dut->cpu_nubus_sel = 0;
 	dut->cpu_as_n      = 1;
 	dut->cpu_ds_n      = 1;
+	tick(dut);
+
+	// Fast NuBus mode (cfg_nubus_fast = 1 -> 2x ce_10m pacing <= 12 clk_40 cycles)
+	dut->cfg_nubus_fast = 1;
+	dut->cpu_nubus_sel  = 1;
+	dut->cpu_addr       = 0xF9000104u;
+	dut->cpu_siz        = 0;
+	dut->cpu_rw         = 1;
+	dut->cpu_as_n       = 0;
+	dut->cpu_ds_n       = 0;
+	dut->slot9_rdata    = 0xCAFEBABEu;
+	tick(dut);
+	CHECK(dut->slot9_req == 1, "Fast Slot9 read req must assert");
+	dut->slot9_ack = 1;
+	tick(dut);
+	dut->slot9_ack = 0;
+	int fast_pace = 0;
+	while (dut->biu_cpu_dsack0_n == 1 && fast_pace < 16) {
+		tick(dut);
+		fast_pace++;
+	}
+	CHECK(dut->biu_cpu_dsack0_n == 0 && fast_pace <= 12, "Fast Slot9 read must assert dsack0_n after 2x ce_10m");
+	CHECK(dut->biu_cpu_rdata == 0xCAFEBABEu, "Fast Slot9 read rdata mismatch");
+	dut->cpu_nubus_sel  = 0;
+	dut->cpu_as_n       = 1;
+	dut->cpu_ds_n       = 1;
+	dut->cfg_nubus_fast = 0;
 	tick(dut);
 }
 

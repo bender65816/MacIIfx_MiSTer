@@ -302,6 +302,7 @@ IDX_CPBCC_L = DIRECT_BASE + 8       # 1964
 IDX_BCC_BASE = DIRECT_BASE + 9      # 1965..1973 (9 slots: 3 cond x 3 disp)
 IDX_4E_BASE = DIRECT_BASE + 18      # 1974..1988 (15 slots: TRAP/LINK.W/UNLK/USP/4E70..4E77/MOVEC)
 IDX_RSHIFT_BASE = DIRECT_BASE + 33  # 1989..2036 (48 slots: 3 sz x 16 {dir,src,type})
+IDX_DBF = DIRECT_BASE + 81          # 2037 ($51C8..$51CF DBF/DBRA Dn,disp16 fast entry)
 
 
 @dataclass(frozen=True)
@@ -439,9 +440,9 @@ def assemble_uasm(uasm_path: Path) -> Tuple[List[int], Dict[str, int], int]:
         if labels.get("u_cp_done") != base8 + 3 or labels.get("u_cp_disp_ea") != base8 + 6 or labels.get("u_cp_wr_pc") != base8 + 8:
             raise ValueError("u_cp_disp_tbl 8-entry hardware dispatch table layout mismatch")
     if "u_cp_ea_tbl" in labels:
-        base12 = labels["u_cp_ea_tbl"]
-        if labels.get("u_cp_ea_reg_in") != base12 + 16:
-            raise ValueError("u_cp_ea_tbl 12-entry hardware <ea> dispatch table layout mismatch")
+        base16 = labels["u_cp_ea_tbl"]
+        if labels.get("u_cp_imm_chk") != base16 + 16 or labels.get("u_cp_ea_reg_in") != base16 + 20:
+            raise ValueError("u_cp_ea_tbl 16-entry hardware <ea> dispatch table layout mismatch")
     if "u_ea_full_tbl" in labels:
         base_ef = labels["u_ea_full_tbl"]
         if labels.get("u_ea_full_slow") != base_ef + 7:
@@ -659,6 +660,8 @@ def ir_to_dec_idx(ir: int, cpu_model: int) -> int:
     if line == 0x5:
         if ea_bad:
             return IDX_ILLEGAL
+        if ((ir >> 8) & 0xF) == 1 and ((ir >> 3) & 0x1F) == 0b11_001:
+            return IDX_DBF
         if b7_6 != 3:
             sub = (3 if b8 else 0) + b7_6  # 0..5
             grp = 95 + sub  # 95..100
@@ -1432,8 +1435,9 @@ def decode_ir_exact(ir: int, cpu_model: int, L: Dict[str, int]) -> DecEntry:
     if line == 0x5:
         if b7_6 == 3:
             if ea_an:
+                cc = (ir >> 8) & 0xF
                 return DecEntry(
-                    exec_uaddr=L["u_dbcc"],
+                    exec_uaddr=L["u_dbf"] if (cc == 1) else L["u_dbcc"],
                     op_size=OP_SIZE["SZ_WORD"],
                     chg_of_flow=1,
                 )

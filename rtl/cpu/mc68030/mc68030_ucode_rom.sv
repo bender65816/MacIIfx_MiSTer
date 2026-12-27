@@ -43,7 +43,7 @@ module mc68030_ucode_rom
 	// Idle NOP dispatch vector at end of reset block
 	localparam logic [10:0] UPC_IDLE_DISPATCH = 11'h00F;
 
-	// Direct non-EA decode table indices (163 * 12 = 1956..2036)
+	// Direct non-EA decode table indices (163 * 12 = 1956..2037)
 	localparam logic [10:0] IDX_ILLEGAL      = 11'd1956;
 	localparam logic [10:0] IDX_LINEA        = 11'd1957;
 	localparam logic [10:0] IDX_LINEF        = 11'd1958;
@@ -56,6 +56,7 @@ module mc68030_ucode_rom
 	localparam logic [10:0] IDX_BCC_BASE     = 11'd1965;
 	localparam logic [10:0] IDX_4E_BASE      = 11'd1974;
 	localparam logic [10:0] IDX_RSHIFT_BASE  = 11'd1989;
+	localparam logic [10:0] IDX_DBF          = 11'd2037;
 
 	localparam bit IS_68020 = (CPU_MODEL == MODEL_MC68020);
 	localparam bit IS_68030 = (CPU_MODEL == MODEL_MC68030);
@@ -241,6 +242,9 @@ module mc68030_ucode_rom
 				if (ea_bad) begin
 					use_direct = 1'b1;
 					direct_idx = IDX_ILLEGAL;
+				end else if ((ir_in[11:8] == 4'h1) && (ir_in[7:3] == 5'b11_001)) begin
+					use_direct = 1'b1;
+					direct_idx = IDX_DBF;
 				end else if (b7_6 != 2'd3) begin
 					grp = (b8 ? 8'd98 : 8'd95) + {6'd0, b7_6};
 				end else begin

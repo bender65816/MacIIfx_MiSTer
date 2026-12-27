@@ -99,6 +99,7 @@ static void oss_write(Viifx_oss& dut, uint16_t addr, uint8_t val) {
     dut.oss_we   = 1;
     dut.oss_addr = addr & 0x1FFF;
     dut.oss_din  = val;
+    for (int i = 0; i < 8 && dut.oss_dsack0_n; ++i) oss_tick(dut);
     oss_tick(dut);
     dut.oss_cs   = 0;
     dut.cpu_ds_n = 1;
@@ -111,8 +112,9 @@ static uint8_t oss_read(Viifx_oss& dut, uint16_t addr) {
     dut.cpu_ds_n = 0;
     dut.oss_we   = 0;
     dut.oss_addr = addr & 0x1FFF;
-    oss_tick(dut);
+    for (int i = 0; i < 8 && dut.oss_dsack0_n; ++i) oss_tick(dut);
     uint8_t val = dut.oss_dout;
+    oss_tick(dut);
     dut.oss_cs   = 0;
     dut.cpu_ds_n = 1;
     oss_tick(dut);
@@ -272,7 +274,7 @@ static uint8_t biu_read_tm(Viifx_biu30& dut) {
     dut.reg_rw   = 1;
     dut.eval();
     uint8_t tm = 0;
-    for (int i = 0; i < 32; ++i) {
+    for (int i = 0; i < 80; ++i) {
         bool ready = (dut.reg_sterm_n == 0);
         tm         = dut.reg_dout_d25_24 & 0x3;
         biu_tick(dut);
@@ -445,11 +447,11 @@ static void test_biu30() {
         dut.eval();
         CHECK(dut.slot9_req == 0, "Read arriving during posted-write 10 MHz pacing must wait");
         int wait_for_rd_req = 0;
-        while (!dut.slot9_req && wait_for_rd_req < 32) {
+        while (!dut.slot9_req && wait_for_rd_req < 80) {
             biu_tick(dut);
             ++wait_for_rd_req;
         }
-        int min_wait = fast_mode ? 4 : 15;
+        int min_wait = fast_mode ? 4 : 30;
         CHECK(dut.slot9_req == 1 && dut.slot9_we == 0 && wait_for_rd_req >= min_wait,
               "Slot $9 read did not wait for posted-write completion (fast=%d waited=%d)", fast_mode, wait_for_rd_req);
         dut.slot9_rdata = 0xCAFEBABEu;
@@ -457,7 +459,7 @@ static void test_biu30() {
         biu_tick(dut);
         dut.slot9_ack = 0;
         bool got_rd_dsack = false;
-        for (int i = 0; i < 32; ++i) {
+        for (int i = 0; i < 80; ++i) {
             if (dut.cpu_dsack0_n == 0 && dut.cpu_dsack1_n == 0) {
                 got_rd_dsack = true;
                 break;

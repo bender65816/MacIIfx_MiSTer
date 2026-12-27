@@ -586,7 +586,7 @@ struct BiuJmfbHarness {
 
 		int bclks = 1;
 		bool ok   = false;
-		for (int w = 0; w < 64; ++w) {
+		for (int w = 0; w < 128; ++w) {
 			// S2 / S4 (clk_40 high): if /DSACK or /BERR was sampled on prior falling edge, enter S4->S5
 			half_pos40();
 			++bclks;
@@ -640,7 +640,7 @@ struct BiuJmfbHarness {
 		half_neg40();
 
 		int bclks = 1;
-		for (int w = 0; w < 64; ++w) {
+		for (int w = 0; w < 128; ++w) {
 			half_pos40();
 			++bclks;
 			if (dsack_sampled || berr_sampled) {
@@ -682,7 +682,7 @@ struct BiuJmfbHarness {
 
 		int bclks  = 1;
 		uint8_t tm = 0;
-		for (int w = 0; w < 32; ++w) {
+		for (int w = 0; w < 80; ++w) {
 			bool pre_sterm = !biu.reg_sterm_n;
 			tm             = biu.reg_dout_d25_24 & 3;
 			half_pos40();
@@ -705,18 +705,18 @@ void test_biu30_posted_write_and_pacing(TestHarness &tb) {
 	h.reset();
 
 	// A. Authentic mode (cfg_nubus_fast = 0): 1st posted write = 5 clk_40 (4 with S1 /DS),
-	//    back-to-back VRAM writes = 20 clk_40 (5 NuBus clocks = 500 ns, 8.0 MB/s),
-	//    VRAM read = 24+ clk_40 (6 NuBus clocks = 600 ns).
+	//    back-to-back VRAM writes = 36 clk_40 (9 NuBus clocks = 0.9 us, 4.44 MB/s),
+	//    VRAM read = 48+ clk_40 (12 NuBus clocks = 1.2 us, 3.33 MB/s).
 	h.biu.cfg_nubus_fast = 0;
 	int cyc_auth_s2 = 0;
 	bool ok_a1 = h.cpu_nubus_write(0xF9000000u, 0, 0x11223344u, cyc_auth_s2, false);
 	h.check(ok_a1 && cyc_auth_s2 == 5, "Authentic 1st posted Slot $9 write (S2->S3 /DS) != 5 clk_40 cycles");
 
-	h.step_clk40(24);
+	h.step_clk40(52);
 	int cyc_auth_s1 = 0;
 	bool ok_a1_s1 = h.cpu_nubus_write(0xF9000004u, 0, 0x55667788u, cyc_auth_s1, true);
 	h.check(ok_a1_s1 && cyc_auth_s1 == 4, "Authentic 1st posted Slot $9 write (S1 /DS) != 4 clk_40 cycles");
-	h.step_clk40(24);
+	h.step_clk40(52);
 
 	int auth_b2b[4] = {0, 0, 0, 0};
 	for (int i = 0; i < 4; ++i) {
@@ -725,20 +725,20 @@ void test_biu30_posted_write_and_pacing(TestHarness &tb) {
 	}
 	uint32_t auth_rd_val = 0;
 	int auth_rd_cyc = 0;
-	h.step_clk40(24);
+	h.step_clk40(52);
 	bool ok_ard = h.cpu_nubus_read(0xF9000100u, 0, auth_rd_val, auth_rd_cyc);
 	std::printf("    Authentic BIU30+JMFB clk_40: 1st(S1)=%d 1st(S2)=%d b2b=[%d,%d,%d,%d] vram_rd=%d\n",
 	            cyc_auth_s1, cyc_auth_s2, auth_b2b[0], auth_b2b[1], auth_b2b[2], auth_b2b[3], auth_rd_cyc);
 	h.check(auth_b2b[0] == 5, "Authentic 1st write in back-to-back burst != 5 clk_40 cycles");
-	h.check(auth_b2b[1] == 20 && auth_b2b[2] == 20 && auth_b2b[3] == 20,
-	        "Authentic back-to-back VRAM writes not paced to 20 clk_40 cycles (5x ce_10m)");
-	h.check(ok_ard && auth_rd_val == 0xB0000000u && auth_rd_cyc >= 24 && auth_rd_cyc <= 27,
-	        "Authentic VRAM read not paced to ~24 clk_40 cycles (6x ce_10m)");
+	h.check(auth_b2b[1] == 36 && auth_b2b[2] == 36 && auth_b2b[3] == 36,
+	        "Authentic back-to-back VRAM writes not paced to 36 clk_40 cycles (9x ce_10m)");
+	h.check(ok_ard && auth_rd_val == 0xB0000000u && auth_rd_cyc >= 48 && auth_rd_cyc <= 51,
+	        "Authentic VRAM read not paced to ~48 clk_40 cycles (12x ce_10m)");
 
 	// B. Fast mode (cfg_nubus_fast = 1): 1st posted write = 4 clk_40 (3 with S1 /DS),
 	//    back-to-back writes = 8 clk_40 (2 NuBus clocks).
 	h.biu.cfg_nubus_fast = 1;
-	h.step_clk40(24);
+	h.step_clk40(52);
 	int cyc_first_s2 = 0;
 	bool ok1 = h.cpu_nubus_write(0xF9000000u, 0, 0x11223344u, cyc_first_s2, false);
 	h.check(ok1 && cyc_first_s2 == 4, "Fast 1st posted Slot $9 write (S2->S3 /DS) != 4 clk_40 cycles");
@@ -763,7 +763,7 @@ void test_biu30_posted_write_and_pacing(TestHarness &tb) {
 	// Local BIU30 status read ($50F1_8000) immediately after an Authentic posted write must wait
 	// until the in-flight posted write finishes and reflect accurate last_tm!
 	h.biu.cfg_nubus_fast = 0;
-	h.step_clk40(24);
+	h.step_clk40(52);
 	int wr_c = 0, st_c = 0;
 	h.check(h.cpu_nubus_write(0xF9000200u, 0, 0xCAFEBABEu, wr_c, false) && wr_c == 5,
 	        "Posted write before status check");

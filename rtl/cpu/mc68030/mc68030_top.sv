@@ -356,7 +356,7 @@ module mc68030_top
 	wire is_df_load_fa   = is_ff_op && (uword.imm16 == 16'hDF01);
 	wire is_b101_pop     = is_ff_op && (uword.imm16 == 16'hB101) && (flt_idx_q >= 5'd13);
 	wire is_b1ff_restore = is_ff_op && (uword.imm16 == 16'hB1FF);
-	wire is_cp_sz_ovr    = is_ff_op && ((uword.imm16 == 16'hC004) || (uword.imm16 == 16'hC005));
+	wire is_cp_sz_ovr    = is_ff_op && ((uword.imm16 == 16'hC004) || (uword.imm16 == 16'hC005) || (uword.imm16 == 16'hC009));
 
 	op_size_t cp_chunk_sz;
 	logic [2:0] cp_chunk_bytes;
@@ -984,8 +984,13 @@ module mc68030_top
 			cir_disp_idx = 3'd6;
 	end
 
-	wire [3:0] cp_ea_disp_idx = (ir_q[5:4] == 2'b00)  ? {3'b000, cir_resp_q[13]} :
-	                            (ir_q[5:3] != 3'b111) ? {1'b0, ir_q[5:3]}        :
+	wire cp_fast_mem_ok = !cir_is_mult_prim && (cir_resp_q[7:0] != 8'd0);
+	wire cp_an_fast     = (ir_q[5:3] == 3'b010) && cp_fast_mem_ok;
+	wire cp_d16_fast    = (ir_q[5:3] == 3'b101) && cp_fast_mem_ok;
+	wire [3:0] cp_ea_disp_idx = (ir_q[5:4] == 2'b00)  ? {3'b000, cir_resp_q[13]}         :
+	                            cp_an_fast            ? (cir_resp_q[13] ? 4'd14 : 4'd12) :
+	                            cp_d16_fast           ? (cir_resp_q[13] ? 4'd15 : 4'd13) :
+	                            (ir_q[5:3] != 3'b111) ? {1'b0, ir_q[5:3]}                :
 	                                                    (4'd7 + {1'b0, ir_q[2:0]});
 
 	wire ef_no_ind = (pipe_ext16[2:0] == 3'b000);
@@ -1013,7 +1018,7 @@ module mc68030_top
 	wire cp_rem_ge4    = (cp_rem_q[7:2] != 6'd0);
 	wire cp_rem_gt4    = cp_rem_ge4 && (cp_rem_q != 8'd4);
 	wire is_c005_uword = is_ff_op && (uword.imm16 == 16'hC005);
-	wire is_c008_uword = is_ff_op && (uword.imm16 == 16'hC008);
+	wire is_c008_uword = is_ff_op && ((uword.imm16 == 16'hC008) || (uword.imm16 == 16'hC009));
 	wire cp_more_cond  = is_c008_uword  ? (cp_rem_gt4 || (cp_rem_q == 8'd3)) :
 	                     is_c005_uword  ? cp_rem_gt4                         :
 	                     uword.imm16[2] ? cp_rem_ge4                         : cp_rem_nz;
@@ -2205,7 +2210,7 @@ module mc68030_top
 						16'hC005: begin
 							cp_rem_q <= (cp_rem_q >= 8'd4) ? (cp_rem_q - 8'd4) : 8'd0;
 						end
-						16'hC008: begin
+						16'hC008, 16'hC009: begin
 							cp_rem_q <= cp_rem_q - {5'd0, cp_chunk_bytes};
 							cp_sub_q <= (cp_sub_q == 2'd2) ? 2'd0 : (cp_sub_q + 2'd1);
 						end

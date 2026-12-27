@@ -466,8 +466,8 @@ int main(int argc, char **argv) {
 	uint32_t db_raw = h.rd32(RESULTS_BASE + 0x38u);
 	double db_taken = static_cast<double>(db_raw - base_total - 200u) / 3200.0;
 	std::printf("  %-24s : %6.2f BCLKs  (MC68030UM ref ~  6.0)\n", "DBRA taken (cached)", db_taken);
-	if (std::fabs(db_taken - 6.0) > 2.0) {
-		std::fprintf(stderr, "FAIL: DBRA taken = %.2f BCLKs (MC68030UM target 6.0 +- 2.0)\n", db_taken);
+	if (std::fabs(db_taken - 6.0) > 0.25) {
+		std::fprintf(stderr, "FAIL: DBRA taken = %.2f BCLKs (MC68030UM target 6.0 +- 0.25)\n", db_taken);
 		failed = true;
 	}
 
