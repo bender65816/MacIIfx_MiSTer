@@ -514,6 +514,23 @@ static void test_via1_and_rtc(Sim& sim) {
           sim.rtc_read_xpram(0x09) == 0xCC &&
           sim.rtc_read_xpram(0x0B) == 0x84,
           "Valid NVRAM load preserves customized SPVolCtl/SPClikCaret/SPMisc2");
+
+    // 11. Live host_timestamp[32] toggle after cold_reset loads MiSTer wall-clock time
+    sim.reset_all(0ULL);
+    uint32_t sec_def = ((uint32_t)sim.rtc_read_1byte(0x81) << 0)  |
+                       ((uint32_t)sim.rtc_read_1byte(0x85) << 8)  |
+                       ((uint32_t)sim.rtc_read_1byte(0x89) << 16) |
+                       ((uint32_t)sim.rtc_read_1byte(0x8D) << 24);
+    check(sec_def == 0xA0000000U, "RTC cold_reset with host_timestamp==0 starts at 0xA0000000");
+    sim.dut->host_timestamp = (1ULL << 32) | 0x67701234ULL;
+    sim.tick();
+    sim.tick();
+    uint32_t sec_live = ((uint32_t)sim.rtc_read_1byte(0x81) << 0)  |
+                        ((uint32_t)sim.rtc_read_1byte(0x85) << 8)  |
+                        ((uint32_t)sim.rtc_read_1byte(0x89) << 16) |
+                        ((uint32_t)sim.rtc_read_1byte(0x8D) << 24);
+    check(sec_live == (0x67701234U + 0x7C25B080U),
+          "RTC updates seconds when host_timestamp[32] toggles post-reset");
 }
 
 static void test_scc(Sim& sim) {
@@ -867,6 +884,27 @@ static void test_asc(Sim& sim) {
                 (int16_t)sim.dut->audio_l, (int16_t)sim.dut->audio_r);
     check((int16_t)sim.dut->audio_l > 10000 && (int16_t)sim.dut->audio_r < -10000,
           "ASC 344S0063 stereo wavetable masks $831/$833=0 and separates L/R");
+
+    // 7. 9.15 fixed-point wavetable phase indexing (phase[23:15]) & one-shot stop at phase[24]
+    sim.asc_write(0x801, 0x00);
+    sim.asc_write(0x805, 0x01); // Voice 0 one-shot enabled
+    // Phase = 0, Inc = 0x0000_8000 (1.0 sample/tick in 9.15 format -> 512 ticks to reach phase[24]=1)
+    sim.asc_write(0x810, 0x00); sim.asc_write(0x811, 0x00);
+    sim.asc_write(0x812, 0x00); sim.asc_write(0x813, 0x00);
+    sim.asc_write(0x814, 0x00); sim.asc_write(0x815, 0x00);
+    sim.asc_write(0x816, 0x80); sim.asc_write(0x817, 0x00);
+    sim.asc_write(0x801, 0x02);
+    for (int step = 0; step < 520; step++) {
+        sim.dut->ce_asc_22k25 = 1;
+        sim.tick();
+        sim.dut->ce_asc_22k25 = 0;
+        for (int k = 0; k < 8; k++) sim.tick();
+    }
+    uint32_t ph0 = ((uint32_t)sim.asc_read(0x810) << 24) |
+                   ((uint32_t)sim.asc_read(0x811) << 16) |
+                   ((uint32_t)sim.asc_read(0x812) << 8)  |
+                   ((uint32_t)sim.asc_read(0x813) << 0);
+    check(ph0 == 0x01000000U, "ASC 9.15 wavetable inc=0x8000 one-shot stops at phase=0x01000000 (512 samples)");
 }
 
 int main(int argc, char** argv) {

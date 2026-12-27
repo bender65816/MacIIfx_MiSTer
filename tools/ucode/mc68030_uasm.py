@@ -447,6 +447,14 @@ def assemble_uasm(uasm_path: Path) -> Tuple[List[int], Dict[str, int], int]:
         base_ef = labels["u_ea_full_tbl"]
         if labels.get("u_ea_full_slow") != base_ef + 7:
             raise ValueError("u_ea_full_tbl 8-entry hardware full-extension dispatch table layout mismatch")
+    if "u_bf_rd_tbl" in labels:
+        base_bfr = labels["u_bf_rd_tbl"]
+        if labels.get("u_bf_rd_1b") != base_bfr + 5:
+            raise ValueError("u_bf_rd_tbl 5-entry hardware bitfield read dispatch table layout mismatch")
+    if "u_bf_wr_tbl" in labels:
+        base_bfw = labels["u_bf_wr_tbl"]
+        if labels.get("u_bf_wr_1b") != base_bfw + 5:
+            raise ValueError("u_bf_wr_tbl 5-entry hardware bitfield write dispatch table layout mismatch")
 
     default_word = pack_uword(
         REG_SEL["SEL_NONE"],

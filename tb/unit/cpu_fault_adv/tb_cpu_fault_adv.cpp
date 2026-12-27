@@ -1566,6 +1566,117 @@ bool run_part7_silicon_accuracy(FaultHarness &h) {
 	return true;
 }
 
+// -----------------------------------------------------------------------------
+// Part 8: Exact 1..5-Byte Memory Bitfield Sizing Against Unmapped Guard Page
+//         & Unmapped-Page PMOVE -> JMP Prefetch Pipe Preservation (LC II / IIe Card)
+// -----------------------------------------------------------------------------
+bool run_part8_bf_sizing_and_pmove_pipe(FaultHarness &h) {
+	h.clear_ram();
+
+	// 2-level 4 KB-page tables (IS=8, PS=12, TIA=6, TIB=6 -> TC=$82C8_6600):
+	// Map pages 0..3 ($0000..$3FFF), page 8 ($8000..$8FFF), and stack pages 15..16 ($F000..$10FFF),
+	// plus mailbox page 63 ($00FF_F000). Leave page 4 ($4000..$4FFF, where PMOVE+JMP lives!)
+	// and page 9 ($9000..$9FFF, immediately after $8FFF!) UNMAPPED (DT=0)!
+	h.wr32(MMU_TBL_SUPV_A + 0u * 4u,  MMU_TBL_SUPV_B | 0x2u);
+	h.wr32(MMU_TBL_SUPV_A + 63u * 4u, MMU_TBL_SUPV_IO | 0x2u);
+	for (uint32_t p = 0; p < 64u; p++) {
+		bool map_it = (p <= 3u) || (p == 8u) || (p >= 15u && p <= 32u);
+		h.wr32(MMU_TBL_SUPV_B + p * 4u, map_it ? ((p << 12) | 0x1u) : 0x00000000u);
+	}
+	h.wr32(MMU_TBL_SUPV_IO + 63u * 4u, 0x00FFF041u);
+
+	// Any Vector 2 Bus Error fails immediately (proving neither PMOVE->JMP nor 1..5B BF touches unmapped pages)
+	{
+		Asm68k v2(0x0500u);
+		v2.move_l_imm_absl(DONE_FAIL | 0x80FFu, DONE_MAILBOX);
+		v2.bra_w(-2);
+		h.load_code(v2);
+		h.wr32(2u * 4u, 0x0500u);
+	}
+
+	h.wr32(0x00008000u, 0x7FFF0002u); // SRP hi
+	h.wr32(0x00008004u, MMU_TBL_SUPV_A);
+	h.wr32(0x00008008u, 0x7FFF0002u); // CRP hi
+	h.wr32(0x0000800Cu, MMU_TBL_SUPV_A);
+	h.wr32(0x00008010u, 0x82C86600u); // TC (E=1, SRE=1, PS=4KB, IS=8, TIA=6, TIB=6)
+
+	// Entry at $1000 (MMU initially OFF): load SRP/CRP, set A0=$8010 (&TC), A1=$2000, jump to $4000
+	{
+		Asm68k pre(CODE_BASE);
+		pre.pmove_absl_to_reg(0x00008000u, 0x4800u); // PMOVE SRP
+		pre.pmove_absl_to_reg(0x00008008u, 0x4C00u); // PMOVE CRP
+		pre.movea_l_imm(0, 0x00008010u);
+		pre.movea_l_imm(1, 0x00002000u);
+		pre.jmp_absl(0x00004000u);
+		h.load_code(pre);
+	}
+
+	// Unmapped bootstrap page $4000: PMOVE (A0), TC immediately followed by 2-word JMP (0,A1) in Stage C & Stage B!
+	{
+		Asm68k boot(0x00004000u);
+		boot.w16(0xF010u); boot.w16(0x4000u); // PMOVE (A0), TC (enables MMU where $4000 is DT=0!)
+		boot.w16(0x4EE9u); boot.w16(0x0000u); // JMP (0,A1) -> both words already in Stage C & B pipe, must NOT refetch!
+		h.load_code(boot);
+	}
+
+	// Target at $2000 (mapped): run 1B, 2B, 3B, 4B, and 5B bitfield R/W right up against unmapped $9000!
+	{
+		Asm68k cb(0x00002000u);
+		cb.movea_l_imm(4, 0x00008FF2u); // A4 = $8FF2 -> ($D,A4)=$8FFF, ($C,A4)=$8FFE, ($B,A4)=$8FFD, ($A,A4)=$8FFC, ($9,A4)=$8FFB
+
+		// 1-byte: BFINS D0, ($D,A4){6:2} (IIe card driver pattern!) & BFEXTU ($D,A4){6:2}, D1
+		cb.move_l_imm_absl(0x112233C0u, 0x00008FFCu);
+		cb.moveq(0, 3);
+		cb.w16(0xEFECu); cb.w16(0x0182u); cb.w16(0x000Du); // BFINS D0, ($D,A4){6:2}
+		cb.w16(0xE9ECu); cb.w16(0x1182u); cb.w16(0x000Du); // BFEXTU ($D,A4){6:2}, D1
+		cb.assert_dn_eq_u32(1, 0x00000003u, 0x8001u);
+		cb.assert_mem_eq_u32(0x00008FFCu, 0x112233C3u, 6, 0x8002u);
+
+		// 2-byte: BFINS D0, ($C,A4){7:2} ($8FFE..$8FFF) & BFEXTU ($C,A4){7:2}, D2
+		cb.move_l_imm_absl(0x11223240u, 0x00008FFCu);
+		cb.moveq(0, 3);
+		cb.w16(0xEFECu); cb.w16(0x01C2u); cb.w16(0x000Cu); // BFINS D0, ($C,A4){7:2}
+		cb.w16(0xE9ECu); cb.w16(0x21C2u); cb.w16(0x000Cu); // BFEXTU ($C,A4){7:2}, D2
+		cb.assert_dn_eq_u32(2, 0x00000003u, 0x8003u);
+		cb.assert_mem_eq_u32(0x00008FFCu, 0x112233C0u, 6, 0x8004u);
+
+		// 3-byte: BFINS D0, ($B,A4){7:10} ($8FFD..$8FFF) & BFEXTU ($B,A4){7:10}, D3
+		cb.move_l_imm_absl(0x11000000u, 0x00008FFCu);
+		cb.move_l_imm_dn(0, 0x000003FFu);
+		cb.w16(0xEFECu); cb.w16(0x01CAu); cb.w16(0x000Bu); // BFINS D0, ($B,A4){7:10}
+		cb.w16(0xE9ECu); cb.w16(0x31CAu); cb.w16(0x000Bu); // BFEXTU ($B,A4){7:10}, D3
+		cb.assert_dn_eq_u32(3, 0x000003FFu, 0x8005u);
+		cb.assert_mem_eq_u32(0x00008FFCu, 0x1101FF80u, 6, 0x8006u);
+
+		// 4-byte: BFINS D0, ($A,A4){0:32} ($8FFC..$8FFF)
+		cb.move_l_imm_dn(0, 0xCAFEBABEu);
+		cb.w16(0xEFECu); cb.w16(0x0000u); cb.w16(0x000Au); // BFINS D0, ($A,A4){0:32}
+		cb.assert_mem_eq_u32(0x00008FFCu, 0xCAFEBABEu, 6, 0x8007u);
+
+		// 5-byte: BFINS D0, ($9,A4){4:32} ($8FFB..$8FFF) & BFEXTU ($9,A4){4:32}, D5
+		cb.move_l_imm_absl(0xAA5512A0u, 0x00008FF8u);
+		cb.move_l_imm_absl(0x0000000Fu, 0x00008FFCu);
+		cb.move_l_imm_dn(0, 0x12345678u);
+		cb.w16(0xEFECu); cb.w16(0x0100u); cb.w16(0x0009u); // BFINS D0, ($9,A4){4:32}
+		cb.w16(0xE9ECu); cb.w16(0x5100u); cb.w16(0x0009u); // BFEXTU ($9,A4){4:32}, D5
+		cb.assert_dn_eq_u32(5, 0x12345678u, 0x8008u);
+		cb.assert_mem_eq_u32(0x00008FF8u, 0xAA5512A1u, 6, 0x8009u);
+		cb.assert_mem_eq_u32(0x00008FFCu, 0x2345678Fu, 6, 0x800Au);
+
+		cb.finish_ok();
+		h.load_code(cb);
+	}
+
+	h.reset_cpu(CODE_BASE);
+	if (!h.run_until_done()) {
+		std::fprintf(stderr, "FAIL: Part 8 exact 1..5B bitfield sizing & PMOVE->JMP pipe test\n");
+		return false;
+	}
+
+	std::printf("PASS [part8-bf-pmove]: Exact 1..5B BF memory sizing against unmapped guard page & PMOVE->JMP pipe preserved\n");
+	return true;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1579,6 +1690,7 @@ int main(int argc, char **argv) {
 	if (!run_part5_slow_ssw(h)) return 1;
 	if (!run_part6_cross_page_unaligned(h)) return 1;
 	if (!run_part7_silicon_accuracy(h)) return 1;
+	if (!run_part8_bf_sizing_and_pmove_pipe(h)) return 1;
 
 	std::printf("\nPASS [cpu_fault_adv]: All Format $A/$B /BERR & PMMU RTE torture tests passed\n");
 	return 0;

@@ -46,8 +46,8 @@ module asc_344s0063 (
 	reg  [2:0] vol_ctrl;          // $806[7:5] (bits [4:0] always 0)
 	reg  [1:0] clk_rate;          // $807[1:0]
 	reg  [7:0] scratch_reg [0:5]; // $80A..$80F
-	reg [31:0] wave_phase  [0:3]; // $810..$82F (16.16 phase per voice)
-	reg [31:0] wave_inc    [0:3]; // $810..$82F (16.16 increment per voice)
+	reg [31:0] wave_phase  [0:3]; // $810..$82F (9.15 phase per voice, index [23:15])
+	reg [31:0] wave_inc    [0:3]; // $810..$82F (9.15 increment per voice)
 	reg  [7:0] ch_mask     [0:7]; // $830..$837
 
 	// FIFO pointers & counts (1024 bytes each: Ch A = $000..$3FF, Ch B = $400..$7FF)
@@ -90,14 +90,14 @@ module asc_344s0063 (
 	always @(*) begin
 		case (eng_state)
 			ENG_FIFO0: eng_ram_raddr = {1'b1, rptr_b_lat};
-			ENG_WAV0:  eng_ram_raddr = {2'd1, wave_phase[1][24:16]};
-			ENG_WAV1:  eng_ram_raddr = {2'd2, wave_phase[2][24:16]};
-			ENG_WAV2:  eng_ram_raddr = {2'd3, wave_phase[3][24:16]};
+			ENG_WAV0:  eng_ram_raddr = {2'd1, wave_phase[1][23:15]};
+			ENG_WAV1:  eng_ram_raddr = {2'd2, wave_phase[2][23:15]};
+			ENG_WAV2:  eng_ram_raddr = {2'd3, wave_phase[3][23:15]};
 			default: begin
 				if (asc_mode == 2'd1)
 					eng_ram_raddr = {1'b0, rptr_a};
 				else
-					eng_ram_raddr = {2'd0, wave_phase[0][24:16]};
+					eng_ram_raddr = {2'd0, wave_phase[0][23:15]};
 			end
 		endcase
 	end
@@ -328,7 +328,7 @@ module asc_344s0063 (
 					target_l    <= wav_pcm_l;
 					target_r    <= wav_pcm_r;
 					for (k = 0; k < 4; k = k + 1) begin
-						if (!(wave_oneshot[k] && wave_phase[k][25]))
+						if (!(wave_oneshot[k] && wave_phase[k][24]))
 							wave_phase[k] <= wave_phase[k] + wave_inc[k];
 					end
 					eng_state   <= ENG_IDLE;

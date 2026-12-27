@@ -164,6 +164,7 @@ module iifx_via1_rtc (
 	reg        we_stb_r;
 	reg        cfg_addr32_prev;
 	reg        nvr_legacy_heal;
+	reg        host_ts_tog_prev;
 
 	reg  [2:0] rtc_state;
 	reg  [2:0] rtc_bit_cnt;
@@ -204,8 +205,9 @@ module iifx_via1_rtc (
 		write_protect  = 1'b1;
 		dirty_r        = 1'b0;
 		we_stb_r       = 1'b0;
-		cfg_addr32_prev = 1'b0;
-		nvr_legacy_heal = 1'b0;
+		cfg_addr32_prev  = 1'b0;
+		nvr_legacy_heal  = 1'b0;
+		host_ts_tog_prev = 1'b0;
 		rtc_state      = RTC_CMD;
 		rtc_bit_cnt    = 3'd0;
 		rtc_rx_shift   = 8'h00;
@@ -268,7 +270,12 @@ module iifx_via1_rtc (
 			rtc_tx_shift <= xpram_rtc_q;
 
 		if (cold_reset) begin
-			seconds        <= (host_timestamp != 33'd0) ? (host_timestamp[31:0] + 32'h7C25_B080) : 32'hA000_0000;
+			if (host_timestamp != 33'd0) begin
+				seconds          <= host_timestamp[31:0] + 32'h7C25_B080;
+				host_ts_tog_prev <= host_timestamp[32];
+			end else begin
+				seconds          <= 32'hA000_0000;
+			end
 			test_reg       <= 8'h00;
 			write_protect  <= 1'b1;
 			dirty_r        <= 1'b0;
@@ -293,8 +300,12 @@ module iifx_via1_rtc (
 			if (nvram_dirty_clr)
 				dirty_r <= 1'b0;
 
-			if (sec_tick)
+			if (host_timestamp[32] != host_ts_tog_prev) begin
+				host_ts_tog_prev <= host_timestamp[32];
+				seconds          <= host_timestamp[31:0] + 32'h7C25_B080;
+			end else if (sec_tick) begin
 				seconds <= seconds + 32'd1;
+			end
 
 			if (nvram_ext_we) begin
 				xpram_pend_we   <= 1'b1;
@@ -479,7 +490,7 @@ module iifx_via1_rtc (
 	assign nvram_dirty     = dirty_r;
 	assign nvram_we_stb    = we_stb_r;
 
-	wire _unused_ok = &{1'b0, host_timestamp[32], via_pb_out[6:3], via_ddrb[6:3],
+	wire _unused_ok = &{1'b0, via_pb_out[6:3], via_ddrb[6:3],
 		test_reg[5:0], rtc_rx_shift[7], via_pa_out_nc, via_ddra_nc,
 		via_ca2_out_nc, via_ca2_oe_nc, via_cb1_out_nc, via_cb1_oe_nc,
 		via_cb2_out_nc, via_cb2_oe_nc, via_pcr_nc};

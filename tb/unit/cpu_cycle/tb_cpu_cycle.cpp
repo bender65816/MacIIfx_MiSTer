@@ -320,6 +320,25 @@ int main(int argc, char **argv) {
 	cb.sub_l_dn_dn(6, 5);
 	cb.move_l_dn_absl(5, RESULTS_BASE + 0x38u);
 
+	// 11b) DBEQ taken (cc != F, Z=0 so EQ is false -> loops!): 32 inner x 100 outer = 3200 DBEQ-taken steps (exact 6.0 BCLKs)
+	cb.moveq(4, 3);
+	uint32_t dbne_warm = cb.pc();
+	cb.moveq(3, 31); // clears Z=0!
+	uint32_t dbne_w_in = cb.pc();
+	cb.w16(0x57CBu); cb.w16(static_cast<uint16_t>(static_cast<int32_t>(dbne_w_in) - static_cast<int32_t>(cb.pc())));
+	cb.dbra(4, dbne_warm);
+
+	cb.move_l_absl_dn(BCLK_REG, 6);
+	cb.moveq(4, 99);
+	uint32_t dbne_out = cb.pc();
+	cb.moveq(3, 31); // 2 BCLK, sets Z=0
+	uint32_t dbne_in = cb.pc();
+	cb.w16(0x57CBu); cb.w16(static_cast<uint16_t>(static_cast<int32_t>(dbne_in) - static_cast<int32_t>(cb.pc())));
+	cb.dbra(4, dbne_out);
+	cb.move_l_absl_dn(BCLK_REG, 5);
+	cb.sub_l_dn_dn(6, 5);
+	cb.move_l_dn_absl(5, RESULTS_BASE + 0x68u);
+
 	// 12) MOVEM.L (A0), D0-D3 cached D-cache hit vs uncached STERM read & posted-write overlap
 	cb.movea_l_imm(0, DATA_BASE + 0x100u);
 	emit_timed_loop(cb, RESULTS_BASE + 0x3Cu, 8, [](AsmBuf &a) {
@@ -468,6 +487,14 @@ int main(int argc, char **argv) {
 	std::printf("  %-24s : %6.2f BCLKs  (MC68030UM ref ~  6.0)\n", "DBRA taken (cached)", db_taken);
 	if (std::fabs(db_taken - 6.0) > 0.25) {
 		std::fprintf(stderr, "FAIL: DBRA taken = %.2f BCLKs (MC68030UM target 6.0 +- 0.25)\n", db_taken);
+		failed = true;
+	}
+
+	uint32_t dbne_raw = h.rd32(RESULTS_BASE + 0x68u);
+	double dbne_taken = static_cast<double>(dbne_raw - base_total - 200u) / 3200.0;
+	std::printf("  %-24s : %6.2f BCLKs  (MC68030UM ref ~  6.0)\n", "DBEQ taken (cached)", dbne_taken);
+	if (std::fabs(dbne_taken - 6.0) > 0.25) {
+		std::fprintf(stderr, "FAIL: DBEQ taken = %.2f BCLKs (MC68030UM target 6.0 +- 0.25)\n", dbne_taken);
 		failed = true;
 	}
 

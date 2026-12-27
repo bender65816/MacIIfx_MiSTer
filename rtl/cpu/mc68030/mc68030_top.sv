@@ -630,7 +630,7 @@ module mc68030_top
 			5'd7:  fmt_frame_word = flt_baddr_q;
 			5'd8:  fmt_frame_word = {flt_kind_q, flt_part_q[24], tr_t1_q, tr_t0_q, chg_flow_q, uflags_q, 1'b0, 4'h0, flt_upc_state_q[47:32]};
 			5'd9:  fmt_frame_word = mdr_q;
-			5'd10: fmt_frame_word = {3'd0, bf_w_q, flt_part_q[23:0]};
+			5'd10: fmt_frame_word = {bf_off_q[2:0], bf_w_q, flt_part_q[23:0]};
 			5'd11: fmt_frame_word = {ir_q, ctrl_ext_q};
 			5'd12: fmt_frame_word = {idx_ext_q, movem_mask_q};
 			default: fmt_frame_word = rf_b_rdata;
@@ -1035,6 +1035,9 @@ module mc68030_top
 
 	wire [5:0] bf_eff_w6    = (bf_w_q == 5'd0) ? 6'd32 : {1'b0, bf_w_q};
 	wire       bf_mem_5b    = ({3'd0, bf_off_q[2:0]} + bf_eff_w6) > 6'd32;
+	wire [4:0] bf_w_m1      = bf_w_q - 5'd1;
+	wire [5:0] bf_span_m1   = {3'd0, bf_off_q[2:0]} + {1'b0, bf_w_m1};
+	wire [2:0] bf_disp_idx  = bf_span_m1[5:3];
 
 	logic cond_mux;
 	always_comb begin
@@ -1179,13 +1182,18 @@ module mc68030_top
 	                       dec_ready_now && !any_walk_enter;
 	wire bnd_priv_trap   = bnd_can_dispatch && dec_entry.priv_inst && !sr_q[13];
 
-	// 1-cycle hardware CIR response (0xC800), CP <ea> (0xC802), & full-extension <ea> (0xC804) multi-way dispatch
+	// 1-cycle hardware CIR response (0xC800), CP <ea> (0xC802), full-ext <ea> (0xC804), & BF 1..5B (0xC806) multi-way dispatch
 	wire        is_cp_multiway = is_ff_op && (uword.imm16[15:11] == 5'b11001);
 	wire        is_cp_cir_disp = is_cp_multiway && (uword.imm16[2:1] == 2'b00);
-	wire        is_cp_ea_disp  = is_cp_multiway && uword.imm16[1];
-	wire        is_ef_disp     = is_cp_multiway && uword.imm16[2];
-	wire  [3:0] cp_disp_off    = is_ef_disp    ? {1'b0, ef_disp_idx} :
-	                             is_cp_ea_disp ? cp_ea_disp_idx      : {1'b0, cir_disp_idx};
+	logic [3:0] cp_disp_off;
+	always_comb begin
+		case (uword.imm16[2:1])
+			2'b00:   cp_disp_off = {1'b0, cir_disp_idx};
+			2'b01:   cp_disp_off = cp_ea_disp_idx;
+			2'b10:   cp_disp_off = {1'b0, ef_disp_idx};
+			default: cp_disp_off = {1'b0, bf_disp_idx};
+		endcase
+	end
 	wire [10:0] cp_disp_upc    = uword.target_upc + {7'd0, cp_disp_off};
 
 	// Mid-coprocessor Come-Again + IA=1 interrupt preemption
@@ -2175,6 +2183,7 @@ module mc68030_top
 											end
 											5'd9:  mdr_q <= eff_dmem_rdata;
 											5'd10: begin
+												bf_off_q[2:0]    <= eff_dmem_rdata[31:29];
 												bf_w_q           <= eff_dmem_rdata[28:24];
 												flt_part_q[23:0] <= eff_dmem_rdata[23:0];
 											end
@@ -2421,7 +2430,7 @@ module mc68030_top
 
 	wire _unused_ok = &{1'b0, upc_cur, dec_entry, eu_res_hi,
 		eu_movem_idx_unused, eu_movem_nz_unused, eu_div_quot8, eu_div_u16_ovf,
-		a_is_areg, d_is_a7, pmmu_tc_enable,
+		a_is_areg, d_is_a7, pmmu_tc_enable, bf_span_m1[2:0],
 		fault_ssw_out[15:9], wpb_save_state, uword.priv_req};
 
 endmodule
