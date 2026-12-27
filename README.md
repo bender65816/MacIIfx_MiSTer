@@ -14,15 +14,21 @@ Built from original Apple and Motorola hardware documentation, schematics, custo
 
 | Option | Values | Notes |
 | --- | --- | --- |
+| HDD (SCSI ID 0 / 1 / 2) | .img, .vhd, .hda | Persistent raw SCSI hard disk mounts |
+| CD-ROM (SCSI ID 3) | .iso, .toast | Persistent 2048-byte sector AppleCD 300 CD-ROM mount |
 | Floppy 1 / Floppy 2 | .dsk, .img, .dc42 | Dual internal high-density drives (400 KB / 800 KB GCR, 720 KB / 1.44 MB MFM) |
-| SCSI ID 0 / 1 / 2 HDD | .img, .vhd, .dav, .hd | Raw SCSI hard disk images |
-| SCSI ID 3 CD-ROM | .iso, .toast | 2048-byte sector AppleCD 300 CD-ROM |
-| Memory Size | 128 MB, 64 MB, 32 MB, 16 MB, 8 MB, 4 MB | 128 MB requires a dual-rank 128 MB SDRAM module; latched on reset |
-| Monitor (8-24) | 640x480 to 1152x870, Portrait, NTSC, PAL | Apple monitor sense strap on the Slot 9 video card; latched on reset |
-| RAM Parity (RPU) | Off, On | Optional RAM parity controller at 0x50F1E000; latched on reset |
-| 32-Bit Addressing | Off, On | Sets XPRAM 0x8A; enable for System 7.1/7.5.5 with RPU On and >= 16 MB RAM, disable for System 6.0.7 |
-| XPRAM NVRAM | .nvr, .sav | Auto-mounts `/media/fat/saves/MacIIfx/MacIIfx.nvr` and auto-saves XPRAM writes after 0.5 s |
-| Save XPRAM NVRAM | Trigger | Immediately flushes the 256-byte XPRAM to the mounted save file |
+| Memory | 128 MB, 64 MB, 32 MB, 16 MB, 8 MB, 4 MB | Automatically gated by installed SDRAM capacity (32, 64, or dual-rank 128 MB); applied on reset |
+| Audio & Video: Monitor | 640x480 to 1152x870, Portrait, NTSC, PAL | Monitor sense strap on the Slot 9 video card; applied on reset |
+| Audio & Video: Aspect ratio | Original, Full Screen, [ARC1], [ARC2] | Uses 64:87 for the 15-inch 640x870 portrait display and 4:3 for all other modes |
+| Audio & Video: Scale | Normal, V-Integer, Narrower HV-Integer, Wider HV-Integer | Live HDMI integer scaling |
+| Advanced: Mouse speed | Normal, /2, /4, /8 | ADB relative pointer divider with sub-count remainder accumulation |
+| Advanced: NuBus video | Authentic, Fast | Authentic 10 MHz Slot 9 NuBus pacing (~8 MB/s writes) or Fast 2-clock posted writes (20 MB/s) |
+| Advanced: RAM parity (RPU) | Off, On | Optional RAM parity controller at 0x50F1E000; applied on reset |
+| Advanced: 32-bit addressing | Off, On | Sets XPRAM 0x8A; enable for System 7.1/7.5.5 with RPU On and >= 16 MB RAM, disable for System 6.0.7 |
+| Advanced: PRAM image | .nvr | Auto-mounts `/media/fat/saves/MacIIfx/MacIIfx.nvr` and flushes dirty XPRAM after 0.5 s or on OSD open |
+| Advanced: Wipe PRAM | Trigger | Arms a factory 256-byte XPRAM reset that wipes and saves clean defaults on Apply and reset |
+| Interrupt (NMI / MacsBug) | Trigger | Asserts a Level 7 programmer's switch NMI to enter MacsBug or ROM MicroBug |
+| Apply and reset | Trigger | Resets the machine and applies pending configuration or PRAM wipe changes |
 
 ## Hardware Architecture
 
@@ -30,7 +36,7 @@ The Macintosh IIfx was Apple's fastest 68030 machine and had a fairly exotic sys
 
 In `rtl/`, the chipset is broken down along those same functional boundaries. The Fast Memory Controller (`rtl/mem/iifx_fmc.sv`) stitches Bank A and Bank B RAM from 4 MB up to 128 MB, holds the 32 KB direct-mapped write-through L2 cache in M10K blocks for zero-wait 2-clock /STERM read hits and 4-longword burst linefills, absorbs bursts of up to four back-to-back CPU writes at zero wait states in a 4-longword write FIFO, and invalidates stale L2 lines on Bus-Master SCSI DMA writes. Next to it, the optional RAM Parity Unit (`rtl/mem/iifx_rpu.sv`) supports wrong-parity fault injection, error address latching, and parity interrupt reporting.
 
-The Operating System Support block (`rtl/bus/iifx_oss.sv`) decodes the I/O space across 0x50000000-0x53FFFFFF, generates /BERR across undecoded regions, manages 16 programmable 3-bit interrupt priority masks alongside the 60 Hz system timer and 56-bit 15.6672 MHz free-running counter, and handles ROM overlay and soft power-off control. NuBus traffic goes through the Bus Interface Unit (`rtl/bus/iifx_biu30.sv`), which handles byte-lane steering, empty-slot /BERR timeouts, and a 10 MHz-paced posted write latch into NuBus Slot 9. Slot 9 houses the Macintosh Display Card 8•24 (`rtl/nubus/nubus_jmfb_824.sv`), driving 1 MB of VRAM across 1, 2, 4, and 8-bpp indexed modes plus 24-bpp Chunky-Planar direct color from 512x384 up to 1152x870, with its declaration ROM initialized directly in on-chip M10K memory.
+The Operating System Support block (`rtl/bus/iifx_oss.sv`) decodes the I/O space across 0x50000000-0x53FFFFFF, generates /BERR across undecoded regions, manages 16 programmable 3-bit interrupt priority masks alongside the 60 Hz system timer and 56-bit 15.6672 MHz free-running counter, and handles ROM overlay and soft power-off control. NuBus traffic goes through the Bus Interface Unit (`rtl/bus/iifx_biu30.sv`), which handles byte-lane steering, empty-slot /BERR timeouts, and a 10 MHz-paced posted write latch into NuBus Slot 9 with authentic multi-clock NuBus VRAM and control transaction timing by default (plus an optional Fast 2-clock posted-write mode in the OSD). Slot 9 houses the Macintosh Display Card 8•24 (`rtl/nubus/nubus_jmfb_824.sv`), driving 1 MB of VRAM across 1, 2, 4, and 8-bpp indexed modes plus 24-bpp Chunky-Planar direct color from 512x384 up to 1152x870, with its declaration ROM initialized directly in on-chip M10K memory.
 
 Peripheral I/O runs through two independent 1.9584 MHz CMOS 65C02 I/O processors (`rtl/iop/iifx_iop_344s1021.sv`), each backed by 32 KB of dual-port M10K SRAM and dual chained DMA channels. IOP 0 drives the dual-channel serial controller (`rtl/io/z8530_scc.sv`) in both Bypass mode (for early ROM boot and A/UX) and Enhanced IOP mode. IOP 1 executes Apple's unmodified downloaded 65C02 firmware to bit-bang ADB (`rtl/iop/iifx_adb_devices.sv`) for virtual Extended Keyboard and Mouse devices while driving the dual high-density floppy subsystem (`rtl/floppy/iifx_floppy_subsys.sv`) across 400 KB / 800 KB GCR and 720 KB / 1.44 MB MFM disks. Storage runs through the custom SCSI-DMA engine (`rtl/scsi/scsi_dma_344s0064.sv`) and virtual target layer (`rtl/scsi/scsi_targets.sv`), supporting PIO, handshaked and unhandshaked pseudo-DMA with a 10 MHz watchdog timer, and 32-bit Bus-Master DMA across three hard disk targets (IDs 0-2) and an AppleCD 300 CD-ROM (ID 3). Rounding out the board are VIA1 and the real-time clock with 256-byte XPRAM (`rtl/io/iifx_via1_rtc.sv`) plus the four-voice wavetable and stereo FIFO sound chip (`rtl/io/asc_344s0063.sv`) resampled cleanly to 48 kHz HDMI and I2S audio.
 
@@ -38,11 +44,11 @@ Peripheral I/O runs through two independent 1.9584 MHz CMOS 65C02 I/O processors
 
 Both the 40 MHz MC68030 CPU (`rtl/cpu/mc68030/`) and the 40 MHz MC68882 floating-point coprocessor (`rtl/fpu/mc68882/`) are clean-sheet SystemVerilog designs written specifically for Cyclone V FPGAs, aiming for cycle-accurate 40 MHz hardware speed and full silicon edge-case fidelity while still fitting comfortably alongside the rest of the IIfx chipset.
 
-The MC68030 core (`tools/ucode/mc68030.uasm` and `tools/ucode/mc68030_uasm.py`) comes in at 6,722 ALMs, 27 M10K blocks, and zero DSPs, and can be parameterized down to an MC68020 or MC68EC030. Rather than burning dozens of block RAMs on a raw 64K opcode table, a compact combinational equivalence encoder (`rtl/cpu/mc68030/mc68030_ucode_rom.sv`) folds the 16-bit M68000 opcode space into 163 instruction classes crossed with 12 effective-address shapes (2,037 active classes), feeding a 2048x36 M10K decode table and a 2048x80 horizontal microROM (1,467 words used) with a two-level hardware return stack. Hardware multi-way dispatch tables resolve FC=7 coprocessor response primitives, coprocessor effective addresses, and 68020/030 scaled full-extension addressing modes in a single clock. Memory operands forward directly from the Memory Data Register into the Execution Unit without extra scratch-register bounce cycles, register and postincrement/predecrement stores overlap address writebacks with memory writes, and cached short/word branches match the 4-clock not-taken and 6-clock taken timings of original 68030 silicon.
+The MC68030 core (`tools/ucode/mc68030.uasm` and `tools/ucode/mc68030_uasm.py`) comes in at 6,700 ALMs, 27 M10K blocks, and zero DSPs, and can be parameterized down to an MC68020 or MC68EC030. Rather than burning dozens of block RAMs on a raw 64K opcode table, a compact combinational equivalence encoder (`rtl/cpu/mc68030/mc68030_ucode_rom.sv`) folds the 16-bit M68000 opcode space into 163 instruction classes crossed with 12 effective-address shapes (2,037 active classes), feeding a 2048x36 M10K decode table and a 2048x80 horizontal microROM (1,467 words used) with a two-level hardware return stack. Hardware multi-way dispatch tables resolve FC=7 coprocessor response primitives, coprocessor effective addresses, and 68020/030 scaled full-extension addressing modes in a single clock. Memory operands forward directly from the Memory Data Register into the Execution Unit without extra scratch-register bounce cycles, register and postincrement/predecrement stores overlap address writebacks with memory writes, and cached short/word branches match the 4-clock not-taken and 6-clock taken timings of original 68030 silicon.
 
 Under the hood, a three-stage B/C/D instruction pipe and autonomous Address Unit (`rtl/cpu/mc68030/mc68030_pipe_au.sv`) carry prefetch bus and MMU faults lazily with each word so speculative fetches across unmapped guard pages never trip false exceptions. A 32x32 dual-read, single-write MLAB register file (`rtl/cpu/mc68030/mc68030_regfile.sv`) banks USP, ISP, and MSP in hardware and reserves dedicated PMMU table-walk registers so transparent ATC misses never clobber in-flight temporaries. The zero-DSP Execution Unit (`rtl/cpu/mc68030/mc68030_eu.sv`) shares one 32/64-bit barrel shifter across shifts, rotates, bitfields, and PMMU table-index extraction, paired with an iterative radix-4 Booth multiplier and non-restoring 64/32-bit divider matching undocumented 68030 overflow and divide-by-zero flags. The on-die PMMU (`rtl/cpu/mc68030/mc68030_pmmu.sv`) provides zero-wait translation through a 22-entry fully associative CAM ATC and 1-to-4-level hardware-assisted page table walks. An 80 MHz pure-posedge S0-S5 bus unit (`rtl/cpu/mc68030/mc68030_cache_biu.sv`) drives the 256-byte instruction and data caches, 4-longword burst fills, dynamic bus sizing, and /BERR + /HALT retries, while full 16-word Format A and 46-word Format B stack frames (`rtl/cpu/mc68030/mc68030_top.sv`) let demand-paged UNIX resume mid-instruction page faults on RTE.
 
-The companion 40 MHz MC68882 FPU (`rtl/fpu/mc68882/`) sits on the 68030 FC=7 coprocessor interface at 7,040 ALMs, 76 M10K blocks, and 3 DSP blocks. It runs a single-cycle 88-bit parallel mantissa ALU, 86-bit bidirectional barrel shifter with sticky-bit generation, 86-bit leading-zero counter, and 18-bit exponent unit (`rtl/fpu/mc68882/mc68882_apu.sv`), backed by a pipelined 3-DSP 76x76 hardware multiplier, a dedicated 80 MHz 77-bit non-restoring division and square-root stepper, and a 2-cycle-per-iteration CORDIC engine for all 19 transcendental functions. It supports integer, single, double, 80-bit extended-real, and Packed-Decimal formats, 22 ROM constants, and hardware pacer matching against Motorola's 40 MHz MC68882 cycle counts (21-clock FMOVE, 56-clock FADD/FSUB/FSGLMUL, 76-clock FMUL, 108-clock FDIV, 110-clock FSQRT, and 394-to-500-clock FSIN/FCOS/FATAN/FETOX). Just like a real 68882 rather than a 68881, its Conversion Unit and FP0-FP7 hazard scoreboard (`rtl/fpu/mc68882/mc68882_cir_biu.sv`) stage incoming instructions concurrently while the arithmetic unit is busy and preserve in-flight state across Null, 56-byte Idle (0x1F38), and 212-byte Busy (0x1FD4) FSAVE and FRESTORE context switches.
+The companion 40 MHz MC68882 FPU (`rtl/fpu/mc68882/`) sits on the 68030 FC=7 coprocessor interface at 7,017 ALMs, 76 M10K blocks, and 3 DSP blocks. It runs a single-cycle 88-bit parallel mantissa ALU, 86-bit bidirectional barrel shifter with sticky-bit generation, 86-bit leading-zero counter, and 18-bit exponent unit (`rtl/fpu/mc68882/mc68882_apu.sv`), backed by a pipelined 3-DSP 76x76 hardware multiplier, a dedicated 80 MHz 77-bit non-restoring division and square-root stepper, and a 2-cycle-per-iteration CORDIC engine for all 19 transcendental functions. It supports integer, single, double, 80-bit extended-real, and Packed-Decimal formats, 22 ROM constants, and hardware pacer matching against Motorola's 40 MHz MC68882 cycle counts (21-clock FMOVE, 56-clock FADD/FSUB/FSGLMUL, 76-clock FMUL, 108-clock FDIV, 110-clock FSQRT, and 394-to-500-clock FSIN/FCOS/FATAN/FETOX). Just like a real 68882 rather than a 68881, its Conversion Unit and FP0-FP7 hazard scoreboard (`rtl/fpu/mc68882/mc68882_cir_biu.sv`) stage incoming instructions concurrently while the arithmetic unit is busy and preserve in-flight state across Null, 56-byte Idle (0x1F38), and 212-byte Busy (0x1FD4) FSAVE and FRESTORE context switches.
 
 ## Accuracy, Tradeoffs, and Limitations
 
@@ -52,22 +58,22 @@ Because MiSTer SDRAM lacks 9th physical parity pins, `rtl/mem/iifx_rpu.sv` track
 
 ## Cyclone V Fit and 4-Corner Timing
 
-Synthesized and fitted with Quartus Prime 17.0.2 Lite Edition for the DE10-Nano Cyclone V SE (SEED 1, placement effort 2.5, multicorner TimeQuest analysis enabled).
+Synthesized and fitted with Quartus Prime 17.0.2 Lite Edition for the DE10-Nano Cyclone V SE (SEED 2, placement effort 2.5, multicorner TimeQuest analysis enabled).
 
 ### Resource Utilization
 
 | Resource | Used | Available | Utilization |
 | --- | ---: | ---: | ---: |
-| Logic Utilization (ALMs) | 30,147 | 41,910 | 71.93% |
-| Total Registers | 27,688 | — | — |
-| M10K RAM Blocks | 306 | 553 | 55.33% |
-| Block Memory Bits | 2,443,828 | 5,662,720 | 43.16% |
+| Logic Utilization (ALMs) | 30,492 | 41,910 | 72.76% |
+| Total Registers | 28,197 | — | — |
+| M10K RAM Blocks | 305 | 553 | 55.15% |
+| Block Memory Bits | 2,443,700 | 5,662,720 | 43.15% |
 | DSP Blocks | 27 | 112 | 24.11% |
 | PLLs | 3 | 6 | 50.00% |
 
 Processor subsystem breakdown:
-- `mc68030_top` (`rtl/cpu/mc68030/`): 6,722.4 ALMs, 27 M10Ks (225,280 bits), 0 DSPs.
-- `mc68882_top` (`rtl/fpu/mc68882/`): 7,040.0 ALMs, 76 M10Ks (700,760 bits), 3 DSPs.
+- `mc68030_top` (`rtl/cpu/mc68030/`): 6,700.3 ALMs, 27 M10Ks (225,280 bits), 0 DSPs.
+- `mc68882_top` (`rtl/fpu/mc68882/`): 7,016.9 ALMs, 76 M10Ks (700,760 bits), 3 DSPs.
 
 ### 4-Corner TimeQuest Timing Summary (0.000 ns TNS)
 
@@ -75,14 +81,14 @@ Closed across all four industrial voltage-temperature corners (Slow 1100mV 100C,
 
 | Clock Domain | Frequency | Worst Setup Slack | Worst Hold Slack | Setup TNS | Hold TNS |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| clk_40 (CPU, FPU, FMC, NuBus, I/O) | 40.000 MHz | +0.026 ns | +0.126 ns | 0.000 ns | 0.000 ns |
-| clk_80 (SDRAM, L2, FPU Div/Sqrt, DDR3 Arb) | 80.000 MHz | +0.445 ns | +0.164 ns | 0.000 ns | 0.000 ns |
-| clk_vid_100 (Video Pixel Mux) | 100.000 MHz | +1.009 ns | +0.079 ns | 0.000 ns | 0.000 ns |
-| pll_hdmi (1080p60 HDMI Scaler) | 148.500 MHz | +0.430 ns | +0.099 ns | 0.000 ns | 0.000 ns |
-| h2f_user0_clk (HPS sysmem) | 100.000 MHz | +4.213 ns | +0.152 ns | 0.000 ns | 0.000 ns |
-| pll_audio (Audio Out) | 24.576 MHz | +12.853 ns | +0.125 ns | 0.000 ns | 0.000 ns |
-| FPGA_CLK1_50 / FPGA_CLK2_50 | 50.000 MHz | +6.066 ns | +0.118 ns | 0.000 ns | 0.000 ns |
-| Design-Wide Worst-Case | — | +0.026 ns | +0.079 ns | 0.000 ns | 0.000 ns |
+| clk_40 (CPU, FPU, FMC, NuBus, I/O) | 40.000 MHz | +0.433 ns | +0.121 ns | 0.000 ns | 0.000 ns |
+| clk_80 (SDRAM, L2, FPU Div/Sqrt, DDR3 Arb) | 80.000 MHz | +0.320 ns | +0.164 ns | 0.000 ns | 0.000 ns |
+| clk_vid_100 (Video Pixel Mux & Scaling) | 100.000 MHz | +0.953 ns | +0.078 ns | 0.000 ns | 0.000 ns |
+| pll_hdmi (1080p60 HDMI Scaler) | 148.500 MHz | +0.024 ns | +0.111 ns | 0.000 ns | 0.000 ns |
+| h2f_user0_clk (HPS sysmem) | 100.000 MHz | +3.897 ns | +0.150 ns | 0.000 ns | 0.000 ns |
+| pll_audio (Audio Out) | 24.576 MHz | +13.730 ns | +0.119 ns | 0.000 ns | 0.000 ns |
+| FPGA_CLK1_50 / FPGA_CLK2_50 | 50.000 MHz | +5.970 ns | +0.121 ns | 0.000 ns | 0.000 ns |
+| Design-Wide Worst-Case | — | +0.024 ns | +0.078 ns | 0.000 ns | 0.000 ns |
 
 ## Verification
 

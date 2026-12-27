@@ -3,6 +3,11 @@ module iifx_adb_devices (
 	input  wire        clk_40,
 	input  wire        reset,
 	input  wire        ce_1m9584,
+	input  wire  [1:0] cfg_mouse_div
+`ifdef VERILATOR
+	                                 = 2'd0
+`endif
+	,
 	input  wire [10:0] ps2_key,
 	input  wire [24:0] ps2_mouse,
 	input  wire        adb_host_drive_low, // IOP 1 $F032 bit 1 (GPOUT0 = 1 pulls ADB low)
@@ -149,7 +154,7 @@ module iifx_adb_devices (
 	logic  [7:0] kbd_handler;
 	logic        kbd_srq_en;
 	logic [15:0] kbd_reg2;        // Active-low modifiers & LEDs
-	logic  [7:0] kbd_fifo [0:15];
+	(* ramstyle = "logic" *) logic [7:0] kbd_fifo [0:15];
 	logic  [3:0] kbd_wr_ptr, kbd_rd_ptr;
 	logic  [4:0] kbd_count;
 	wire         kbd_has_data = (kbd_count != 5'd0);
@@ -235,13 +240,21 @@ module iifx_adb_devices (
 	wire [3:0] cmd_addr = cmd_byte[7:4];
 	wire [1:0] cmd_reg  = cmd_byte[1:0];
 
-	wire _unused_ok = &{1'b0, ps2_mouse[7:6], ps2_mouse[3:1], cmd_byte[3:2]};
-
 	// Arbitrate clk_40 PS/2 capture vs ce_1m9584 ADB command updates
 	logic  [7:0] ps2_mapped;
 	logic        ps2_key_push_raw;
 	logic        ps2_mse_stb;
+	logic signed [10:0] ps2_raw_dx, ps2_raw_dy;
+	logic signed [11:0] ps2_acc_dx, ps2_acc_dy;
+	logic        [11:0] ps2_abs_dx, ps2_abs_dy;
+	logic        [11:0] ps2_qabs_dx, ps2_qabs_dy;
+
+	wire _unused_ok = &{1'b0, ps2_mouse[7:6], ps2_mouse[3:1], cmd_byte[3:2],
+	                    ps2_qabs_dx[11], ps2_qabs_dy[11]};
 	logic signed [10:0] ps2_dx_ext, ps2_dy_ext;
+	logic signed  [3:0] mse_rem_acc_x, mse_rem_acc_y;
+	logic signed  [3:0] mse_rem_next_x, mse_rem_next_y;
+	logic         [1:0] mse_div_prev;
 	logic        ps2_btn_in;
 	logic        ps2_btn_edge;
 	logic        ps2_has_mot;
@@ -269,9 +282,19 @@ module iifx_adb_devices (
 		ps2_mapped       = ps2_to_adb(ps2_key[8], ps2_key[7:0]);
 		ps2_key_push_raw = (ps2_key[10] != ps2_key_stb_d) && ps2_mapped[7];
 
-		ps2_mse_stb  = (ps2_mouse[24] != ps2_mouse_stb_d);
-		ps2_dx_ext   = ps2_mse_stb ? {{2{ps2_mouse[4]}}, ps2_mouse[4], ps2_mouse[15:8]} : 11'sd0;
-		ps2_dy_ext   = ps2_mse_stb ? -{{2{ps2_mouse[5]}}, ps2_mouse[5], ps2_mouse[23:16]} : 11'sd0;
+		ps2_mse_stb = (ps2_mouse[24] != ps2_mouse_stb_d);
+		ps2_raw_dx  = ps2_mse_stb ? {{2{ps2_mouse[4]}}, ps2_mouse[4], ps2_mouse[15:8]} : 11'sd0;
+		ps2_raw_dy  = ps2_mse_stb ? -{{2{ps2_mouse[5]}}, ps2_mouse[5], ps2_mouse[23:16]} : 11'sd0;
+		ps2_acc_dx  = $signed({ps2_raw_dx[10], ps2_raw_dx}) + $signed({{8{mse_rem_acc_x[3]}}, mse_rem_acc_x});
+		ps2_acc_dy  = $signed({ps2_raw_dy[10], ps2_raw_dy}) + $signed({{8{mse_rem_acc_y[3]}}, mse_rem_acc_y});
+		ps2_abs_dx  = ps2_acc_dx[11] ? (~ps2_acc_dx + 12'd1) : ps2_acc_dx;
+		ps2_abs_dy  = ps2_acc_dy[11] ? (~ps2_acc_dy + 12'd1) : ps2_acc_dy;
+		ps2_qabs_dx = ps2_abs_dx >> cfg_mouse_div;
+		ps2_qabs_dy = ps2_abs_dy >> cfg_mouse_div;
+		ps2_dx_ext  = ps2_mse_stb ? (ps2_acc_dx[11] ? -$signed(ps2_qabs_dx[10:0]) : $signed(ps2_qabs_dx[10:0])) : 11'sd0;
+		ps2_dy_ext  = ps2_mse_stb ? (ps2_acc_dy[11] ? -$signed(ps2_qabs_dy[10:0]) : $signed(ps2_qabs_dy[10:0])) : 11'sd0;
+		mse_rem_next_x = 4'(ps2_acc_dx - ($signed({ps2_dx_ext[10], ps2_dx_ext}) <<< cfg_mouse_div));
+		mse_rem_next_y = 4'(ps2_acc_dy - ($signed({ps2_dy_ext[10], ps2_dy_ext}) <<< cfg_mouse_div));
 		ps2_btn_in   = ps2_mouse[0];
 		ps2_btn_edge = ps2_mse_stb && (ps2_btn_in != mse_last_btn);
 		ps2_has_mot  = ps2_mse_stb && ((ps2_dx_ext != 11'sd0) || (ps2_dy_ext != 11'sd0));
@@ -351,6 +374,9 @@ module iifx_adb_devices (
 			mse_wr_ptr        <= 3'd0;
 			mse_cnt           <= 4'd0;
 			mse_last_btn      <= ps2_mouse[0];
+			mse_rem_acc_x     <= 4'sd0;
+			mse_rem_acc_y     <= 4'sd0;
+			mse_div_prev      <= cfg_mouse_div;
 			for (int i = 0; i < 8; i++) begin
 				mse_q_btn[i]  <= 1'b0;
 				mse_q_edge[i] <= 1'b0;
@@ -406,6 +432,14 @@ module iifx_adb_devices (
 			// Ordered Mouse Motion & Button Event Queue
 			// ----------------------------------------------------------------
 			ps2_mouse_stb_d <= ps2_mouse[24];
+			mse_div_prev    <= cfg_mouse_div;
+			if (adb_mse_clr || (cfg_mouse_div != mse_div_prev)) begin
+				mse_rem_acc_x <= 4'sd0;
+				mse_rem_acc_y <= 4'sd0;
+			end else if (ps2_mse_stb) begin
+				mse_rem_acc_x <= mse_rem_next_x;
+				mse_rem_acc_y <= mse_rem_next_y;
+			end
 			if (adb_mse_clr) begin
 				mse_rd_ptr <= 3'd0;
 				mse_wr_ptr <= 3'd0;

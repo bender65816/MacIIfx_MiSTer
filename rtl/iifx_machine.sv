@@ -26,6 +26,31 @@ module iifx_machine
 	                                         = 1'b0
 `endif
 	,
+	input  wire               nvram_wipe_req
+`ifdef VERILATOR
+	                                         = 1'b0
+`endif
+	,
+	input  wire               osd_status
+`ifdef VERILATOR
+	                                     = 1'b0
+`endif
+	,
+	input  wire               cfg_nubus_fast
+`ifdef VERILATOR
+	                                         = 1'b0
+`endif
+	,
+	input  wire         [1:0] cfg_mouse_div
+`ifdef VERILATOR
+	                                        = 2'd0
+`endif
+	,
+	input  wire               nmi_req_trig
+`ifdef VERILATOR
+	                                       = 1'b0
+`endif
+	,
 	output wire               nvram_load_busy,
 	input  wire        [32:0] host_timestamp,
 
@@ -246,7 +271,11 @@ module iifx_machine
 	logic        nvr_ro;
 	logic        nvr_img_prev;
 	logic        nvr_save_req_prev;
+	logic        nvr_wipe_req_prev;
+	logic        nvr_osd_prev;
 	logic        nvr_pend_save;
+	logic        nvr_wiping;
+	logic  [7:0] nvr_wipe_idx;
 	logic [24:0] nvr_save_timer;
 	logic [23:0] nvr_load_tmo;
 	logic        nvr_rd_nonempty;
@@ -255,6 +284,7 @@ module iifx_machine
 	logic        nvr_fill_valid;
 	logic  [7:0] nvr_fill_idx;
 	logic        nvr_ext_we;
+	logic        nvr_ext_wipe;
 	logic  [7:0] nvr_ext_addr;
 	logic  [7:0] nvr_ext_wdata;
 	logic        nvr_dirty_clr;
@@ -266,13 +296,43 @@ module iifx_machine
 	logic  [7:0] nvr_q_lo, nvr_q_hi;
 	logic        sd_rd_6, sd_wr_6;
 
+	function automatic [7:0] xpram_factory_byte(input [7:0] addr, input addr32);
+		case (addr)
+			8'h08:   xpram_factory_byte = 8'h17;
+			8'h09:   xpram_factory_byte = 8'h88;
+			8'h0B:   xpram_factory_byte = 8'h4C;
+			8'h0C:   xpram_factory_byte = 8'h4E; // 'N'
+			8'h0D:   xpram_factory_byte = 8'h75; // 'u'
+			8'h0E:   xpram_factory_byte = 8'h4D; // 'M'
+			8'h0F:   xpram_factory_byte = 8'h63; // 'c'
+			8'h10:   xpram_factory_byte = 8'hA8; // SPValid
+			8'h14:   xpram_factory_byte = 8'hCC;
+			8'h15:   xpram_factory_byte = 8'h0A;
+			8'h16:   xpram_factory_byte = 8'hCC;
+			8'h17:   xpram_factory_byte = 8'h0A;
+			8'h1D:   xpram_factory_byte = 8'h02;
+			8'h1E:   xpram_factory_byte = 8'h63;
+			8'h77:   xpram_factory_byte = 8'h01; // osDefault = 1
+			8'h78:   xpram_factory_byte = 8'hFF; // bootDefault
+			8'h79:   xpram_factory_byte = 8'hFF;
+			8'h7A:   xpram_factory_byte = 8'hFF;
+			8'h7B:   xpram_factory_byte = 8'hDF;
+			8'h8A:   xpram_factory_byte = addr32 ? 8'h05 : 8'h00;
+			default: xpram_factory_byte = 8'h00;
+		endcase
+	endfunction
+
 	initial begin
 		nvr_state         = NVR_IDLE;
 		nvr_mounted       = 1'b0;
 		nvr_ro            = 1'b1;
 		nvr_img_prev      = 1'b0;
 		nvr_save_req_prev = 1'b0;
+		nvr_wipe_req_prev = 1'b0;
+		nvr_osd_prev      = 1'b0;
 		nvr_pend_save     = 1'b0;
+		nvr_wiping        = 1'b0;
+		nvr_wipe_idx      = 8'd0;
 		nvr_save_timer    = 25'd0;
 		nvr_load_tmo      = 24'd0;
 		nvr_rd_nonempty   = 1'b0;
@@ -281,6 +341,7 @@ module iifx_machine
 		nvr_fill_valid    = 1'b0;
 		nvr_fill_idx      = 8'd0;
 		nvr_ext_we        = 1'b0;
+		nvr_ext_wipe      = 1'b0;
 		nvr_ext_addr      = 8'd0;
 		nvr_ext_wdata     = 8'h00;
 		nvr_dirty_clr     = 1'b0;
@@ -313,21 +374,27 @@ module iifx_machine
 	assign sd_rd[6]        = sd_rd_6;
 	assign sd_wr[6]        = sd_wr_6;
 	assign sd_buff_din[6]  = (sd_buff_addr < 13'd128) ? {nvr_q_hi, nvr_q_lo} : 16'h0000;
-	assign nvram_load_busy = (nvr_load_tmo != 24'd0) &&
-	                         ((nvr_state == NVR_RD_REQ) || (nvr_state == NVR_RD_WAIT) ||
-	                          (nvr_state == NVR_RD_APPLY) || nvr_apply_valid || nvr_ext_we);
+	assign nvram_load_busy = nvr_wiping ||
+	                         ((nvr_load_tmo != 24'd0) &&
+	                          ((nvr_state == NVR_RD_REQ) || (nvr_state == NVR_RD_WAIT) ||
+	                           (nvr_state == NVR_RD_APPLY) || nvr_apply_valid || nvr_ext_we));
 
 	always @(posedge clk_40) begin
 		nvr_ext_we        <= 1'b0;
+		nvr_ext_wipe      <= 1'b0;
 		nvr_fill_valid    <= 1'b0;
 		nvr_apply_valid   <= 1'b0;
 		nvr_dirty_clr     <= 1'b0;
 		nvr_img_prev      <= img_mounted[6];
 		nvr_save_req_prev <= nvram_save_req;
+		nvr_wipe_req_prev <= nvram_wipe_req;
+		nvr_osd_prev      <= osd_status;
 
 		if (cold_reset) begin
 			nvr_state       <= NVR_IDLE;
 			nvr_pend_save   <= 1'b0;
+			nvr_wiping      <= 1'b0;
+			nvr_wipe_idx    <= 8'd0;
 			nvr_save_timer  <= 25'd0;
 			nvr_load_tmo    <= 24'd0;
 			nvr_rd_nonempty <= 1'b0;
@@ -340,13 +407,32 @@ module iifx_machine
 			if (nvr_load_tmo != 24'd0)
 				nvr_load_tmo <= nvr_load_tmo - 24'd1;
 
-			if (nvr_apply_valid) begin
+			if (nvram_wipe_req && !nvr_wipe_req_prev) begin
+				nvr_wiping   <= 1'b1;
+				nvr_wipe_idx <= 8'd0;
+			end else if (nvr_wiping) begin
+				nvr_ext_we    <= 1'b1;
+				nvr_ext_wipe  <= 1'b1;
+				nvr_ext_addr  <= nvr_wipe_idx;
+				nvr_ext_wdata <= xpram_factory_byte(nvr_wipe_idx, cfg_addr32_en);
+				if (nvr_wipe_idx == 8'd255) begin
+					nvr_wiping <= 1'b0;
+					if (nvr_mounted && !nvr_ro) begin
+						nvr_pend_save  <= 1'b1;
+						nvr_save_timer <= 25'd0;
+					end
+				end else begin
+					nvr_wipe_idx <= nvr_wipe_idx + 8'd1;
+				end
+			end else if (nvr_apply_valid) begin
 				nvr_ext_we    <= 1'b1;
 				nvr_ext_addr  <= nvr_fill_idx;
 				nvr_ext_wdata <= nvr_fill_idx[0] ? nvr_q_hi : nvr_q_lo;
 			end
 
-			if (nvram_save_req && !nvr_save_req_prev && nvr_mounted && !nvr_ro) begin
+			if (((nvram_save_req && !nvr_save_req_prev) ||
+			     (osd_status && !nvr_osd_prev && (nvr_pend_save || nvram_dirty))) &&
+			    nvr_mounted && !nvr_ro) begin
 				nvr_pend_save  <= 1'b1;
 				nvr_save_timer <= 25'd0;
 			end else if (nvram_we_stb && nvr_mounted && !nvr_ro) begin
@@ -372,7 +458,7 @@ module iifx_machine
 							nvr_save_timer <= NVR_COALESCE_CLKS;
 						end
 					end else if ((nvr_pend_save || (nvram_dirty && nvr_mounted && !nvr_ro)) &&
-					             (nvr_save_timer == 25'd0) && !reset && !nvr_apply_valid) begin
+					             (nvr_save_timer == 25'd0) && !reset && !nvr_apply_valid && !nvr_wiping) begin
 						nvr_pend_save <= 1'b0;
 						nvr_dirty_clr <= 1'b1;
 						nvr_scan_idx  <= 8'd0;
@@ -517,13 +603,36 @@ module iifx_machine
 	end
 	wire periph_reset = periph_reset_q;
 
-	logic [2:0] cpu_ipl_n_q;
-	initial cpu_ipl_n_q = 3'b111;
+	// Programmer's interrupt switch (Level-7 NMI, autovectored to Vector 31 $007C)
+	logic        nmi_trig_prev;
+	logic        nmi_latch;
+	logic [15:0] nmi_tmo;
+	logic  [2:0] cpu_ipl_n_q;
+	initial begin
+		nmi_trig_prev = 1'b0;
+		nmi_latch     = 1'b0;
+		nmi_tmo       = 16'd0;
+		cpu_ipl_n_q   = 3'b111;
+	end
+	wire nmi_iack_hit = !cpu_as_n && (cpu_fc == 3'b111) && (cpu_a[19:16] == 4'b1111) && (cpu_a[3:1] == 3'b111);
 	always @(posedge clk_40) begin
-		if (periph_reset_q)
+		nmi_trig_prev <= nmi_req_trig;
+		if (periph_reset_q) begin
+			nmi_latch   <= 1'b0;
+			nmi_tmo     <= 16'd0;
 			cpu_ipl_n_q <= 3'b111;
-		else
-			cpu_ipl_n_q <= cpu_ipl_n;
+		end else begin
+			if (nmi_req_trig && !nmi_trig_prev) begin
+				nmi_latch <= 1'b1;
+				nmi_tmo   <= 16'hFFFF;
+			end else if (nmi_latch) begin
+				if (nmi_iack_hit || (nmi_tmo == 16'd0))
+					nmi_latch <= 1'b0;
+				else
+					nmi_tmo <= nmi_tmo - 16'd1;
+			end
+			cpu_ipl_n_q <= nmi_latch ? 3'b000 : cpu_ipl_n;
+		end
 	end
 
 	mc68030_top #(
@@ -671,6 +780,7 @@ module iifx_machine
 		.clk_40          (clk_40),
 		.reset           (periph_reset),
 		.ce_10m          (ce.ce_10m),
+		.cfg_nubus_fast  (cfg_nubus_fast),
 		.reg_cs          (io_sel.sel_biu30),
 		.reg_as_n        (cpu_as_n),
 		.reg_ds_n        (cpu_ds_n),
@@ -1006,6 +1116,7 @@ module iifx_machine
 		.clk_40             (clk_40),
 		.reset              (periph_reset),
 		.ce_1m9584          (ce.ce_1m9584),
+		.cfg_mouse_div      (cfg_mouse_div),
 		.ps2_key            (ps2_key),
 		.ps2_mouse          (ps2_mouse),
 		.adb_host_drive_low (adb_drive_low),
@@ -1075,6 +1186,7 @@ module iifx_machine
 		.via_dsack0_n    (via_dsack0_n),
 		.nvram_ext_addr  (nvr_ext_addr),
 		.nvram_ext_we    (nvr_ext_we),
+		.nvram_ext_wipe  (nvr_ext_wipe),
 		.nvram_ext_wdata (nvr_ext_wdata),
 		.nvram_ext_rdata (nvr_ext_rdata),
 		.nvram_dirty_clr (nvr_dirty_clr),

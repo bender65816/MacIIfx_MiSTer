@@ -44,6 +44,7 @@ module tb_iop_adv_top (
 
 	// iifx_adb_devices
 	input  wire        adb_ce_1m9584,
+	input  wire  [1:0] adb_mouse_div,
 	input  wire [10:0] adb_ps2_key,
 	input  wire [24:0] adb_ps2_mouse,
 	input  wire        adb_host_drive_low,
@@ -99,6 +100,7 @@ module tb_iop_adv_top (
 		.clk_40             (clk),
 		.reset              (reset),
 		.ce_1m9584          (adb_ce_1m9584),
+		.cfg_mouse_div      (adb_mouse_div),
 		.ps2_key            (adb_ps2_key),
 		.ps2_mouse          (adb_ps2_mouse),
 		.adb_host_drive_low (adb_host_drive_low),

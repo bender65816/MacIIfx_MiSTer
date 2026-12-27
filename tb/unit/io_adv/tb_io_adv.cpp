@@ -42,7 +42,9 @@ struct ViaHarness {
         dut.via_din = 0;
         dut.nvram_ext_addr = 0;
         dut.nvram_ext_we = 0;
+        dut.nvram_ext_wipe = 0;
         dut.nvram_ext_wdata = 0;
+        dut.nvram_dirty_clr = 0;
         for (int i = 0; i < 8; i++) tick();
         dut.reset = 0;
         dut.cold_reset = 0;
@@ -280,6 +282,26 @@ static void test_via_rtc() {
         }
     }
     check(pram_ok, "XPRAM full 256-byte PramTest(#8A)");
+
+    // External Wipe PRAM port: writes verbatim factory bytes & marks nvram_dirty
+    v.dut.nvram_dirty_clr = 1;
+    v.tick();
+    v.dut.nvram_dirty_clr = 0;
+    v.tick();
+    check(v.dut.nvram_dirty == 0, "nvram_dirty_clr clears dirty flag");
+    v.dut.nvram_ext_we = 1;
+    v.dut.nvram_ext_wipe = 1;
+    v.dut.nvram_ext_addr = 0x09;
+    v.dut.nvram_ext_wdata = 0x88;
+    v.tick();
+    v.dut.nvram_ext_addr = 0x20;
+    v.dut.nvram_ext_wdata = 0x00;
+    v.tick();
+    v.dut.nvram_ext_we = 0;
+    v.dut.nvram_ext_wipe = 0;
+    v.tick();
+    check(v.dut.nvram_dirty == 1, "nvram_ext_wipe marks XPRAM dirty for SD flush");
+    check(v.xpram_read(0x09) == 0x88 && v.xpram_read(0x20) == 0x00, "nvram_ext_wipe restores XPRAM bytes");
 }
 
 // ============================================================================

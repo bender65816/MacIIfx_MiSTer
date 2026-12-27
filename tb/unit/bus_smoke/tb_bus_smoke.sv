@@ -59,6 +59,7 @@ module tb_bus_smoke
 
 	// BIU30 ports
 	input  wire        cpu_nubus_sel,
+	input  wire        cfg_nubus_fast,
 	output wire  [1:0] biu_reg_dout,
 	output wire        biu_reg_sterm_n,
 	output wire [31:0] biu_cpu_rdata,
@@ -155,6 +156,7 @@ module tb_bus_smoke
 		.clk_40          (clk_40),
 		.reset           (reset),
 		.ce_10m          (ce.ce_10m),
+		.cfg_nubus_fast  (cfg_nubus_fast),
 		.reg_cs          (io_sel.sel_biu30),
 		.reg_as_n        (cpu_as_n),
 		.reg_ds_n        (cpu_ds_n),

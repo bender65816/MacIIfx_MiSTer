@@ -411,6 +411,7 @@ struct BiuJmfbHarness {
 		biu.clk_40         = 0;
 		biu.reset          = 1;
 		biu.ce_10m         = 0;
+		biu.cfg_nubus_fast = 0;
 		biu.reg_cs         = 0;
 		biu.reg_as_n       = 1;
 		biu.reg_ds_n       = 1;
@@ -699,50 +700,83 @@ struct BiuJmfbHarness {
 };
 
 void test_biu30_posted_write_and_pacing(TestHarness &tb) {
-	std::printf("[5/6] BIU30 1-LW posted Slot $9 write latency & 10 MHz NuBus pacing test...\n");
+	std::printf("[5/6] BIU30 1-LW posted Slot $9 write latency & Authentic/Fast 10 MHz NuBus pacing test...\n");
 	BiuJmfbHarness h;
 	h.reset();
 
-	// 1st posted write (S2->S3 /DS): must release 68030 in 4 clk_40 cycles (3 clk_40 with S1 /DS)
+	// A. Authentic mode (cfg_nubus_fast = 0): 1st posted write = 5 clk_40 (4 with S1 /DS),
+	//    back-to-back VRAM writes = 20 clk_40 (5 NuBus clocks = 500 ns, 8.0 MB/s),
+	//    VRAM read = 24+ clk_40 (6 NuBus clocks = 600 ns).
+	h.biu.cfg_nubus_fast = 0;
+	int cyc_auth_s2 = 0;
+	bool ok_a1 = h.cpu_nubus_write(0xF9000000u, 0, 0x11223344u, cyc_auth_s2, false);
+	h.check(ok_a1 && cyc_auth_s2 == 5, "Authentic 1st posted Slot $9 write (S2->S3 /DS) != 5 clk_40 cycles");
+
+	h.step_clk40(24);
+	int cyc_auth_s1 = 0;
+	bool ok_a1_s1 = h.cpu_nubus_write(0xF9000004u, 0, 0x55667788u, cyc_auth_s1, true);
+	h.check(ok_a1_s1 && cyc_auth_s1 == 4, "Authentic 1st posted Slot $9 write (S1 /DS) != 4 clk_40 cycles");
+	h.step_clk40(24);
+
+	int auth_b2b[4] = {0, 0, 0, 0};
+	for (int i = 0; i < 4; ++i) {
+		bool ok = h.cpu_nubus_write(0xF9000100u + i * 4u, 0, 0xB0000000u | i, auth_b2b[i], false);
+		h.check(ok, "Authentic back-to-back posted Slot $9 write failed");
+	}
+	uint32_t auth_rd_val = 0;
+	int auth_rd_cyc = 0;
+	h.step_clk40(24);
+	bool ok_ard = h.cpu_nubus_read(0xF9000100u, 0, auth_rd_val, auth_rd_cyc);
+	std::printf("    Authentic BIU30+JMFB clk_40: 1st(S1)=%d 1st(S2)=%d b2b=[%d,%d,%d,%d] vram_rd=%d\n",
+	            cyc_auth_s1, cyc_auth_s2, auth_b2b[0], auth_b2b[1], auth_b2b[2], auth_b2b[3], auth_rd_cyc);
+	h.check(auth_b2b[0] == 5, "Authentic 1st write in back-to-back burst != 5 clk_40 cycles");
+	h.check(auth_b2b[1] == 20 && auth_b2b[2] == 20 && auth_b2b[3] == 20,
+	        "Authentic back-to-back VRAM writes not paced to 20 clk_40 cycles (5x ce_10m)");
+	h.check(ok_ard && auth_rd_val == 0xB0000000u && auth_rd_cyc >= 24 && auth_rd_cyc <= 27,
+	        "Authentic VRAM read not paced to ~24 clk_40 cycles (6x ce_10m)");
+
+	// B. Fast mode (cfg_nubus_fast = 1): 1st posted write = 4 clk_40 (3 with S1 /DS),
+	//    back-to-back writes = 8 clk_40 (2 NuBus clocks).
+	h.biu.cfg_nubus_fast = 1;
+	h.step_clk40(24);
 	int cyc_first_s2 = 0;
 	bool ok1 = h.cpu_nubus_write(0xF9000000u, 0, 0x11223344u, cyc_first_s2, false);
-	h.check(ok1 && cyc_first_s2 == 4, "1st posted Slot $9 write (S2->S3 /DS) != 4 clk_40 cycles");
+	h.check(ok1 && cyc_first_s2 == 4, "Fast 1st posted Slot $9 write (S2->S3 /DS) != 4 clk_40 cycles");
 
 	h.step_clk40(10); // let background posted write finish completely
 	int cyc_first_s1 = 0;
 	bool ok1_s1 = h.cpu_nubus_write(0xF9000004u, 0, 0x55667788u, cyc_first_s1, true);
-	h.check(ok1_s1 && cyc_first_s1 == 3, "1st posted Slot $9 write (S1 /DS) != 3 clk_40 cycles");
+	h.check(ok1_s1 && cyc_first_s1 == 3, "Fast 1st posted Slot $9 write (S1 /DS) != 3 clk_40 cycles");
 	h.step_clk40(10);
 
-	// Back-to-back posted writes: 1st write completes in 4 clk_40 cycles, subsequent writes
-	// pace to authentic 10 MHz NuBus (>= 2 x ce_10m = 8 clk_40 cycles per NuBus transaction)!
 	int b2b_cyc[4] = {0, 0, 0, 0};
 	for (int i = 0; i < 4; ++i) {
 		bool ok = h.cpu_nubus_write(0xF9000100u + i * 4u, 0, 0xA0000000u | i, b2b_cyc[i], false);
-		h.check(ok, "Back-to-back posted Slot $9 write failed");
+		h.check(ok, "Fast back-to-back posted Slot $9 write failed");
 	}
-	std::printf("    BIU30+JMFB MC68030 bus clk_40 cycles: 1st_wr(S1_DS)=%d 1st_wr(S2_DS)=%d b2b=[%d,%d,%d,%d]\n",
+	std::printf("    Fast BIU30+JMFB MC68030 bus clk_40 cycles: 1st_wr(S1_DS)=%d 1st_wr(S2_DS)=%d b2b=[%d,%d,%d,%d]\n",
 	            cyc_first_s1, cyc_first_s2, b2b_cyc[0], b2b_cyc[1], b2b_cyc[2], b2b_cyc[3]);
-	h.check(b2b_cyc[0] == 4, "1st write in back-to-back burst != 4 clk_40 cycles");
+	h.check(b2b_cyc[0] == 4, "Fast 1st write in back-to-back burst != 4 clk_40 cycles");
 	h.check(b2b_cyc[1] == 8 && b2b_cyc[2] == 8 && b2b_cyc[3] == 8,
-	        "Back-to-back posted Slot $9 writes not paced to 8 clk_40 cycles (2x ce_10m)");
+	        "Fast back-to-back posted Slot $9 writes not paced to 8 clk_40 cycles (2x ce_10m)");
 
-	// Local BIU30 status read ($50F1_8000) immediately after a posted write must wait
+	// Local BIU30 status read ($50F1_8000) immediately after an Authentic posted write must wait
 	// until the in-flight posted write finishes and reflect accurate last_tm!
-	h.step_clk40(10);
+	h.biu.cfg_nubus_fast = 0;
+	h.step_clk40(24);
 	int wr_c = 0, st_c = 0;
-	h.check(h.cpu_nubus_write(0xF9000200u, 0, 0xCAFEBABEu, wr_c, false) && wr_c == 4,
+	h.check(h.cpu_nubus_write(0xF9000200u, 0, 0xCAFEBABEu, wr_c, false) && wr_c == 5,
 	        "Posted write before status check");
 	uint8_t tm_ok = h.cpu_read_biu_status(st_c);
-	h.check(tm_ok == 0 && st_c > 2,
+	h.check(tm_ok == 0 && st_c > 10,
 	        "BIU30 reg_cs status read did not wait for in-flight posted write");
 
 	// Injected slave BERR on posted write: CPU write still posts immediately, then status read
 	// waits for background completion and reports last_tm == 2'b10!
-	h.step_clk40(4);
+	h.step_clk40(8);
 	h.inject_slot9_berr = true;
-	h.check(h.cpu_nubus_write(0xF9000204u, 0, 0xBAD0BEEFu, wr_c, false) && wr_c == 4,
-	        "Posted write with background BERR should still release CPU in 4 clk_40");
+	h.check(h.cpu_nubus_write(0xF9000204u, 0, 0xBAD0BEEFu, wr_c, false) && wr_c == 5,
+	        "Posted write with background BERR should still release CPU in 5 clk_40");
 	uint8_t tm_berr = h.cpu_read_biu_status(st_c);
 	h.inject_slot9_berr = false;
 	h.check(tm_berr == 2 && st_c > 2,
@@ -773,11 +807,11 @@ void test_biu30_raw_coherency_8bpp_and_24bpp(TestHarness &tb) {
 
 	// 1. 8-bpp Linear VRAM mode (JMFBCSR[2] = 0): immediate read after posted write + sub-word lanes
 	h.check(h.cpu_nubus_write(0xF9000000u + kRegJmfbCsr, 0, 0x00000000u, cyc), "Set 8-bpp mode");
-	h.step_clk40(8);
+	h.step_clk40(24);
 	for (uint32_t i = 0; i < 8; ++i) {
 		uint32_t addr = 0xF9001000u + i * 4u;
 		uint32_t val  = 0x13579BDFu ^ (i * 0x11111111u);
-		h.check(h.cpu_nubus_write(addr, 0, val, cyc) && cyc == 4, "8-bpp posted write");
+		h.check(h.cpu_nubus_write(addr, 0, val, cyc) && cyc == 5, "8-bpp posted write");
 		// Issue read on the VERY NEXT clk_40 cycle while posted write is still in flight!
 		h.check(h.cpu_nubus_read(addr, 0, rd, cyc) && rd == val,
 		        "8-bpp immediate read-after-posted-write mismatch");

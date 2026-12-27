@@ -272,7 +272,7 @@ static uint8_t biu_read_tm(Viifx_biu30& dut) {
     dut.reg_rw   = 1;
     dut.eval();
     uint8_t tm = 0;
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < 32; ++i) {
         bool ready = (dut.reg_sterm_n == 0);
         tm         = dut.reg_dout_d25_24 & 0x3;
         biu_tick(dut);
@@ -290,6 +290,7 @@ static void test_biu30() {
     dut.clk_40         = 0;
     dut.reset          = 1;
     dut.ce_10m         = 0;
+    dut.cfg_nubus_fast = 0;
     dut.reg_cs         = 0;
     dut.reg_as_n       = 1;
     dut.reg_ds_n       = 1;
@@ -410,57 +411,65 @@ static void test_biu30() {
         CHECK(tm == 0, "Slot $9 ack should yield TM1A:TM0A=2'b00, got %u", tm);
     }
 
-    // Slot $9 non-posted read + read-after-posted-write ordering check
-    dut.cpu_nubus_sel = 1;
-    dut.cpu_addr      = 0xF9000100u;
-    dut.cpu_siz       = 0;
-    dut.cpu_rw        = 0;
-    dut.cpu_wdata     = 0xCAFEBABEu;
-    dut.cpu_as_n      = 0;
-    dut.cpu_ds_n      = 0;
-    biu_tick(dut);
-    CHECK(dut.cpu_dsack0_n == 0, "1st posted write must assert /DSACK on 1st clock");
-    dut.cpu_nubus_sel = 0;
-    dut.cpu_as_n      = 1;
-    dut.cpu_ds_n      = 1;
-    biu_tick(dut);
-    // Slave acks the posted write on cycle 2, while 2x ce_10m NuBus pacing is still active
-    dut.slot9_ack = 1;
-    biu_tick(dut);
-    dut.slot9_ack = 0;
-
-    // Immediately launch CPU Slot $9 read while posted write is still finishing 10 MHz pacing
-    dut.cpu_nubus_sel = 1;
-    dut.cpu_addr      = 0xF9000100u;
-    dut.cpu_rw        = 1;
-    dut.cpu_as_n      = 0;
-    dut.cpu_ds_n      = 0;
-    dut.eval();
-    CHECK(dut.slot9_req == 0, "Read arriving during posted-write 10 MHz pacing must wait");
-    int wait_for_rd_req = 0;
-    while (!dut.slot9_req && wait_for_rd_req < 16) {
+    // Slot $9 non-posted read + read-after-posted-write ordering check (both Authentic and Fast modes)
+    for (int fast_mode = 0; fast_mode <= 1; ++fast_mode) {
+        dut.cfg_nubus_fast = fast_mode;
+        dut.cpu_nubus_sel  = 1;
+        dut.cpu_addr       = 0xF9000100u;
+        dut.cpu_siz        = 0;
+        dut.cpu_rw         = 0;
+        dut.cpu_wdata      = 0xCAFEBABEu;
+        dut.cpu_as_n       = 0;
+        dut.cpu_ds_n       = 0;
         biu_tick(dut);
-        ++wait_for_rd_req;
-    }
-    CHECK(dut.slot9_req == 1 && dut.slot9_we == 0 && wait_for_rd_req >= 4,
-          "Slot $9 read did not wait for 2x ce_10m posted-write completion (waited=%d)", wait_for_rd_req);
-    dut.slot9_rdata = 0xCAFEBABEu;
-    dut.slot9_ack   = 1;
-    biu_tick(dut);
-    dut.slot9_ack = 0;
-    bool got_rd_dsack = false;
-    for (int i = 0; i < 16; ++i) {
-        if (dut.cpu_dsack0_n == 0 && dut.cpu_dsack1_n == 0) {
-            got_rd_dsack = true;
-            break;
+        if (!fast_mode) {
+            CHECK(dut.cpu_dsack0_n == 1, "Authentic 1st posted write must wait 1 BCLK");
+            biu_tick(dut);
         }
+        CHECK(dut.cpu_dsack0_n == 0, "1st posted write must assert /DSACK");
+        dut.cpu_nubus_sel = 0;
+        dut.cpu_as_n      = 1;
+        dut.cpu_ds_n      = 1;
+        biu_tick(dut);
+        // Slave acks the posted write early, while 10 MHz NuBus pacing is still active
+        dut.slot9_ack = 1;
+        biu_tick(dut);
+        dut.slot9_ack = 0;
+
+        // Immediately launch CPU Slot $9 read while posted write is still finishing 10 MHz pacing
+        dut.cpu_nubus_sel = 1;
+        dut.cpu_addr      = 0xF9000100u;
+        dut.cpu_rw        = 1;
+        dut.cpu_as_n      = 0;
+        dut.cpu_ds_n      = 0;
+        dut.eval();
+        CHECK(dut.slot9_req == 0, "Read arriving during posted-write 10 MHz pacing must wait");
+        int wait_for_rd_req = 0;
+        while (!dut.slot9_req && wait_for_rd_req < 32) {
+            biu_tick(dut);
+            ++wait_for_rd_req;
+        }
+        int min_wait = fast_mode ? 4 : 15;
+        CHECK(dut.slot9_req == 1 && dut.slot9_we == 0 && wait_for_rd_req >= min_wait,
+              "Slot $9 read did not wait for posted-write completion (fast=%d waited=%d)", fast_mode, wait_for_rd_req);
+        dut.slot9_rdata = 0xCAFEBABEu;
+        dut.slot9_ack   = 1;
+        biu_tick(dut);
+        dut.slot9_ack = 0;
+        bool got_rd_dsack = false;
+        for (int i = 0; i < 32; ++i) {
+            if (dut.cpu_dsack0_n == 0 && dut.cpu_dsack1_n == 0) {
+                got_rd_dsack = true;
+                break;
+            }
+            biu_tick(dut);
+        }
+        CHECK(got_rd_dsack && dut.cpu_rdata == 0xCAFEBABEu, "Slot $9 paced read failed");
+        dut.cpu_nubus_sel = 0;
+        dut.cpu_as_n      = 1;
+        dut.cpu_ds_n      = 1;
         biu_tick(dut);
     }
-    CHECK(got_rd_dsack && dut.cpu_rdata == 0xCAFEBABEu, "Slot $9 paced read failed");
-    dut.cpu_nubus_sel = 0;
-    dut.cpu_as_n      = 1;
-    dut.cpu_ds_n      = 1;
-    biu_tick(dut);
 }
 
 int main(int argc, char** argv) {

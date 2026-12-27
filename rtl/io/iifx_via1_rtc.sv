@@ -26,6 +26,11 @@ module iifx_via1_rtc (
 	// Persistence port for 256-byte XPRAM (Slot 6 / NVRAM)
 	input  wire  [7:0] nvram_ext_addr,
 	input  wire        nvram_ext_we,
+	input  wire        nvram_ext_wipe
+`ifdef VERILATOR
+	                                  = 1'b0
+`endif
+	,
 	input  wire  [7:0] nvram_ext_wdata,
 	output wire  [7:0] nvram_ext_rdata,
 	input  wire        nvram_dirty_clr
@@ -295,21 +300,28 @@ module iifx_via1_rtc (
 				xpram_pend_we   <= 1'b1;
 				xpram_pend_addr <= nvram_ext_addr;
 				xpram_pend_data <= nvram_ext_wdata;
-				if (nvram_ext_addr == 8'h00)
+				if (nvram_ext_wipe) begin
 					nvr_legacy_heal <= 1'b0;
-				if ((nvram_ext_addr == 8'h08) && (nvram_ext_wdata == 8'h00)) begin
-					xpram_pend_data <= 8'h17;
 					dirty_r         <= 1'b1;
-					we_stb_r        <= 1'b1;
-				end else if ((nvram_ext_addr == 8'h09) && (nvram_ext_wdata == 8'h00)) begin
-					xpram_pend_data <= 8'h88;
-					nvr_legacy_heal <= 1'b1;
-					dirty_r         <= 1'b1;
-					we_stb_r        <= 1'b1;
-				end else if ((nvram_ext_addr == 8'h0B) && nvr_legacy_heal && (nvram_ext_wdata[6:0] == 7'h00)) begin
-					xpram_pend_data <= {nvram_ext_wdata[7], 7'h4C};
-				end else if ((nvram_ext_addr[7:2] == 6'b0010_00) && nvr_legacy_heal) begin
-					xpram_pend_data <= 8'h00;
+					if (nvram_ext_addr == 8'h8A)
+						cfg_addr32_prev <= cfg_addr32_en;
+				end else begin
+					if (nvram_ext_addr == 8'h00)
+						nvr_legacy_heal <= 1'b0;
+					if ((nvram_ext_addr == 8'h08) && (nvram_ext_wdata == 8'h00)) begin
+						xpram_pend_data <= 8'h17;
+						dirty_r         <= 1'b1;
+						we_stb_r        <= 1'b1;
+					end else if ((nvram_ext_addr == 8'h09) && (nvram_ext_wdata == 8'h00)) begin
+						xpram_pend_data <= 8'h88;
+						nvr_legacy_heal <= 1'b1;
+						dirty_r         <= 1'b1;
+						we_stb_r        <= 1'b1;
+					end else if ((nvram_ext_addr == 8'h0B) && nvr_legacy_heal && (nvram_ext_wdata[6:0] == 7'h00)) begin
+						xpram_pend_data <= {nvram_ext_wdata[7], 7'h4C};
+					end else if ((nvram_ext_addr[7:2] == 6'b0010_00) && nvr_legacy_heal) begin
+						xpram_pend_data <= 8'h00;
+					end
 				end
 			end else if ((cfg_addr32_en != cfg_addr32_prev) && rtc_ce_n) begin
 				xpram_pend_we   <= 1'b1;

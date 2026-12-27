@@ -3,6 +3,11 @@ module iifx_biu30 (
 	input  wire        clk_40,
 	input  wire        reset,
 	input  wire        ce_10m,
+	input  wire        cfg_nubus_fast
+`ifdef VERILATOR
+	                                  = 1'b0
+`endif
+	,
 
 	// BIU30 local status/control register ($50F1_8000..$50F1_9FFF, D25:24)
 	input  wire        reg_cs,
@@ -41,7 +46,8 @@ module iifx_biu30 (
 		ST_SLOT9_WAIT   = 3'd1,
 		ST_TIMEOUT_WAIT = 3'd2,
 		ST_DONE_ACK     = 3'd3,
-		ST_DONE_BERR    = 3'd4
+		ST_DONE_BERR    = 3'd4,
+		ST_PW_ACCEPT    = 3'd5
 	} state_t;
 
 	state_t      state;
@@ -62,8 +68,10 @@ module iifx_biu30 (
 	logic        rd_ack_seen;
 	logic        rd_berr_seen;
 
-	logic  [1:0] nb_ce_cnt;
-	logic  [2:0] nb_clk_cnt;
+	logic  [2:0] nb_ce_cnt;
+	logic  [4:0] nb_clk_cnt;
+	logic  [2:0] nb_req_ce;
+	logic  [4:0] nb_req_clk;
 
 	// Local register ($50F1_8000..$50F1_9FFF): hold status read while posted write is in flight
 	assign reg_sterm_n     = !(reg_cs && !reg_as_n && !pw_busy);
@@ -101,9 +109,16 @@ module iifx_biu30 (
 		endcase
 	end
 
-	wire [1:0] nb_next_ce   = (nb_ce_cnt == 2'd2) ? 2'd2 : (nb_ce_cnt + {1'b0, ce_10m});
-	wire [2:0] nb_next_clk  = (nb_clk_cnt == 3'd7) ? 3'd7 : (nb_clk_cnt + 3'd1);
-	wire       nb_pace_done = (nb_next_ce == 2'd2) && (nb_clk_cnt == 3'd7);
+	// Slot $9 VRAM (+$00_0000..+$1F_FFFF) vs control/CLUT/ROM (+$20_0000..+$FF_FFFF)
+	wire       addr_is_vram = (cpu_addr[23:21] == 3'b000);
+	wire [2:0] wr_target_ce  = cfg_nubus_fast ? 3'd2 : (addr_is_vram ? 3'd5 : 3'd3);
+	wire [4:0] wr_target_clk = cfg_nubus_fast ? 5'd7 : (addr_is_vram ? 5'd19 : 5'd11);
+	wire [2:0] rd_target_ce  = cfg_nubus_fast ? 3'd2 : (addr_is_vram ? 3'd6 : 3'd4);
+	wire [4:0] rd_target_clk = cfg_nubus_fast ? 5'd7 : (addr_is_vram ? 5'd23 : 5'd15);
+
+	wire [2:0] nb_next_ce   = (nb_ce_cnt == 3'd7) ? 3'd7 : (nb_ce_cnt + {2'b00, ce_10m});
+	wire [4:0] nb_next_clk  = (nb_clk_cnt == 5'd31) ? 5'd31 : (nb_clk_cnt + 5'd1);
+	wire       nb_pace_done = (nb_next_ce >= nb_req_ce) && (nb_clk_cnt >= nb_req_clk);
 
 	wire       pw_resp_done = pw_ack_seen || (pw_req_r && (slot9_ack || slot9_berr));
 	wire       pw_done_now  = pw_busy && pw_resp_done && nb_pace_done;
@@ -139,8 +154,10 @@ module iifx_biu30 (
 			rd_req_r      <= 1'b0;
 			rd_ack_seen   <= 1'b0;
 			rd_berr_seen  <= 1'b0;
-			nb_ce_cnt     <= 2'd0;
-			nb_clk_cnt    <= 3'd0;
+			nb_ce_cnt     <= 3'd0;
+			nb_clk_cnt    <= 5'd0;
+			nb_req_ce     <= 3'd2;
+			nb_req_clk    <= 5'd7;
 		end else begin
 			// Local register write: latch Bus Lock (D24) once any posted write finishes
 			if (reg_cs && !reg_as_n && !reg_ds_n && !reg_rw && !pw_busy)
@@ -178,16 +195,20 @@ module iifx_biu30 (
 										pw_addr     <= {cpu_addr[23:2], 2'b00};
 										pw_be       <= be_dec;
 										pw_wdata    <= cpu_wdata;
-										nb_ce_cnt   <= 2'd0;
-										nb_clk_cnt  <= 3'd0;
+										nb_ce_cnt   <= 3'd0;
+										nb_clk_cnt  <= 5'd0;
+										nb_req_ce   <= wr_target_ce;
+										nb_req_clk  <= wr_target_clk;
 										last_tm     <= 2'b00;
-										state       <= ST_DONE_ACK;
+										state       <= cfg_nubus_fast ? ST_DONE_ACK : ST_PW_ACCEPT;
 									end else begin
 										rd_req_r     <= 1'b1;
 										rd_ack_seen  <= 1'b0;
 										rd_berr_seen <= 1'b0;
-										nb_ce_cnt    <= 2'd0;
-										nb_clk_cnt   <= 3'd0;
+										nb_ce_cnt    <= 3'd0;
+										nb_clk_cnt   <= 5'd0;
+										nb_req_ce    <= rd_target_ce;
+										nb_req_clk   <= rd_target_clk;
 										state        <= ST_SLOT9_WAIT;
 									end
 								end
@@ -238,6 +259,10 @@ module iifx_biu30 (
 							to_cnt <= to_cnt + 3'd1;
 						end
 					end
+				end
+
+				ST_PW_ACCEPT: begin
+					state <= bus_active ? ST_DONE_ACK : ST_IDLE;
 				end
 
 				ST_DONE_ACK,

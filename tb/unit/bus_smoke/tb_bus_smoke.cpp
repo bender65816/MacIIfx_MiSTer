@@ -464,20 +464,25 @@ void test_biu30(Vtb_bus_smoke *dut) {
 		uint32_t wdata = 0xA1B2C3D4u;
 		uint32_t rdata = 0x11223344u ^ (static_cast<uint32_t>(tc.siz) << 8) ^ tc.a10;
 
-		// 1. Posted Slot $9 write: immediate /DSACK0_n & /DSACK1_n release + background 2x ce_10m pacing
-		dut->cpu_nubus_sel = 1;
-		dut->cpu_addr      = addr;
-		dut->cpu_siz       = tc.siz;
-		dut->cpu_rw        = 0; // Write
-		dut->cpu_wdata     = wdata;
-		dut->cpu_as_n      = 0;
-		dut->cpu_ds_n      = 0;
-		dut->slot9_rdata   = 0;
-		dut->slot9_ack     = 0;
-		dut->slot9_berr    = 0;
+		// 1. Posted Slot $9 write: /DSACK0_n & /DSACK1_n release + background ce_10m pacing
+		dut->cfg_nubus_fast = (tc.a10 & 1);
+		dut->cpu_nubus_sel  = 1;
+		dut->cpu_addr       = addr;
+		dut->cpu_siz        = tc.siz;
+		dut->cpu_rw         = 0; // Write
+		dut->cpu_wdata      = wdata;
+		dut->cpu_as_n       = 0;
+		dut->cpu_ds_n       = 0;
+		dut->slot9_rdata    = 0;
+		dut->slot9_ack      = 0;
+		dut->slot9_berr     = 0;
 
 		tick(dut);
-		CHECK(dut->biu_cpu_dsack0_n == 0, "Posted Slot9 write must assert dsack0_n immediately");
+		if (!dut->cfg_nubus_fast) {
+			CHECK(dut->biu_cpu_dsack0_n == 1, "Authentic posted Slot9 write waits 1 BCLK before dsack");
+			tick(dut);
+		}
+		CHECK(dut->biu_cpu_dsack0_n == 0, "Posted Slot9 write must assert dsack0_n");
 		CHECK(dut->biu_cpu_dsack1_n == 0, "Posted Slot9 write must assert dsack1_n immediately");
 		CHECK(dut->biu_cpu_berr_n == 1,   "Posted Slot9 write must not assert berr_n");
 		CHECK(dut->slot9_req == 1, "Slot9 req must assert (siz=%u a10=%u)", tc.siz, tc.a10);
@@ -518,7 +523,7 @@ void test_biu30(Vtb_bus_smoke *dut) {
 		CHECK(dut->slot9_req == 0, "Read arriving during in-flight posted write pacing must wait");
 
 		int wait_rd = 0;
-		while (!dut->slot9_req && wait_rd < 16) {
+		while (!dut->slot9_req && wait_rd < 32) {
 			tick(dut);
 			wait_rd++;
 		}
@@ -531,7 +536,7 @@ void test_biu30(Vtb_bus_smoke *dut) {
 		CHECK(dut->slot9_req == 0, "Slot9 read req must deassert after ack");
 
 		int rd_pace = 0;
-		while (dut->biu_cpu_dsack0_n == 1 && rd_pace < 16) {
+		while (dut->biu_cpu_dsack0_n == 1 && rd_pace < 32) {
 			tick(dut);
 			rd_pace++;
 		}
@@ -551,13 +556,14 @@ void test_biu30(Vtb_bus_smoke *dut) {
 		tick(dut);
 	}
 
-	// Slot $9 slave BERR (paced to 2x ce_10m = 8 clk_40 cycles)
-	dut->cpu_nubus_sel = 1;
-	dut->cpu_addr      = 0xF9000100u;
-	dut->cpu_siz       = 0;
-	dut->cpu_rw        = 1;
-	dut->cpu_as_n      = 0;
-	dut->cpu_ds_n      = 0;
+	// Slot $9 slave BERR (paced to ce_10m)
+	dut->cfg_nubus_fast = 0;
+	dut->cpu_nubus_sel  = 1;
+	dut->cpu_addr       = 0xF9000100u;
+	dut->cpu_siz        = 0;
+	dut->cpu_rw         = 1;
+	dut->cpu_as_n       = 0;
+	dut->cpu_ds_n       = 0;
 	tick(dut);
 	CHECK(dut->slot9_req == 1, "Slot9 req must assert before slave BERR");
 	dut->slot9_berr = 1;
@@ -565,7 +571,7 @@ void test_biu30(Vtb_bus_smoke *dut) {
 	dut->slot9_berr = 0;
 	CHECK(dut->slot9_req == 0, "Slot9 req must deassert immediately after slave BERR");
 	int berr_pace = 0;
-	while (dut->biu_cpu_berr_n == 1 && berr_pace < 16) {
+	while (dut->biu_cpu_berr_n == 1 && berr_pace < 32) {
 		tick(dut);
 		berr_pace++;
 	}

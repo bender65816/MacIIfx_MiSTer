@@ -440,6 +440,42 @@ void test_adb_devices() {
     }
     sim.dut.adb_ce_1m9584 = 0;
     check(saw_low, "adb: Talk Reg 3 on $3 Mouse drives response");
+
+    // 3d. Mouse speed /4 remainder accumulator: 3 x (+1) stays silent, 4th (+1) emits Talk Reg 0
+    sim.dut.adb_mouse_div = 2; // /4
+    sim.tick();
+    auto push_ps2_dx = [&](int dx) {
+        uint32_t tog = ((sim.dut.adb_ps2_mouse >> 24) & 1u) ^ 1u;
+        uint32_t sgn = (dx < 0) ? 1u : 0u;
+        uint32_t b   = static_cast<uint32_t>(dx) & 0xFFu;
+        sim.dut.adb_ps2_mouse = (tog << 24) | (b << 8) | (sgn << 4);
+        sim.tick();
+        sim.tick();
+    };
+    for (int k = 0; k < 3; ++k) push_ps2_dx(1);
+    adb.step_adb_us(300);
+    adb.send_cmd(0x3C); // Talk Reg 0 on Mouse ($3)
+    saw_low = false;
+    for (int i = 0; i < 2000; ++i) {
+        sim.dut.adb_ce_1m9584 = 1;
+        sim.tick();
+        if (sim.dut.adb_bus_high == 0) saw_low = true;
+    }
+    sim.dut.adb_ce_1m9584 = 0;
+    check(!saw_low, "adb: /4 mouse divider holds sub-count 3/4 remainder without premature motion");
+
+    push_ps2_dx(1); // 4th +1 reaches +4/4 = +1 ADB count
+    adb.step_adb_us(300);
+    adb.send_cmd(0x3C);
+    saw_low = false;
+    for (int i = 0; i < 2000; ++i) {
+        sim.dut.adb_ce_1m9584 = 1;
+        sim.tick();
+        if (sim.dut.adb_bus_high == 0) saw_low = true;
+    }
+    sim.dut.adb_ce_1m9584 = 0;
+    check(saw_low, "adb: /4 mouse divider emits motion packet once remainder reaches 4/4");
+    sim.dut.adb_mouse_div = 0;
 }
 
 } // namespace
