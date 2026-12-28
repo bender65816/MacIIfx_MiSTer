@@ -1059,13 +1059,12 @@ module nubus_jmfb_824
 	wire [10:0] eff_vbp_c   = timing_valid_c ? ((sw_vbp_q[10:0] != 11'd0) ? sw_vbp_q[10:0] : 11'd8) : 11'd33;
 
 	// Endeavor fractional Bresenham pixel clock enable (clk_vid_100 = 100.000 MHz)
-	// f_dot = 80.0 MHz * M / N -> ratio = (4 * M) / (5 * N); cap 100 MHz 1152x870 to 50 MHz for ascal
+	// f_dot = 80.0 MHz * M / N -> ratio = (4 * M) / (5 * N)
 	wire [11:0] bres_num_end = {2'b00, end_m_v, 2'b00};
 	wire [11:0] bres_den_end = {2'b00, end_n_v, 2'b00} + {4'b0000, end_n_v};
-	wire        end_is_100m  = (bres_num_end >= bres_den_end);
 	wire        use_ext_14m  = extclk_v || (end_m_v == 8'd0) || (end_n_v == 8'd0);
-	wire [11:0] bres_num_c   = !timing_valid_c ? 12'd1 : (use_ext_14m ? 12'd59  : (end_is_100m ? 12'd1 : bres_num_end));
-	wire [11:0] bres_den_c   = !timing_valid_c ? 12'd4 : (use_ext_14m ? 12'd400 : (end_is_100m ? 12'd2 : bres_den_end));
+	wire [11:0] bres_num_c   = !timing_valid_c ? 12'd1 : (use_ext_14m ? 12'd59  : bres_num_end);
+	wire [11:0] bres_den_c   = !timing_valid_c ? 12'd4 : (use_ext_14m ? 12'd400 : bres_den_end);
 
 	// 3-stage mode-timing pipeline on 100 MHz clk_vid_100 (mux -> pairwise add -> final total)
 	reg        timing_valid_m, timing_valid_p, timing_valid;

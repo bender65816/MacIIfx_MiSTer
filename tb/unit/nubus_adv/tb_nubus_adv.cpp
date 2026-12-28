@@ -360,32 +360,66 @@ void test_scanout_and_vbl(TestHarness &tb) {
 	bool saw_vfp = false;
 	bool saw_vsync = false;
 	bool saw_nmrq = false;
+	uint64_t vid_clks_between_vbl = 0;
+	uint64_t ce_clks_between_vbl  = 0;
+	bool counting_vbl_frame       = false;
+	bool measured_vbl_frame       = false;
+	uint8_t prev_nmrq             = 0;
 
 	for (int cyc = 0; cyc < 40000; ++cyc) {
 		for (int sub = 0; sub < 20; ++sub) {
 			uint8_t prev_vid = tb.dut.clk_vid_100;
 			tb.step_tick();
-			if (!prev_vid && tb.dut.clk_vid_100 && tb.dut.ce_pixel && tb.dut.vga_de && !saw_pixel) {
-				if (tb.dut.vga_r == 0x12 && tb.dut.vga_g == 0x34 && tb.dut.vga_b == 0x56) {
-					saw_pixel = true;
+			if (!prev_vid && tb.dut.clk_vid_100) {
+				if (counting_vbl_frame) {
+					++vid_clks_between_vbl;
+					if (tb.dut.ce_pixel) ++ce_clks_between_vbl;
+				}
+				if (tb.dut.ce_pixel && tb.dut.vga_de && !saw_pixel) {
+					if (tb.dut.vga_r == 0x12 && tb.dut.vga_g == 0x34 && tb.dut.vga_b == 0x56) {
+						saw_pixel = true;
+					}
 				}
 			}
 		}
+		if (tb.dut.slot_nmrq && !prev_nmrq) {
+			if (!counting_vbl_frame && !measured_vbl_frame) {
+				counting_vbl_frame = true;
+			} else if (counting_vbl_frame) {
+				counting_vbl_frame = false;
+				measured_vbl_frame = true;
+			}
+		}
+		prev_nmrq = tb.dut.slot_nmrq;
 		if (tb.dut.slot_nmrq) {
 			saw_nmrq = true;
 			uint32_t st = 0;
 			tb.nubus_read(kRegSwStatus, st);
 			if ((st >> 3) & 1) saw_vfp = true;
 			if ((st >> 2) & 1) saw_vsync = true;
-			if (saw_pixel && saw_vfp && saw_vsync) {
+			if (!measured_vbl_frame || (saw_pixel && saw_vfp && saw_vsync)) {
 				tb.nubus_write(kRegSwClrVInt, 0x01);
 				tb.step_clk40(2);
 				tb.check(!tb.dut.slot_nmrq, "slot_nmrq did not clear on SWClrVInt write 1");
-				break;
+				prev_nmrq = tb.dut.slot_nmrq;
+				if (saw_pixel && saw_vfp && saw_vsync && measured_vbl_frame) {
+					break;
+				}
 			}
 		}
 	}
 
+	// H_tot = (62+2) + (4+2) + (4+2) + max(4+2, 16) = 64 + 6 + 6 + 16 = 92 px
+	// V_tot = (128>>1) + ((4+1)>>1) + ((4+1)>>1) + (4>>1) = 64 + 2 + 2 + 2 = 70 lines
+	// At Endeavor M=5, N=4 (100.0 MHz, 1:1 ce_pixel), 1 VBL period = 92 * 70 = 6,440 clk_vid_100 clocks.
+	std::printf("    100 MHz (M=5,N=4) VBL period: vid_clks=%llu ce_clks=%llu\n",
+	            static_cast<unsigned long long>(vid_clks_between_vbl),
+	            static_cast<unsigned long long>(ce_clks_between_vbl));
+	tb.check(measured_vbl_frame, "Second VBL interrupt not observed for 100 MHz period check");
+	tb.check(ce_clks_between_vbl == vid_clks_between_vbl && vid_clks_between_vbl > 0,
+	         "100 MHz Endeavor mode (1152x870) must assert ce_pixel 1:1 on every clk_vid_100 cycle");
+	tb.check(vid_clks_between_vbl >= 6350 && vid_clks_between_vbl <= 6530,
+	         "100 MHz VBL period does not match full-rate 1:1 raster (was half-rate?)");
 	tb.check(saw_pixel, "8-bpp AC842 CLUT pixel not observed");
 	tb.check(saw_nmrq, "slot_nmrq never asserted");
 	tb.check(saw_vfp, "SWStatusReg in_vfp (bit 3) not observed");
