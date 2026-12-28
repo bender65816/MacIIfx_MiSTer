@@ -1081,6 +1081,24 @@ module nubus_jmfb_824
 	reg [10:0] eff_v_act, eff_v_act_m1, eff_v_vs0, eff_v_vs1, eff_v_tot_m1;
 	reg [11:0] bres_num, bres_den;
 
+	initial begin
+		timing_valid = 1'b0;
+		vid_active   = 1'b0;
+		eff_h_act    = 12'd640;
+		eff_h_hs0    = 12'd656;
+		eff_h_hs1    = 12'd752;
+		eff_h_tot_m3 = 12'd797;
+		eff_h_tot_m2 = 12'd798;
+		eff_h_tot_m1 = 12'd799;
+		eff_v_act    = 11'd480;
+		eff_v_act_m1 = 11'd479;
+		eff_v_vs0    = 11'd490;
+		eff_v_vs1    = 11'd492;
+		eff_v_tot_m1 = 11'd524;
+		bres_num     = 12'd1;
+		bres_den     = 12'd4;
+	end
+
 	always @(posedge clk_vid_100) begin
 		if (rstvid_sync) begin
 			timing_valid_m  <= 1'b0;
@@ -1175,13 +1193,14 @@ module nubus_jmfb_824
 
 	reg [11:0] pix_acc;
 	reg        ce_pixel_r;
+	initial begin
+		pix_acc    = 12'd0;
+		ce_pixel_r = 1'b0;
+	end
 	assign ce_pixel = ce_pixel_r;
 
 	always @(posedge clk_vid_100) begin
-		if (rstvid_sync) begin
-			pix_acc    <= 12'd0;
-			ce_pixel_r <= 1'b0;
-		end else if (bres_num >= bres_den) begin
+		if ((bres_num >= bres_den) || (pix_acc >= bres_den)) begin
 			pix_acc    <= 12'd0;
 			ce_pixel_r <= 1'b1;
 		end else if (pix_acc + bres_num >= bres_den) begin
@@ -1193,7 +1212,7 @@ module nubus_jmfb_824
 		end
 	end
 
-	// Raster counters & mode change detector
+	// Raster counters & mode change detector (free-run 640x480@60Hz black sync during reset/power-off)
 	reg [11:0] h_cnt;
 	reg [10:0] v_cnt;
 	reg [11:0] prev_h_act;
@@ -1205,6 +1224,8 @@ module nubus_jmfb_824
 	reg        new_vmode_r;
 
 	initial begin
+		h_cnt         = 12'd0;
+		v_cnt         = 11'd0;
 		prev_h_act    = 12'd640;
 		prev_v_act    = 11'd480;
 		prev_h_tot    = 12'd799;
@@ -1320,15 +1341,56 @@ module nubus_jmfb_824
 
 	// Pipeline stage 2 registers
 	reg st2_de, st2_hs, st2_vs;
+	initial begin
+		st1_de = 1'b0;
+		st1_hs = 1'b0;
+		st1_vs = 1'b0;
+		st2_de = 1'b0;
+		st2_hs = 1'b0;
+		st2_vs = 1'b0;
+	end
 
 	wire de_0 = (h_cnt < eff_h_act) && (v_cnt < eff_v_act);
 	wire hs_0 = (h_cnt >= eff_h_hs0) && (h_cnt < eff_h_hs1);
 	wire vs_0 = (v_cnt >= eff_v_vs0) && (v_cnt < eff_v_vs1);
 
 	always @(posedge clk_vid_100) begin
+		if (ce_pixel_r) begin
+			st1_de <= de_0;
+			st1_hs <= hs_0;
+			st1_vs <= vs_0;
+			st2_de <= st1_de;
+			st2_hs <= st1_hs;
+			st2_vs <= st1_vs;
+
+			// Mode change notification at start of frame
+			if (h_cnt == 12'd0 && v_cnt == 11'd0) begin
+				if (eff_h_act != prev_h_act || eff_v_act != prev_v_act ||
+				    eff_h_tot_m1 != prev_h_tot || eff_v_tot_m1 != prev_v_tot ||
+				    bres_num != prev_bres_num || timing_valid != prev_tvalid) begin
+					prev_h_act    <= eff_h_act;
+					prev_v_act    <= eff_v_act;
+					prev_h_tot    <= eff_h_tot_m1;
+					prev_v_tot    <= eff_v_tot_m1;
+					prev_bres_num <= bres_num;
+					prev_tvalid   <= timing_valid;
+					new_vmode_r   <= ~new_vmode_r;
+				end
+			end
+
+			// Advance raster counters
+			if (h_cnt >= eff_h_tot_m1) begin
+				h_cnt <= 12'd0;
+				if (v_cnt >= eff_v_tot_m1)
+					v_cnt <= 11'd0;
+				else
+					v_cnt <= v_cnt + 11'd1;
+			end else begin
+				h_cnt <= h_cnt + 12'd1;
+			end
+		end
+
 		if (rstvid_sync) begin
-			h_cnt            <= 12'd0;
-			v_cnt            <= 11'd0;
 			vbl_toggle_vid   <= 1'b0;
 			in_vfp_vid       <= 1'b0;
 			in_vsync_vid     <= 1'b0;
@@ -1339,31 +1401,17 @@ module nubus_jmfb_824
 			cp_cur_r         <= 32'h0;
 			cp_cur_g         <= 32'h0;
 			cp_cur_b         <= 32'h0;
-			st1_de           <= 1'b0;
-			st1_hs           <= 1'b0;
-			st1_vs           <= 1'b0;
 			st1_byte_sel     <= 3'd0;
 			st1_x_low        <= 3'd0;
 			st1_r24          <= 8'h0;
 			st1_g24          <= 8'h0;
 			st1_b24          <= 8'h0;
-			st2_de           <= 1'b0;
-			st2_hs           <= 1'b0;
-			st2_vs           <= 1'b0;
 		end else if (ce_pixel_r) begin
-			// Advance Stage 1 & Stage 2 pipeline
-			st1_de       <= de_0;
-			st1_hs       <= hs_0;
-			st1_vs       <= vs_0;
 			st1_byte_sel <= lin_byte_idx[2:0];
 			st1_x_low    <= h_cnt[2:0];
 			st1_r24      <= pick_byte32(cp_cur_r, h_cnt[1:0]);
 			st1_g24      <= pick_byte32(cp_cur_g, h_cnt[1:0]);
 			st1_b24      <= pick_byte32(cp_cur_b, h_cnt[1:0]);
-
-			st2_de       <= st1_de;
-			st2_hs       <= st1_hs;
-			st2_vs       <= st1_vs;
 
 			// 24-bpp block prefetch shift registers
 			if (h_cnt == eff_h_tot_m2) begin
@@ -1406,32 +1454,6 @@ module nubus_jmfb_824
 			in_vsync_vid <= (v_cnt >= eff_v_vs0) && (v_cnt < eff_v_vs1);
 			if (h_cnt == 12'd0 && v_cnt == eff_v_act && timing_valid)
 				vbl_toggle_vid <= ~vbl_toggle_vid;
-
-			// Mode change notification at start of frame
-			if (h_cnt == 12'd0 && v_cnt == 11'd0) begin
-				if (eff_h_act != prev_h_act || eff_v_act != prev_v_act ||
-				    eff_h_tot_m1 != prev_h_tot || eff_v_tot_m1 != prev_v_tot ||
-				    bres_num != prev_bres_num || timing_valid != prev_tvalid) begin
-					prev_h_act    <= eff_h_act;
-					prev_v_act    <= eff_v_act;
-					prev_h_tot    <= eff_h_tot_m1;
-					prev_v_tot    <= eff_v_tot_m1;
-					prev_bres_num <= bres_num;
-					prev_tvalid   <= timing_valid;
-					new_vmode_r   <= ~new_vmode_r;
-				end
-			end
-
-			// Advance raster counters
-			if (h_cnt >= eff_h_tot_m1) begin
-				h_cnt <= 12'd0;
-				if (v_cnt >= eff_v_tot_m1)
-					v_cnt <= 11'd0;
-				else
-					v_cnt <= v_cnt + 11'd1;
-			end else begin
-				h_cnt <= h_cnt + 12'd1;
-			end
 		end
 	end
 

@@ -437,6 +437,7 @@ int main(int argc, char** argv) {
 	int rpu_en  = 0;
 	bool fast_post  = false;
 	bool trace_swim = false;
+	bool test_poff  = false;
 
 	for (int i = 1; i < argc; ++i) {
 		std::string a = argv[i];
@@ -455,6 +456,109 @@ int main(int argc, char** argv) {
 		else if (a == "--rpu"   && i + 1 < argc) rpu_en  = std::atoi(argv[++i]);
 		else if (a == "--fast-post") fast_post = true;
 		else if (a == "--trace-swim") trace_swim = true;
+		else if (a == "--test-power-off") test_poff = true;
+	}
+
+	if (test_poff) {
+		std::printf("[POFF-TEST] Verifying OSSRomCntl[7] soft power-off reset hold, black video sync & OSD reset wake...\n");
+		std::vector<uint8_t> mini_rom(256, 0x4E); // fill with 0x4E71 NOPs
+		for (size_t i = 0; i < mini_rom.size(); i += 2) {
+			mini_rom[i]     = 0x4E;
+			mini_rom[i + 1] = 0x71;
+		}
+		auto put32 = [&](size_t off, uint32_t v) {
+			mini_rom[off + 0] = uint8_t((v >> 24) & 0xFF);
+			mini_rom[off + 1] = uint8_t((v >> 16) & 0xFF);
+			mini_rom[off + 2] = uint8_t((v >> 8)  & 0xFF);
+			mini_rom[off + 3] = uint8_t( v        & 0xFF);
+		};
+		auto put16 = [&](size_t off, uint16_t v) {
+			mini_rom[off + 0] = uint8_t((v >> 8) & 0xFF);
+			mini_rom[off + 1] = uint8_t( v       & 0xFF);
+		};
+		put32(0x00, 0x00010000u); // Initial SSP
+		put32(0x04, 0x40800020u); // Initial PC
+		// 0x20: MOVE.B #$80, ($50F1A204).L -> soft power-off request
+		put16(0x20, 0x13FC); put16(0x22, 0x0080); put32(0x24, 0x50F1A204u);
+		// 0x28..0x3F: NOP sled + canary PC at 0x40800040 that must never be reached
+		put16(0x40, 0x60FE); // BRA.S *
+
+		SystemSim psim;
+		psim.dut.cfg_ram_size_sel  = 0;
+		psim.dut.cfg_monitor_sense = 0;
+		psim.dut.cfg_rpu_enable    = 0;
+		for (int i = 0; i < 16; ++i) psim.step_clk40();
+		psim.dut.cold_reset = 0;
+		psim.download_ioctl(0, mini_rom);
+		for (int i = 0; i < 8000; ++i) psim.step_clk40();
+		psim.dut.reset = 0;
+
+		bool saw_poff = false;
+		bool hit_canary = false;
+		for (int c = 0; c < 4000; ++c) {
+			psim.step_clk40();
+			if (psim.dut.dbg_pc >= 0x40800038u && psim.dut.dbg_pc <= 0x40800050u)
+				hit_canary = true;
+			if (psim.dut.power_off_req) {
+				saw_poff = true;
+				break;
+			}
+		}
+		if (!saw_poff || hit_canary) {
+			std::fprintf(stderr, "FAIL: power_off_req not latched (%d) or CPU ran past shutdown (%d, PC=0x%08X)\n",
+			             int(saw_poff), int(hit_canary), psim.dut.dbg_pc);
+			return 1;
+		}
+
+		// Settle 16 clk_40 cycles, reset frame counter, then run >2 full 640x480@60Hz frames (1,500,000 clk_40)
+		for (int c = 0; c < 16; ++c) psim.step_clk40();
+		uint32_t frames_before = psim.frame_count;
+		uint32_t frozen_pc     = psim.dut.dbg_pc;
+		bool poff_dropped   = false;
+		bool cpu_bus_active = false;
+		bool video_nonzero  = false;
+		bool audio_nonzero  = false;
+		for (int c = 0; c < 2000000; ++c) {
+			psim.step_clk40();
+			if (!psim.dut.power_off_req) poff_dropped = true;
+			if (psim.dut.dbg_pc != frozen_pc || psim.dut.DDRAM_RD || psim.dut.DDRAM_WE) cpu_bus_active = true;
+			if (psim.dut.vga_r != 0 || psim.dut.vga_g != 0 || psim.dut.vga_b != 0) video_nonzero = true;
+			if (psim.dut.audio_l != 0 || psim.dut.audio_r != 0) audio_nonzero = true;
+		}
+		uint32_t black_frames = psim.frame_count - frames_before;
+		if (poff_dropped || cpu_bus_active || video_nonzero || audio_nonzero ||
+		    black_frames < 2 || psim.frame_w != 640 || psim.frame_h != 480) {
+			std::fprintf(stderr,
+			             "FAIL: power-off hold check failed (dropped=%d bus=%d rgb=%d aud=%d frames=%u %dx%d)\n",
+			             int(poff_dropped), int(cpu_bus_active), int(video_nonzero), int(audio_nonzero),
+			             black_frames, psim.frame_w, psim.frame_h);
+			return 1;
+		}
+
+		// Simulate OSD 'Apply and reset': pulse dut.reset=1 for 64 clk_40 cycles, then release
+		psim.dut.reset = 1;
+		for (int c = 0; c < 64; ++c) psim.step_clk40();
+		if (psim.dut.power_off_req) {
+			std::fprintf(stderr, "FAIL: OSD reset did not clear power_off_req\n");
+			return 1;
+		}
+		psim.dut.reset = 0;
+		bool rebooted_and_poff_again = false;
+		for (int c = 0; c < 4000; ++c) {
+			psim.step_clk40();
+			if (psim.dut.power_off_req) {
+				rebooted_and_poff_again = true;
+				break;
+			}
+		}
+		if (!rebooted_and_poff_again || psim.dut.sdram_proto_errors != 0) {
+			std::fprintf(stderr, "FAIL: CPU did not reboot cleanly after OSD reset (reboot=%d sdram_err=%u)\n",
+			             int(rebooted_and_poff_again), psim.dut.sdram_proto_errors);
+			return 1;
+		}
+		std::printf("PASS: soft power-off latched reset, scanned %u pure-black 640x480 frames, and rebooted on OSD reset!\n",
+		            black_frames);
+		return 0;
 	}
 
 	if (rom_path.empty()) {

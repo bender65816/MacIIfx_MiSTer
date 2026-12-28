@@ -134,6 +134,20 @@ module iifx_machine
 		.ce     (ce)
 	);
 
+	wire  oss_power_off_req;
+	logic power_off;
+	initial power_off = 1'b0;
+
+	always @(posedge clk_40) begin
+		if (cold_reset || reset)
+			power_off <= 1'b0;
+		else if (oss_power_off_req)
+			power_off <= 1'b1;
+	end
+
+	wire mach_reset      = reset | power_off;
+	assign power_off_req = power_off;
+
 	// -------------------------------------------------------------------------
 	// 2. ROM Download Engine (boot.rom 512 KB System ROM -> DDR3; 8-24 DeclROM baked into M10K)
 	// -------------------------------------------------------------------------
@@ -451,7 +465,8 @@ module iifx_machine
 			end
 
 			if (((nvram_save_req && !nvr_save_req_prev) ||
-			     (osd_status && !nvr_osd_prev && (nvr_pend_save || nvram_dirty))) &&
+			     (osd_status && !nvr_osd_prev && (nvr_pend_save || nvram_dirty)) ||
+			     (oss_power_off_req && !power_off && (nvr_pend_save || nvram_dirty))) &&
 			    nvr_can_save) begin
 				nvr_pend_save  <= 1'b1;
 				nvr_save_timer <= 25'd0;
@@ -597,12 +612,12 @@ module iifx_machine
 		cfg_addr32_en_q     = 1'b0;
 		cfg_rpu_enable_80   = 1'b0;
 	end
-	wire sys_periph_rst = reset | cpu_reset_oe | (soft_rst_cnt != 6'd0);
+	wire sys_periph_rst = mach_reset | cpu_reset_oe | (soft_rst_cnt != 6'd0);
 	always @(posedge clk_40) begin
 		reset_fmc_q     <= sys_periph_rst;
 		periph_reset_q  <= sys_periph_rst;
 		cfg_addr32_en_q <= cfg_addr32_en;
-		if (reset) begin
+		if (mach_reset) begin
 			soft_rst_cnt        <= 6'd0;
 			cfg_ram_size_sel_q  <= cfg_ram_size_sel;
 			cfg_monitor_sense_q <= cfg_monitor_sense;
@@ -668,7 +683,7 @@ module iifx_machine
 		.clk_80       (clk_80),
 		.clk_40       (clk_40),
 		.ce           (1'b1),
-		.reset_n_i    (~reset),
+		.reset_n_i    (~mach_reset),
 		.reset_n_oe   (cpu_reset_oe),
 		.a            (cpu_a),
 		.fc           (cpu_fc),
@@ -776,7 +791,7 @@ module iifx_machine
 		.oss_dsack0_n     (oss_dsack0_n),
 		.rom_overlay_map0 (rom_overlay_map0),
 		.rom_wait_cfg     (rom_wait_cfg),
-		.power_off_req    (power_off_req),
+		.power_off_req    (oss_power_off_req),
 		.irq_nubus_slots  ({5'b00000, slot9_nmrq}),
 		.irq_swim_iop     (iop1_irq),
 		.irq_scc_iop      (iop0_irq),
@@ -1224,9 +1239,10 @@ module iifx_machine
 	wire  [7:0] asc_dout;
 	wire        asc_active = io_sel.sel_asc && !cpu_ds_n;
 	logic       asc_ack_r;
+	wire signed [15:0] asc_audio_l, asc_audio_r;
 	initial asc_ack_r = 1'b0;
 	always @(posedge clk_40) begin
-		if (reset || !asc_active)
+		if (mach_reset || !asc_active)
 			asc_ack_r <= 1'b0;
 		else
 			asc_ack_r <= 1'b1; // 1-cycle M10K read turnaround for $000..$7FF
@@ -1246,9 +1262,12 @@ module iifx_machine
 		.asc_din      (cpu_do[31:24]),
 		.asc_dout     (asc_dout),
 		.asc_irq      (asc_irq),
-		.audio_l      (audio_l),
-		.audio_r      (audio_r)
+		.audio_l      (asc_audio_l),
+		.audio_r      (asc_audio_r)
 	);
+
+	assign audio_l = power_off ? 16'sd0 : asc_audio_l;
+	assign audio_r = power_off ? 16'sd0 : asc_audio_r;
 
 	// -------------------------------------------------------------------------
 	// 9. SCSI DMA (344S0064-C @ $50F0_8000) + Multi-Target SCSI Engine
@@ -1341,6 +1360,17 @@ module iifx_machine
 	// -------------------------------------------------------------------------
 	// 10. NuBus Slot $9 Apple Macintosh Display Card 8-24 (JMFB)
 	// -------------------------------------------------------------------------
+	wire [7:0] vid_vga_r, vid_vga_g, vid_vga_b;
+	logic      poff_vid_meta, poff_vid_sync;
+	initial begin
+		poff_vid_meta = 1'b0;
+		poff_vid_sync = 1'b0;
+	end
+	always @(posedge clk_vid_100) begin
+		poff_vid_meta <= power_off;
+		poff_vid_sync <= poff_vid_meta;
+	end
+
 	nubus_jmfb_824 video_824 (
 		.clk_80            (clk_80),
 		.clk_40            (clk_40),
@@ -1374,14 +1404,18 @@ module iifx_machine
 		.vscan_rd_valid    (vscan_rd_valid),
 		.vscan_rd_data     (vscan_rd_data),
 		.ce_pixel          (ce_pixel),
-		.vga_r             (vga_r),
-		.vga_g             (vga_g),
-		.vga_b             (vga_b),
+		.vga_r             (vid_vga_r),
+		.vga_g             (vid_vga_g),
+		.vga_b             (vid_vga_b),
 		.vga_hs            (vga_hs),
 		.vga_vs            (vga_vs),
 		.vga_de            (vga_de),
 		.new_vmode         (new_vmode)
 	);
+
+	assign vga_r = poff_vid_sync ? 8'h00 : vid_vga_r;
+	assign vga_g = poff_vid_sync ? 8'h00 : vid_vga_g;
+	assign vga_b = poff_vid_sync ? 8'h00 : vid_vga_b;
 
 	// -------------------------------------------------------------------------
 	// 11. MC68030 Master Data & Bus-Control Response Multiplexer

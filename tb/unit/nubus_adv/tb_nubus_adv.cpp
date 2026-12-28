@@ -424,6 +424,76 @@ void test_scanout_and_vbl(TestHarness &tb) {
 	tb.check(saw_nmrq, "slot_nmrq never asserted");
 	tb.check(saw_vfp, "SWStatusReg in_vfp (bit 3) not observed");
 	tb.check(saw_vsync, "SWStatusReg in_vsync (bit 2) not observed");
+
+	// Verify reset/soft-power-off immediately blanks RGB, VBL IRQ, and DDR3 vscan
+	// while keeping clean 640x480@60Hz (25 MHz 1/4 ce_pixel) black sync running for ascal & OSD.
+	uint8_t vmode_before_rst = tb.dut.new_vmode;
+	tb.dut.reset = 1;
+	tb.step_clk40(16);
+
+	bool rst_rgb_nonzero = false;
+	bool rst_nmrq_high   = false;
+	bool rst_vscan_high  = false;
+	bool rst_prev_vs     = tb.dut.vga_vs != 0;
+	bool rst_prev_de     = false;
+	int  rst_frame_state = 0; // 0=wait VS fall, 1=count active frame until next VS rise, 2=done
+	uint64_t rst_vid_clks   = 0;
+	uint64_t rst_ce_clks    = 0;
+	uint32_t rst_act_pixels = 0;
+	uint32_t rst_act_lines  = 0;
+
+	for (int cyc = 0; cyc < 1500000 && rst_frame_state < 2; ++cyc) {
+		for (int sub = 0; sub < 20; ++sub) {
+			uint8_t prev_vid = tb.dut.clk_vid_100;
+			tb.step_tick();
+			if (tb.dut.vga_r != 0 || tb.dut.vga_g != 0 || tb.dut.vga_b != 0)
+				rst_rgb_nonzero = true;
+			if (tb.dut.slot_nmrq)
+				rst_nmrq_high = true;
+			if (tb.dut.vscan_rd_req)
+				rst_vscan_high = true;
+
+			if (!prev_vid && tb.dut.clk_vid_100) {
+				if (rst_frame_state == 1) {
+					++rst_vid_clks;
+					if (tb.dut.ce_pixel) ++rst_ce_clks;
+				}
+				if (tb.dut.ce_pixel) {
+					bool vs = tb.dut.vga_vs != 0;
+					bool de = tb.dut.vga_de != 0;
+					if (rst_frame_state == 0) {
+						if (rst_prev_vs && !vs) {
+							rst_frame_state = 1;
+							rst_prev_de = false;
+						}
+					} else if (rst_frame_state == 1) {
+						if (de) {
+							++rst_act_pixels;
+						} else if (rst_prev_de) {
+							++rst_act_lines;
+						}
+						rst_prev_de = de;
+						if (!rst_prev_vs && vs) {
+							rst_frame_state = 2;
+						}
+					}
+					rst_prev_vs = vs;
+				}
+			}
+		}
+	}
+
+	tb.check(!rst_rgb_nonzero, "vga_r/g/b must stay 0x00 during reset / power-off blanking");
+	tb.check(!rst_nmrq_high, "slot_nmrq must stay 0 during reset / power-off");
+	tb.check(!rst_vscan_high, "vscan_rd_req must stay 0 during reset / power-off");
+	tb.check(rst_frame_state == 2, "640x480@60Hz black sync did not complete a frame during reset");
+	tb.check(rst_act_lines == 480 && rst_act_pixels == 640u * 480u,
+	         "Reset/power-off black fallback raster geometry != 640x480");
+	tb.check(rst_vid_clks == rst_ce_clks * 4,
+	         "Reset/power-off black fallback raster must run at 25 MHz (1/4 clk_vid_100)");
+	tb.check(tb.dut.new_vmode != vmode_before_rst,
+	         "new_vmode did not toggle when switching to 640x480 black fallback on reset");
+	tb.reset_dut();
 }
 
 // Integrated BIU30 + iifx_clocks (ce_10m) + JMFB 8-24 Slot $9 harness
